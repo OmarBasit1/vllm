@@ -157,13 +157,28 @@ run_bench() {  # $1=cfg $2=batch
   # --max-concurrency/--request-rate knobs this batch-size sweep depends on
   # to control concurrency. --no-self-timed is only valid for timed_trace
   # (errors otherwise), so gate it on $DATASET_NAME.
-  local self_timed_flag=()
-  [ "$DATASET_NAME" = "timed_trace" ] && self_timed_flag=(--no-self-timed)
+  #
+  # --timed-trace-chunk-hash-size: TimedTrace._expand_prompt() reconstructs
+  # each prompt by expanding `hash_ids` in chunks of this size, STOPPING once
+  # it runs out of hash_ids entries -- it does not pad/extend to reach the
+  # trace's declared input_length if hash_ids falls short. The vLLM arg
+  # default (16) is the Qwen/Alibaba trace's chunk size; Moonshot/Mooncake
+  # traces use 512 (per the flag's own --help text) -- passing the wrong
+  # value silently truncates every prompt to len(hash_ids)*chunk_size instead
+  # of the trace's real input_length (verified empirically against
+  # mooncake_100.jsonl: chunk_size=16 reconstructed a mean of ~57 tokens vs a
+  # declared mean of ~1628; chunk_size=512 reproduces the declared
+  # input_length exactly for all 100 entries).
+  local timed_trace_flags=()
+  if [ "$DATASET_NAME" = "timed_trace" ]; then
+    timed_trace_flags=(--no-self-timed --timed-trace-chunk-hash-size \
+      "${TIMED_TRACE_CHUNK_HASH_SIZE:-512}")
+  fi
   $NUMACTL $ENV_BIN/vllm bench serve \
     --backend openai --host 127.0.0.1 --port $PORT --model $MODEL \
     --dataset-name "$DATASET_NAME" --dataset-path "$DATASET" \
     --custom-output-len -1 --num-prompts "$NPROMPTS" --seed 0 --disable-shuffle \
-    --ignore-eos --num-warmups 3 --burstiness 1.0 "${self_timed_flag[@]}" \
+    --ignore-eos --num-warmups 3 --burstiness 1.0 "${timed_trace_flags[@]}" \
     --request-rate inf --max-concurrency "$batch" \
     --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 \
     --save-result --save-detailed --result-dir "$EXP/results" \

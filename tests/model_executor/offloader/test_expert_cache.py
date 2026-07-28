@@ -112,6 +112,13 @@ def _wire(
         modules.append(module)
     cache.build_pool()
     off._cache = cache
+    # Phase 8 detailed stats (btype classification, hit provenance, predictor
+    # quality, satisfaction accounting) are opt-in in production (see the
+    # `_detailed_stats` field docstring -- computing them unconditionally
+    # measurably regressed decode ITL/TPOT). Tests exercise the full,
+    # opted-in behavior by default; `test_detailed_stats_gate_*` covers the
+    # off-by-default fast path explicitly.
+    off._detailed_stats = True
     return off, cache, modules
 
 
@@ -1000,6 +1007,7 @@ def test_prefetch_budget_zero_counted(monkeypatch):
     monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 0)
     off._issue_prefetch(
         "decode",
+        "unclassified",
         num_tokens=1,
         num_misses=0,
         predicted=[("layer.1", 0)],
@@ -1021,7 +1029,12 @@ def test_prefetch_queue_exhausted_when_candidates_run_out_first(monkeypatch):
     monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 100)
     predicted = [("layer.1", 0), ("layer.1", 1)]
     off._issue_prefetch(
-        "decode", num_tokens=1, num_misses=0, predicted=predicted, cur_layer_idx=0
+        "decode",
+        "unclassified",
+        num_tokens=1,
+        num_misses=0,
+        predicted=predicted,
+        cur_layer_idx=0,
     )
     assert off.prefetch_queue_exhausted["decode"] == 1
     assert off.prefetch_budget_limited["decode"] == 0
@@ -1040,7 +1053,12 @@ def test_prefetch_budget_limited_when_ceiling_hit_first(monkeypatch):
     monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 1)
     predicted = [("layer.1", 0), ("layer.1", 1), ("layer.1", 2)]
     off._issue_prefetch(
-        "decode", num_tokens=1, num_misses=0, predicted=predicted, cur_layer_idx=0
+        "decode",
+        "unclassified",
+        num_tokens=1,
+        num_misses=0,
+        predicted=predicted,
+        cur_layer_idx=0,
     )
     assert off.prefetch_budget_limited["decode"] == 1
     assert off.prefetch_queue_exhausted["decode"] == 0
@@ -1578,3 +1596,388 @@ def test_expert_map_buffer_correctly_refilled_between_publishes():
     cache.publish("layer.0", [2, 3])
     assert mods[0]._expert_map[0].item() == -1
     assert mods[0]._expert_map[2].item() != -1
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: 3-way btype classification, hit provenance, 3C miss decomposition,
+# prefetch satisfaction, predictor quality, and iteration/moe_forward timing.
+# All of this is stats-only -- it must never change residency, eviction, or
+# what gets prefetched, only what gets counted.
+# ---------------------------------------------------------------------------
+
+
+class _FakeAttnMetadata:
+    def __init__(self, query_start_loc=None, max_query_len=None):
+        self.query_start_loc = query_start_loc
+        self.max_query_len = max_query_len
+
+
+class _FakeForwardContext:
+    def __init__(self, attn_metadata):
+        self.attn_metadata = attn_metadata
+
+
+def _patch_query_lens(monkeypatch, lens: list[int]) -> None:
+    """Patch `get_forward_context()` so `_compute_btype` sees per-request
+    query lengths `lens` via `query_start_loc = cumsum([0] + lens)`. Leaves
+    `max_query_len` unset so `_batch_bucket`'s own (already-tested) heuristic
+    is unaffected -- these two labels are deliberately independent (see the
+    `BTYPES` module docstring)."""
+    starts = [0]
+    for length in lens:
+        starts.append(starts[-1] + length)
+    qsl = torch.tensor(starts, dtype=torch.int32, device=DEVICE)
+    md = _FakeAttnMetadata(query_start_loc=qsl)
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: _FakeForwardContext(md),
+    )
+
+
+def test_compute_btype_all_multi_token_is_prefill_only(monkeypatch):
+    off, _, _ = _wire()
+    _patch_query_lens(monkeypatch, [5, 3, 7])
+    assert off._compute_btype() == "prefill_only"
+
+
+def test_compute_btype_all_single_token_is_decode_only(monkeypatch):
+    off, _, _ = _wire()
+    _patch_query_lens(monkeypatch, [1, 1, 1])
+    assert off._compute_btype() == "decode_only"
+
+
+def test_compute_btype_mixed_lengths_is_mixed(monkeypatch):
+    off, _, _ = _wire()
+    _patch_query_lens(monkeypatch, [1, 5, 1])
+    assert off._compute_btype() == "mixed"
+
+
+def test_compute_btype_unclassified_without_forward_context():
+    off, _, _ = _wire()
+    assert off._compute_btype() == "unclassified"
+
+
+def test_compute_btype_unclassified_when_query_start_loc_missing(monkeypatch):
+    off, _, _ = _wire()
+    md = _FakeAttnMetadata(query_start_loc=None)
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: _FakeForwardContext(md),
+    )
+    assert off._compute_btype() == "unclassified"
+
+
+def test_pass_btype_computed_once_and_reused_across_layers(monkeypatch):
+    """`_compute_btype` must run exactly once per forward pass (layer 0),
+    not once per layer -- verified by making it drift on each call and
+    checking every layer-step in the pass still lands in the FIRST value."""
+    off, cache, mods = _wire(num_layers=2, E=8, pool_experts=8, waves=1)
+    calls = {"n": 0}
+    labels = ["prefill_only", "decode_only"]
+
+    def fake_compute_btype():
+        label = labels[min(calls["n"], len(labels) - 1)]
+        calls["n"] += 1
+        return label
+
+    monkeypatch.setattr(off, "_compute_btype", fake_compute_btype)
+    tokens = torch.tensor([[0, 1]], device=DEVICE)
+    list(off.iter_expert_waves(mods[0], tokens))
+    list(off.iter_expert_waves(mods[1], tokens))
+    assert calls["n"] == 1  # only layer 0 (cur_idx==0) triggers a recompute
+    stats = off.get_stats()
+    assert stats["btype"]["prefill_only"]["passes"] == 1
+    assert stats["btype"]["decode_only"]["passes"] == 0
+    # both layers' hits/misses landed under the SAME (first) btype.
+    assert stats["btype"]["prefill_only"]["hits"] + stats["btype"]["prefill_only"][
+        "misses"
+    ] == 4  # 2 tokens/step (needed={0,1}) * 2 layers
+
+
+def test_detailed_stats_off_by_default_and_skips_compute_btype(monkeypatch):
+    """Production default (no env vars set): `_detailed_stats` is False, and
+    `_compute_btype` -- which forces a host-device sync that measurably
+    regressed decode ITL/TPOT (see the `_detailed_stats` field docstring) --
+    must never be called. The pre-existing 2-way `bucket_stats`/`hot_hits`
+    instrumentation is untouched by the gate and keeps working exactly as
+    before; only the Phase 8 per-`btype` counters stay at zero (not
+    populated at all, not just unlabeled) -- `get_stats()` still returns a
+    well-formed (all-zero) `btype` section, no exception."""
+    off, cache, mods = _wire(E=8, pool_experts=8, waves=1)
+    off._detailed_stats = False  # override _wire's test default
+    calls = {"n": 0}
+
+    def fake_compute_btype():
+        calls["n"] += 1
+        return "prefill_only"
+
+    monkeypatch.setattr(off, "_compute_btype", fake_compute_btype)
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0, 1]], device=DEVICE)))
+    assert calls["n"] == 0
+    assert off._pass_btype == "unclassified"
+
+    # Pre-existing (ungated) 2-way stats: unaffected.
+    assert off.hot_hits + off.cold_streamed == 2
+    dec = off.bucket_stats["decode"]
+    assert dec["hits"] + dec["misses"] == 2
+
+    # Phase 8 per-btype stats: gated off, genuinely never populated.
+    stats = off.get_stats()
+    assert stats["btype"]["unclassified"]["hits"] == 0
+    assert stats["btype"]["unclassified"]["misses"] == 0
+    assert stats["btype"]["unclassified"]["miss_compulsory"] == 0
+    assert stats["btype"]["unclassified"]["hits_from_demand"] == 0
+
+
+def test_3c_miss_decomposition_compulsory_then_capacity():
+    """A key's first-ever load is a compulsory miss; loading it again after
+    an intervening eviction is a capacity miss."""
+    off, cache, mods = _wire(E=4, pool_experts=3, waves=1)
+    # decode step needing only expert 0 -> compulsory miss (never loaded).
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0]], device=DEVICE)))
+    cst = cache.btype_cache_stats["unclassified"]
+    assert cst.miss_compulsory == 1
+    assert cst.miss_capacity == 0
+
+    # Pool holds only 3 of the 4 experts: loading the other 3 (1, 2, 3) into
+    # a 3-slot pool that already holds expert 0 must evict expert 0 -- it is
+    # the only occupied, unpinned slot once `iter_expert_waves` has returned.
+    cache.load([("layer.0", 1), ("layer.0", 2), ("layer.0", 3)], horizon=set())
+    assert not cache.is_resident("layer.0", 0)
+
+    # Need expert 0 again: it WAS loaded before (in `_ever_loaded`) -> capacity.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0]], device=DEVICE)))
+    assert cst.miss_compulsory == 1
+    assert cst.miss_capacity == 1
+
+
+def test_hit_provenance_demand_vs_prefetch():
+    off, cache, mods = _wire(E=8, pool_experts=8, waves=1)
+    cache.load([("layer.0", 0)], horizon=set(), source="demand")
+    cache.load([("layer.0", 1)], horizon=set(), source="prefetch")
+
+    # A single decode step hitting both -- attribution must split by how
+    # EACH slot was populated, not by the step as a whole.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0, 1]], device=DEVICE)))
+    cst = cache.btype_cache_stats["unclassified"]
+    assert cst.hits_from_demand == 1
+    assert cst.hits_from_prefetch == 1
+    assert cst.first_hits_from_demand == 1
+    assert cst.first_hits_from_prefetch == 1
+
+    # A second hit on the same two (already-hit) slots must NOT double-count
+    # as a first hit.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0, 1]], device=DEVICE)))
+    assert cst.hits_from_demand == 2
+    assert cst.hits_from_prefetch == 2
+    assert cst.first_hits_from_demand == 1
+    assert cst.first_hits_from_prefetch == 1
+
+
+def test_warm_seeded_hit_counts_as_warm_not_demand():
+    off, cache, mods = _wire(E=8, pool_experts=8, waves=1)
+    cache.load([("layer.0", 0)], horizon=set(), source="warm")
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0]], device=DEVICE)))
+    cst = cache.btype_cache_stats["unclassified"]
+    assert cst.hits_from_warm == 1
+    assert cst.hits_from_demand == 0
+
+
+def test_pf_used_vs_pf_wasted_on_eviction():
+    """A prefetched expert that gets hit before eviction is `pf_used`; one
+    that never gets hit is `pf_wasted` -- and the latter also counts as
+    `evictions_of_prefetched_unused`."""
+    off, cache, mods = _wire(E=4, pool_experts=2, waves=1)
+    # A 2-slot pool holding exactly {0, 1} is full -- loading anything else
+    # must evict both (the only two occupied, unpinned slots).
+    cache.load([("layer.0", 0), ("layer.0", 1)], horizon=set(), source="prefetch")
+    # Hit expert 0 only.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0]], device=DEVICE)))
+
+    cache.load([("layer.0", 2), ("layer.0", 3)], horizon=set())
+    cst = cache.btype_cache_stats["unclassified"]
+    assert cst.pf_used == 1
+    assert cst.pf_wasted == 1
+    assert cst.evictions_of_prefetched_unused == 1
+
+
+def test_free_slots_at_load_and_loads_with_eviction_tracked():
+    # E=5 (5 distinct experts) into a 4-slot pool: the 5th load, for an
+    # expert that isn't already resident, must evict.
+    off, cache, mods = _wire(E=5, pool_experts=4, waves=1)
+    cache.load([("layer.0", 0)], horizon=set())  # 4 free slots, no eviction
+    cst = cache.btype_cache_stats["unclassified"]
+    assert cst.free_slots_at_load_count == 1
+    assert cst.free_slots_at_load_sum == 4
+    assert cst.loads_with_eviction == 0
+
+    cache.load([("layer.0", 1), ("layer.0", 2), ("layer.0", 3)], horizon=set())
+    cache.load([("layer.0", 4)], horizon=set())  # pool full -> must evict
+    assert cst.loads_with_eviction == 1
+
+
+def test_satisfaction_full_none_and_na(monkeypatch):
+    off, cache, mods = _wire(
+        num_layers=2, E=8, pool_experts=8, predict_k=2, prefetch_horizon=1
+    )
+    btype = "unclassified"
+
+    # sat_full: budget covers every fetchable candidate.
+    monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 100)
+    off._issue_prefetch(
+        "decode", btype, num_tokens=1, num_misses=0,
+        predicted=[("layer.1", 0), ("layer.1", 1)], cur_layer_idx=0,
+    )
+    pst = off.btype_prefetch[btype]
+    assert pst.sat_full == 1
+    assert pst.sat_none == 0
+    assert pst.sat_na == 0
+
+    # sat_none: budget is 0 -> nothing issued, but candidates existed.
+    monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 0)
+    off._issue_prefetch(
+        "decode", btype, num_tokens=1, num_misses=0,
+        predicted=[("layer.1", 2), ("layer.1", 3)], cur_layer_idx=0,
+    )
+    assert pst.sat_full == 1
+    assert pst.sat_none == 1
+    assert pst.sat_na == 0
+
+    # sat_na: everything predicted is already resident -> nothing TO satisfy,
+    # must be excluded from sat_full/sat_none rather than counted as sat_full.
+    cache.load([("layer.1", 4), ("layer.1", 5)], horizon=set())
+    monkeypatch.setattr(off, "_transfer_budget", lambda *a, **k: 100)
+    off._issue_prefetch(
+        "decode", btype, num_tokens=1, num_misses=0,
+        predicted=[("layer.1", 4), ("layer.1", 5)], cur_layer_idx=0,
+    )
+    assert pst.sat_full == 1
+    assert pst.sat_none == 1
+    assert pst.sat_na == 1
+    assert pst.sat_ratio_count == 2  # the na case is excluded from this denom
+
+
+def test_pf_fetchable_excludes_already_resident_independent_of_budget():
+    """`pf_fetchable` must reflect true candidate demand (predicted AND not
+    resident) even when the budget-limited loop below never gets far enough
+    to see every candidate."""
+    off, cache, mods = _wire(
+        num_layers=2, E=8, pool_experts=8, predict_k=3, prefetch_horizon=1
+    )
+    cache.load([("layer.1", 0)], horizon=set())  # already resident
+    result = off._issue_prefetch(
+        "decode", "unclassified", num_tokens=1, num_misses=0,
+        predicted=[("layer.1", 0), ("layer.1", 1), ("layer.1", 2)],
+        cur_layer_idx=0,
+    )
+    pf_proposed, pf_fetchable, _pf_issued, _budget = result
+    assert pf_proposed == 3
+    assert pf_fetchable == 2  # expert 0 excluded: already resident
+
+
+def test_predictor_quality_recall_and_precision():
+    """`pred_recall`/`pred_precision` score a layer's PRIOR prediction against
+    its true `needed` set once that layer actually executes."""
+    off, cache, mods = _wire(
+        num_layers=2, E=8, pool_experts=8, waves=1, predict_k=2, prefetch_horizon=1
+    )
+    off._t_per_expert_ms = 0.001
+    off._layer_time_ema["decode"] = 1.0
+    off.predictor = DummyFirstKPredictor()  # predicts [0, 1] for k=2
+
+    # layer.0's step predicts layer.1 will need {0, 1} (DummyFirstKPredictor).
+    list(off.iter_expert_waves(mods[0], torch.tensor([[2]], device=DEVICE)))
+    # layer.1 actually needs {1, 5}: 1 of 2 predicted experts was right.
+    list(off.iter_expert_waves(mods[1], torch.tensor([[1, 5]], device=DEVICE)))
+
+    pst = off.btype_prefetch["unclassified"]
+    assert pst.pred_count == 1
+    assert pst.pred_recall_sum == pytest.approx(0.5)  # 1 of {1,5} predicted
+    assert pst.pred_precision_sum == pytest.approx(0.5)  # 1 of {0,1} correct
+
+
+def test_consume_iter_timing_retries_unready_sample_and_records():
+    off, _, _ = _wire()
+    start, end = _FakeEvent(ready=False, elapsed=3.0), _FakeEvent(ready=False)
+    off._pending_iter_timing.append(("decode_only", start, end))
+
+    off._consume_iter_timing()
+    assert off.btype_timing["decode_only"].iter_count == 0
+    assert len(off._pending_iter_timing) == 1  # retried, not discarded
+
+    end.ready = True
+    off._consume_iter_timing()
+    assert off.btype_timing["decode_only"].iter_count == 1
+    assert off.btype_timing["decode_only"].iter_sum_ms == pytest.approx(3.0)
+    assert len(off._pending_iter_timing) == 0
+
+
+def test_consume_moe_timing_retries_unready_sample_and_records():
+    off, _, _ = _wire()
+    start, end = _FakeEvent(ready=False, elapsed=2.5), _FakeEvent(ready=False)
+    off._pending_moe_timing.append(("mixed", start, end))
+
+    off._consume_moe_timing()
+    assert off.btype_timing["mixed"].moe_count == 0
+    assert len(off._pending_moe_timing) == 1
+
+    end.ready = True
+    off._consume_moe_timing()
+    assert off.btype_timing["mixed"].moe_count == 1
+    assert off.btype_timing["mixed"].moe_sum_ms == pytest.approx(2.5)
+
+
+def test_hist_bin_monotonic_and_bounded():
+    from vllm.model_executor.offloader.expert_cache import _HIST_BINS, _hist_bin
+
+    assert _hist_bin(0.0) == 0
+    assert _hist_bin(0.05) == 0  # below the floor clamps to bin 0
+    assert _hist_bin(50_000.0) == _HIST_BINS - 1  # above the ceiling clamps
+    assert _hist_bin(1.0) < _hist_bin(100.0) < _hist_bin(5000.0)
+
+
+def test_btype_metrics_present_for_all_four_labels_with_no_traffic():
+    off, _, _ = _wire()
+    stats = off.get_stats()
+    assert set(stats["btype"].keys()) == {
+        "prefill_only", "mixed", "decode_only", "unclassified",
+    }
+    for bt in stats["btype"].values():
+        assert bt["hit_rate"] == 0.0
+        assert bt["sat_na"] == 0
+        assert bt["iteration_ms"]["count"] == 0
+
+
+def test_dump_stats_json_writes_and_is_valid(tmp_path, monkeypatch):
+    import json
+
+    off, cache, mods = _wire(E=4, pool_experts=4, waves=1)
+    out = tmp_path / "stats.json"
+    monkeypatch.setattr(off, "_stats_json_path", str(out))
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0]], device=DEVICE)))
+    off._dump_stats_json()
+    assert out.exists()
+    payload = json.loads(out.read_text())
+    assert "btype" in payload
+    assert not list(tmp_path.glob("*.tmp.*"))  # atomic rename left no temp file
+
+
+def test_trace_write_buffers_then_flushes_at_threshold(tmp_path, monkeypatch):
+    off, _, _ = _wire()
+    out = tmp_path / "trace.jsonl"
+    monkeypatch.setattr(off, "_trace_path", str(out))
+    monkeypatch.setattr(off, "_TRACE_FLUSH_EVERY", 3)
+    for i in range(2):
+        off._trace_write({"type": "step", "i": i})
+    assert not out.exists()  # below threshold: still buffered
+    off._trace_write({"type": "step", "i": 2})
+    assert out.exists()
+    lines = out.read_text().strip().splitlines()
+    assert len(lines) == 3
+
+
+def test_trace_write_noop_when_env_unset():
+    off, _, _ = _wire()
+    assert off._trace_path == ""
+    off._trace_write({"type": "step"})  # must not raise, nothing buffered
+    assert off._trace_buffer == []

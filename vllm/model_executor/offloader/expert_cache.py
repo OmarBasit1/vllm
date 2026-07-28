@@ -33,10 +33,13 @@ is incompatible with CUDA graph capture. Reuses ``_CpuParamOffloader`` from
 
 import atexit
 import heapq
+import json
+import math
+import os
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -479,6 +482,123 @@ def split_hits_misses(
     return hits, misses
 
 
+# Phase 8: 3-way batch-type label used ONLY for statistics/timing (see
+# ``ExpertCacheOffloader._compute_btype``). Deliberately independent of the
+# 2-way ``bucket`` ("prefill" if the step contains ANY prefill token, else
+# "decode") that drives every EMA/eviction/prefetch-budget decision -- the
+# policy axis this project sweeps groups "prefill_only" and "mixed" together,
+# which is exactly what ``bucket == "prefill"`` already expresses, so the
+# control plane is left alone and this finer label only feeds reporting.
+BTYPES: tuple[str, ...] = ("prefill_only", "mixed", "decode_only", "unclassified")
+
+
+@dataclass
+class _BTypeCacheStats:
+    """Phase 8 residency/eviction diagnostics, one instance per ``btype``,
+    owned by ``_GlobalExpertCache`` (it alone knows per-slot provenance and
+    when an eviction happens). Stats-only: nothing here is read by any
+    eviction/prefetch decision."""
+
+    miss_compulsory: int = 0  # key never loaded before in this process
+    miss_capacity: int = 0  # key was resident before, evicted, now needed again
+    hits_from_prefetch: int = 0
+    hits_from_demand: int = 0
+    hits_from_warm: int = 0
+    first_hits_from_prefetch: int = 0  # first hit of a residency episode
+    first_hits_from_demand: int = 0  # (warm-seeded episodes counted as demand here)
+    evictions: int = 0
+    evictions_of_horizon: int = 0  # last-resort tier was reached
+    evictions_of_prefetched_unused: int = 0  # prefetched, evicted, never hit
+    refetch_within_pass: int = 0  # reloaded < num_layers ticks after eviction
+    pf_used: int = 0  # prefetched key was hit at least once before eviction
+    pf_wasted: int = 0  # prefetched key evicted having never been hit
+    pf_lead_ticks_sum: float = 0.0  # sum of (first_hit_tick - load_tick) for pf_used
+    pf_lead_ticks_count: int = 0
+    free_slots_at_load_sum: int = 0
+    free_slots_at_load_count: int = 0
+    loads_with_eviction: int = 0
+
+
+_HIST_BINS = 64
+_HIST_MIN_MS = 0.1
+_HIST_MAX_MS = 10_000.0
+
+
+def _hist_bin(ms: float) -> int:
+    """Log-spaced histogram bin index in ``[0, _HIST_BINS)`` covering
+    ``[_HIST_MIN_MS, _HIST_MAX_MS]`` ms, used for the iteration/moe_forward
+    timing distributions (see ``_BTypeTimingStats``)."""
+    if ms <= _HIST_MIN_MS:
+        return 0
+    if ms >= _HIST_MAX_MS:
+        return _HIST_BINS - 1
+    frac = math.log10(ms / _HIST_MIN_MS) / math.log10(_HIST_MAX_MS / _HIST_MIN_MS)
+    return min(_HIST_BINS - 1, max(0, int(frac * _HIST_BINS)))
+
+
+@dataclass
+class _BTypeTimingStats:
+    """Per-``btype`` iteration-time distributions (PLAN §3), owned by
+    ``ExpertCacheOffloader``. ``iteration_ms`` spans one layer-0-entry to the
+    next (full engine iteration: forward + sampling + scheduling), attributed
+    to the PRIOR pass's ``btype`` (the one that just finished). ``moe_forward_ms``
+    spans layer-0-entry to the last layer's compute end within the SAME pass,
+    isolating the MoE/offloader path from engine overhead."""
+
+    iter_count: int = 0
+    iter_sum_ms: float = 0.0
+    iter_min_ms: float = math.inf
+    iter_max_ms: float = 0.0
+    iter_hist: list[int] = field(default_factory=lambda: [0] * _HIST_BINS)
+    moe_count: int = 0
+    moe_sum_ms: float = 0.0
+    moe_min_ms: float = math.inf
+    moe_max_ms: float = 0.0
+    moe_hist: list[int] = field(default_factory=lambda: [0] * _HIST_BINS)
+
+    def record(self, elapsed_ms: float, *, iteration: bool) -> None:
+        if iteration:
+            self.iter_count += 1
+            self.iter_sum_ms += elapsed_ms
+            self.iter_min_ms = min(self.iter_min_ms, elapsed_ms)
+            self.iter_max_ms = max(self.iter_max_ms, elapsed_ms)
+            self.iter_hist[_hist_bin(elapsed_ms)] += 1
+        else:
+            self.moe_count += 1
+            self.moe_sum_ms += elapsed_ms
+            self.moe_min_ms = min(self.moe_min_ms, elapsed_ms)
+            self.moe_max_ms = max(self.moe_max_ms, elapsed_ms)
+            self.moe_hist[_hist_bin(elapsed_ms)] += 1
+
+
+@dataclass
+class _BTypePrefetchStats:
+    """Per-``btype`` prefetch-request accounting (PLAN §2.3-2.6), owned by
+    ``ExpertCacheOffloader`` and updated once per layer-step from
+    ``_issue_prefetch``. ``pf_fetchable`` (predicted AND not already resident)
+    is the honest denominator for satisfaction -- ``pf_proposed`` alone is
+    inflated during prefill, where P7.3 bypasses the predictor and proposes
+    every expert of the upcoming layer unconditionally."""
+
+    pf_proposed_sum: int = 0
+    pf_fetchable_sum: int = 0
+    pf_issued_sum: int = 0
+    pf_budget_sum: int = 0
+    pf_budget_count: int = 0
+    sat_full: int = 0  # pf_issued == pf_fetchable (and > 0)
+    sat_none: int = 0  # pf_issued == 0 (and pf_fetchable > 0)
+    sat_ge_half: int = 0
+    sat_na: int = 0  # pf_fetchable == 0: nothing to satisfy (excluded from sat_*)
+    sat_ratio_sum: float = 0.0
+    sat_ratio_count: int = 0
+    sat_histogram: list[int] = field(default_factory=lambda: [0] * 10)
+    pred_recall_sum: float = 0.0
+    pred_precision_sum: float = 0.0
+    pred_count: int = 0
+    bytes_demand: int = 0
+    bytes_prefetch: int = 0
+
+
 class _GlobalExpertCache:
     """One GPU pool of expert rows shared across all MoE layers.
 
@@ -570,6 +690,21 @@ class _GlobalExpertCache:
         self._max_freq = 0.0  # running max, for normalizing freq into [0, 1]
         self._step_pinned: set[Key] = set()  # current step's working set --
         # the ONLY eviction restriction; no separate "always-on" protection tier.
+
+        # Phase 8 (stats-only): per-slot provenance for hit attribution and
+        # prefetch usefulness, and per-key bookkeeping for the 3C miss split
+        # and thrash detection. None of this feeds any eviction/prefetch
+        # decision -- see ``_BTypeCacheStats``.
+        self.slot_source: dict[int, str] = {}  # slot -> "demand"|"prefetch"|"warm"
+        self.slot_episode_hit: dict[int, bool] = {}  # hit at least once this residency
+        self.slot_load_tick: dict[int, int] = {}
+        self.slot_first_hit_tick: dict[int, int | None] = {}
+        self._ever_loaded: set[Key] = set()  # for compulsory-vs-capacity miss split
+        # last eviction tick per key, for `refetch_within_pass` thrash detection
+        self._evicted_tick: dict[Key, int] = {}
+        self.btype_cache_stats: dict[str, _BTypeCacheStats] = defaultdict(
+            _BTypeCacheStats
+        )
 
         self._copy_stream: torch.cuda.Stream | None = None
         # P7.12: lazily-created, reused across every `load()` call -- see
@@ -850,6 +985,8 @@ class _GlobalExpertCache:
         horizon: set[Key],
         cur_layer_idx: int = 0,
         bucket: str = "decode",
+        source: str = "demand",
+        btype: str = "unclassified",
     ) -> "torch.cuda.Event | None":
         """Make ``keys`` resident, evicting as needed, and return a completion
         event (None on CPU / when nothing to load).
@@ -859,13 +996,19 @@ class _GlobalExpertCache:
         other resident expert is a fair eviction candidate. The fork-event
         discipline keeps a copy from overwriting a slot a prior wave's compute
         is still reading. ``bucket`` selects the eviction policy (P7.8; see
-        ``_eviction_for``).
+        ``_eviction_for``). ``source`` ("demand"|"prefetch"|"warm") and
+        ``btype`` are stats-only labels (Phase 8): they feed
+        ``btype_cache_stats``/``slot_source`` and never affect what gets
+        loaded or evicted.
         """
         to_load = [k for k in keys if k not in self.key_to_slot]
         if not to_load:
             return None
 
         free = self._free_slots()
+        cstats = self.btype_cache_stats[btype]
+        cstats.free_slots_at_load_sum += len(free)
+        cstats.free_slots_at_load_count += 1
         need_evict = max(0, len(to_load) - len(free))
         victims = (
             self._pick_victims(need_evict, horizon, cur_layer_idx, bucket)
@@ -880,12 +1023,31 @@ class _GlobalExpertCache:
                 f"{len(free) + len(victims)} available (pinned "
                 f"{len(self._step_pinned)})."
             )
+        if victims:
+            cstats.loads_with_eviction += 1
         for vkey in victims:
             vslot = self.key_to_slot.pop(vkey)
+            vsource = self.slot_source.pop(vslot, "demand")
+            vhit = self.slot_episode_hit.pop(vslot, False)
+            vload_tick = self.slot_load_tick.pop(vslot, self._tick)
+            vfirst_hit = self.slot_first_hit_tick.pop(vslot, None)
             self.slot_to_key[vslot] = None
             self._occupied_slots.discard(vslot)
             self._free_slots_set.add(vslot)
             free.append(vslot)
+            self._evicted_tick[vkey] = self._tick
+            cstats.evictions += 1
+            if vkey in horizon:
+                cstats.evictions_of_horizon += 1
+            if vsource == "prefetch":
+                if vhit:
+                    cstats.pf_used += 1
+                    if vfirst_hit is not None:
+                        cstats.pf_lead_ticks_sum += vfirst_hit - vload_tick
+                        cstats.pf_lead_ticks_count += 1
+                else:
+                    cstats.pf_wasted += 1
+                    cstats.evictions_of_prefetched_unused += 1
 
         if self._cuda:
             # P7.12: reuse one persistent non-timing Event instead of
@@ -903,12 +1065,12 @@ class _GlobalExpertCache:
             xfer_start = torch.cuda.Event(enable_timing=True)
             xfer_start.record(self._copy_stream)
             with torch.cuda.stream(self._copy_stream):
-                self._copy_into(to_load, free)
+                self._copy_into(to_load, free, source, btype, cstats)
             ev = torch.cuda.Event(enable_timing=True)
             ev.record(self._copy_stream)
             self._transfer_timing_pending.append((len(to_load), xfer_start, ev))
             return ev
-        self._copy_into(to_load, free)
+        self._copy_into(to_load, free, source, btype, cstats)
         return None
 
     def drain_transfer_timing(self) -> None:
@@ -975,16 +1137,38 @@ class _GlobalExpertCache:
             self._transfer_marginal_ms_ema = slope
             self._transfer_fixed_ms_ema = max(0.0, intercept)
 
-    def _copy_into(self, keys: list[Key], free: list[int]) -> None:
+    def _copy_into(
+        self,
+        keys: list[Key],
+        free: list[int],
+        source: str = "demand",
+        btype: str = "unclassified",
+        cstats: "_BTypeCacheStats | None" = None,
+    ) -> None:
         for (layer, gid), slot in zip(keys, free):
+            key = (layer, gid)
             for name in self.param_names:
                 self.pool[name][slot].copy_(
                     self.layer_cpu[layer][name][gid], non_blocking=self._cuda
                 )
-            self.slot_to_key[slot] = (layer, gid)
-            self.key_to_slot[(layer, gid)] = slot
+            self.slot_to_key[slot] = key
+            self.key_to_slot[key] = slot
             self._free_slots_set.discard(slot)
             self._occupied_slots.add(slot)
+            # Phase 8 (stats-only): record provenance for hit attribution
+            # (see `load()`'s eviction loop) and detect capacity misses /
+            # thrash. Never affects residency or eviction.
+            self.slot_source[slot] = source
+            self.slot_episode_hit[slot] = False
+            self.slot_load_tick[slot] = self._tick
+            self.slot_first_hit_tick[slot] = None
+            if cstats is not None:
+                evicted_at = self._evicted_tick.get(key)
+                if evicted_at is not None and self._tick - evicted_at < max(
+                    1, len(self._layer_idx_of)
+                ):
+                    cstats.refetch_within_pass += 1
+            self._ever_loaded.add(key)
 
     def publish(self, layer: str, gids: list[int]) -> None:
         """Point the module's params at the shared pool directly and register
@@ -1165,13 +1349,13 @@ class ExpertCacheOffloader(BaseOffloader):
         # instead of a single slot, so a batch this step doesn't need is not
         # force-waited on and not silently dropped either; see
         # `_wait_for_pending_prefetch`.
-        self._pending_prefetch: deque[tuple["torch.cuda.Event", frozenset]] = deque()
+        self._pending_prefetch: deque[tuple[torch.cuda.Event, frozenset]] = deque()
 
         # P7.12: free-list of reusable wave-compute timing Events (the
         # highest-volume Event-creation site: up to 2/wave, 2 waves/layer,
         # 48 layers). Populated by `_release_pooled_events` once a
         # `_pending_timing` entry holding them is popped (fully consumed).
-        self._event_pool: list["torch.cuda.Event"] = []
+        self._event_pool: list[torch.cuda.Event] = []
 
         # Timing-accuracy diagnostics (2026-07-24): how many compute-timing
         # samples actually fed the EMA (`_timing_resolved_count`), and how
@@ -1195,7 +1379,7 @@ class ExpertCacheOffloader(BaseOffloader):
         # that real (measured) idle copy-engine time unlocks more prefetch.
         self._layer_gap_ema: dict[str, float | None] = {"prefill": None, "decode": None}
         self._pending_gap_timing: deque[tuple] = deque()
-        self._last_step_done_ev: "torch.cuda.Event | None" = None
+        self._last_step_done_ev: torch.cuda.Event | None = None
         self._last_step_bucket: str | None = None
         self._gap_resolved_count: dict[str, int] = {"prefill": 0, "decode": 0}
 
@@ -1261,6 +1445,73 @@ class ExpertCacheOffloader(BaseOffloader):
         self.prefetch_budget_limited: dict[str, int] = {"prefill": 0, "decode": 0}
         self.prefetch_budget_sum: dict[str, int] = {"prefill": 0, "decode": 0}
         self.prefetch_budget_count: dict[str, int] = {"prefill": 0, "decode": 0}
+
+        # -- Phase 8: 3-way batch-type stats (stats-only, see `BTYPES`) -----
+        # `_pass_btype` is computed once per forward pass (layer index 0) via
+        # `_compute_btype` and reused for the remaining layers of that pass;
+        # `_btype_counts` is a sanity-check tally (see PLAN §1) confirming all
+        # three labels actually occur rather than one being vanishingly rare.
+        self._pass_btype: str = "unclassified"
+        self._btype_counts: dict[str, int] = dict.fromkeys(BTYPES, 0)
+        self.btype_prefetch: dict[str, _BTypePrefetchStats] = defaultdict(
+            _BTypePrefetchStats
+        )
+        self.btype_timing: dict[str, _BTypeTimingStats] = defaultdict(
+            _BTypeTimingStats
+        )
+        # Most recent prediction made FOR this layer by an earlier layer-step
+        # (grouped out of `_predict_upcoming`'s flat per-step result), so that
+        # once the layer actually executes we can score `predict()` against
+        # the truth (`needed`) independent of whether the cache had room /
+        # budget to act on it -- see `pred_recall`/`pred_precision`.
+        self._last_prediction_for: dict[str, list[int]] = {}
+
+        # Iteration/moe_forward timing (PLAN §3): CUDA events at layer-0 entry
+        # bracket one full engine iteration (`iteration_ms`, closed out one
+        # pass later) and, within the same pass, the MoE-only span through the
+        # last layer's compute end (`moe_forward_ms`). Reuses the never-discard
+        # deque pattern already established for `_pending_timing`/
+        # `_pending_gap_timing`.
+        self._pass_start_ev: torch.cuda.Event | None = None
+        self._moe_start_ev: torch.cuda.Event | None = None
+        _IterTimingEntry = tuple[str, "torch.cuda.Event", "torch.cuda.Event"]
+        self._pending_iter_timing: deque[_IterTimingEntry] = deque()
+        self._pending_moe_timing: deque[_IterTimingEntry] = deque()
+
+        # Output plumbing (PLAN §4): both env-gated, off by default.
+        # `VLLM_EXPERT_CACHE_STATS_JSON`: full `get_stats()` dict, rewritten
+        # atomically every `_STATS_LOG_INTERVAL` passes and at exit -- unlike
+        # the atexit-only final log line, this survives a SIGTERM kill (the
+        # sweep harness's normal shutdown path never reaches atexit handlers).
+        self._stats_json_path = os.environ.get("VLLM_EXPERT_CACHE_STATS_JSON", "")
+        # `VLLM_EXPERT_CACHE_TRACE`: one JSONL record per layer-step (hit/miss/
+        # prefetch accounting) plus one record per resolved iteration/
+        # moe_forward timing sample, buffered and flushed periodically.
+        self._trace_path = os.environ.get("VLLM_EXPERT_CACHE_TRACE", "")
+        self._trace_buffer: list[str] = []
+        self._TRACE_FLUSH_EVERY = 200
+
+        # `_detailed_stats`: master gate for the Phase 8 per-btype/provenance/
+        # predictor-quality machinery, on by default whenever something would
+        # actually consume it (a stats-JSON or trace path is configured) or
+        # when explicitly requested via VLLM_EXPERT_CACHE_DETAILED_STATS.
+        # Measured (2026-07-27, ShareGPT b4): computing `_compute_btype()`
+        # unconditionally added an EXTRA host-device sync at the very top of
+        # every pass, ahead of the P7.11-ordered async predictor/`unique()`
+        # launches this file otherwise carefully pipelines -- a fixed
+        # per-pass cost that decode (many small, latency-sensitive passes)
+        # pays far more of than prefill (few large, compute-dominated
+        # passes) pays, matching the observed +5.8%/+7.1% TPOT/ITL vs
+        # -1.1%/+0.1% TTFT split. Gating the sync (and the other per-layer
+        # Python bookkeeping this phase adds) behind an opt-in flag restores
+        # default-path parity with pre-Phase-8 behavior; enabling it (e.g.
+        # for the eviction-policy matrix, PLAN §5) accepts that cost in
+        # exchange for the finer-grained stats.
+        self._detailed_stats = bool(
+            os.environ.get("VLLM_EXPERT_CACHE_DETAILED_STATS")
+            or self._stats_json_path
+            or self._trace_path
+        )
 
     # -- module discovery (mirrors the prefetch/uva backends) --------------
     def wrap_modules(
@@ -1402,7 +1653,7 @@ class ExpertCacheOffloader(BaseOffloader):
             if not always_on:
                 continue
             keys = [(layer_name, g) for g in always_on]
-            self._cache.load(keys, horizon=set())
+            self._cache.load(keys, horizon=set(), source="warm")
 
     def _always_on_experts(self, layer_name: str) -> list[int]:
         return []
@@ -1469,6 +1720,23 @@ class ExpertCacheOffloader(BaseOffloader):
     def resident_bytes(self) -> int:
         return self._resident_bytes
 
+    @staticmethod
+    def _resolve_attn_metadata():
+        """Best-effort lookup of the current step's (single) attention
+        metadata object from the forward context; `None` if unavailable
+        (e.g. in a unit test with no forward context), never raises."""
+        try:
+            from vllm.forward_context import get_forward_context
+
+            md = get_forward_context().attn_metadata
+            if isinstance(md, (list, tuple)):
+                md = md[0] if md else None
+            if isinstance(md, dict) and md:
+                md = next(iter(md.values()))
+            return md
+        except Exception:
+            return None
+
     def _batch_bucket(self, topk_ids: torch.Tensor) -> str:
         """'prefill' if the batch contains any prefill tokens, else 'decode'.
 
@@ -1482,26 +1750,47 @@ class ExpertCacheOffloader(BaseOffloader):
         otherwise silently stays 0, which reads as "no prefill" and
         misclassified every step as decode."""
         num_tokens = topk_ids.shape[0]
-        try:
-            from vllm.forward_context import get_forward_context
-
-            md = get_forward_context().attn_metadata
-            if isinstance(md, (list, tuple)):
-                md = md[0] if md else None
-            if isinstance(md, dict) and md:
-                md = next(iter(md.values()))
-            mql = getattr(md, "max_query_len", None)
-            if mql is not None:
-                return "prefill" if mql > 1 else "decode"
-            npt = getattr(md, "num_prefill_tokens", None)
-            if npt is not None:
-                return "prefill" if npt > 0 else "decode"
-            nr = getattr(md, "num_reqs", None)
-            if nr is not None:
-                return "prefill" if num_tokens > nr else "decode"
-        except Exception:
-            pass
+        md = self._resolve_attn_metadata()
+        mql = getattr(md, "max_query_len", None)
+        if mql is not None:
+            return "prefill" if mql > 1 else "decode"
+        npt = getattr(md, "num_prefill_tokens", None)
+        if npt is not None:
+            return "prefill" if npt > 0 else "decode"
+        nr = getattr(md, "num_reqs", None)
+        if nr is not None:
+            return "prefill" if num_tokens > nr else "decode"
         return "decode" if num_tokens <= 1 else "prefill"
+
+    def _compute_btype(self) -> str:
+        """Phase 8: 3-way batch-type label used only for stats/timing (see
+        the `BTYPES` module docstring) -- independent of `_batch_bucket`'s
+        2-way control-plane label. Derived from `query_start_loc` (each
+        request's start offset in the flattened token dim): `.diff()` gives
+        each request's query length this step, and length 1 is a pure-decode
+        row (the same test `_batch_bucket` uses via `max_query_len`).
+        Deliberately does NOT use `num_prefill_reqs`/`num_decode_reqs` --
+        like `num_prefill_tokens` (see `_batch_bucket`'s docstring), those
+        are only populated under FA2 decode-context-parallelism and silently
+        read 0 otherwise. Falls back to "unclassified" (tallied separately in
+        `_btype_counts`, never silently folded into a real label) whenever no
+        forward context / no `query_start_loc` is available."""
+        md = self._resolve_attn_metadata()
+        qsl = getattr(md, "query_start_loc", None)
+        if qsl is None or qsl.numel() < 2:
+            return "unclassified"
+        try:
+            lens = (qsl[1:] - qsl[:-1]).tolist()
+        except Exception:
+            return "unclassified"
+        if not lens:
+            return "unclassified"
+        n_decode = sum(1 for length in lens if length == 1)
+        if n_decode == 0:
+            return "prefill_only"
+        if n_decode == len(lens):
+            return "decode_only"
+        return "mixed"
 
     def _upcoming_layers(self, cur_idx: int) -> list[int]:
         """Layer indices to predict for, up to `prefetch_horizon` steps ahead
@@ -1716,6 +2005,37 @@ class ExpertCacheOffloader(BaseOffloader):
             )
             self._gap_resolved_count[bucket] += 1
 
+    def _consume_iter_timing(self) -> None:
+        """Resolve completed `iteration_ms` samples (PLAN §3): one full
+        engine iteration, from one pass's layer-0 entry to the next's.
+        Never-discard deque, mirroring `_consume_timing`/`_consume_gap_timing`."""
+        pending = self._pending_iter_timing
+        while pending:
+            btype, start, end = pending[0]
+            if not end.query():
+                break
+            pending.popleft()
+            elapsed = start.elapsed_time(end)
+            self.btype_timing[btype].record(elapsed, iteration=True)
+            self._trace_write(
+                {"type": "iter_timing", "btype": btype, "elapsed_ms": elapsed}
+            )
+
+    def _consume_moe_timing(self) -> None:
+        """Resolve completed `moe_forward_ms` samples (PLAN §3): layer-0
+        entry through the last layer's compute end, within one pass."""
+        pending = self._pending_moe_timing
+        while pending:
+            btype, start, end = pending[0]
+            if not end.query():
+                break
+            pending.popleft()
+            elapsed = start.elapsed_time(end)
+            self.btype_timing[btype].record(elapsed, iteration=False)
+            self._trace_write(
+                {"type": "moe_timing", "btype": btype, "elapsed_ms": elapsed}
+            )
+
     def _wait_for_pending_prefetch(self, needed_keys: set[Key]) -> None:
         """Wait only for in-flight prefetch batches this step will actually
         publish (read via a main-stream D2D copy out of the pool) -- not a
@@ -1757,6 +2077,8 @@ class ExpertCacheOffloader(BaseOffloader):
         cuda = cache._cuda
         self._consume_timing(layer)
         self._consume_gap_timing()
+        self._consume_iter_timing()
+        self._consume_moe_timing()
         if cuda:
             cache.drain_transfer_timing()
 
@@ -1769,6 +2091,37 @@ class ExpertCacheOffloader(BaseOffloader):
             self._last_step_done_ev = None
 
         cur_idx = self._layer_index[layer]
+
+        # Phase 8: the 3-way stats-only `btype` label is computed once per
+        # forward pass (layer 0) and reused for the rest of the pass -- see
+        # the `BTYPES` docstring for why this is independent of `bucket`
+        # below. `iteration_ms` (one full engine iteration) is closed out
+        # here too: it spans this pass's layer-0 entry back to the PRIOR
+        # pass's layer-0 entry, so it is attributed to the prior pass's
+        # (now-finished) `btype`, not the one about to start.
+        if cur_idx == 0:
+            # Gated behind `_detailed_stats`: `_compute_btype()` forces a
+            # host-device sync (see the `_detailed_stats` field docstring for
+            # why that's costly specifically on the decode path). When not
+            # detailed, skip it entirely -- every btype-keyed counter then
+            # just accumulates under "unclassified", identical in shape to
+            # the detailed path, only unlabeled.
+            new_btype = (
+                self._compute_btype() if self._detailed_stats else "unclassified"
+            )
+            self._btype_counts[new_btype] += 1
+            if cuda and self._detailed_stats:
+                new_pass_start = torch.cuda.Event(enable_timing=True)
+                new_pass_start.record()
+                if self._pass_start_ev is not None:
+                    self._pending_iter_timing.append(
+                        (self._pass_btype, self._pass_start_ev, new_pass_start)
+                    )
+                self._pass_start_ev = new_pass_start
+                self._moe_start_ev = new_pass_start
+            self._pass_btype = new_btype
+        btype = self._pass_btype
+
         bucket = self._batch_bucket(topk_ids)
         num_tokens = topk_ids.shape[0]
         top_k = topk_ids.shape[1] if topk_ids.dim() > 1 else 1
@@ -1793,8 +2146,37 @@ class ExpertCacheOffloader(BaseOffloader):
         predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
         horizon = set(predicted)
 
+        # Phase 8 (gated by `_detailed_stats`): stash this step's prediction
+        # for each of ITS upcoming layers, so that when each of THOSE layers
+        # actually executes we can score `predict()` against the truth --
+        # see `pred_recall`/`pred_precision` below and `_BTypePrefetchStats`.
+        if self._detailed_stats and predicted:
+            by_layer: dict[str, list[int]] = {}
+            for lname, gid in predicted:
+                by_layer.setdefault(lname, []).append(gid)
+            self._last_prediction_for.update(by_layer)
+
         needed = needed_gpu.tolist()
         self._update_working_set_ema(bucket, len(needed))
+
+        # Phase 8: score the prediction a PRIOR layer-step made for THIS
+        # layer, now that its true `needed` set is known. Independent of
+        # whether the cache had budget/room to act on the prediction.
+        if self._detailed_stats:
+            prev_pred = self._last_prediction_for.pop(layer, None)
+            if prev_pred is not None:
+                pred_set = set(prev_pred)
+                needed_set = set(needed)
+                inter = len(pred_set & needed_set)
+                pstats = self.btype_prefetch[btype]
+                pstats.pred_recall_sum += (
+                    inter / len(needed_set) if needed_set else 0.0
+                )
+                pstats.pred_precision_sum += (
+                    inter / len(pred_set) if pred_set else 0.0
+                )
+                pstats.pred_count += 1
+
         if cuda:
             # P7.9: only wait for in-flight prefetch batches this step will
             # actually publish (read via a main-stream D2D copy) -- not a
@@ -1810,12 +2192,47 @@ class ExpertCacheOffloader(BaseOffloader):
         self.bucket_stats[bucket]["hits"] += len(hits)
         self.bucket_stats[bucket]["misses"] += len(misses)
 
+        # Phase 8 (gated by `_detailed_stats`): 3C miss decomposition and
+        # hit-provenance attribution (stats-only -- see `_BTypeCacheStats`).
+        # Must run AFTER `cache.bump` so `cache._tick` reflects this step
+        # when a first-hit tick is recorded.
+        if self._detailed_stats:
+            cstats = cache.btype_cache_stats[btype]
+            for g in misses:
+                if (layer, g) in cache._ever_loaded:
+                    cstats.miss_capacity += 1
+                else:
+                    cstats.miss_compulsory += 1
+            for g in hits:
+                slot = cache.key_to_slot[(layer, g)]
+                src = cache.slot_source.get(slot, "demand")
+                if src == "prefetch":
+                    cstats.hits_from_prefetch += 1
+                elif src == "warm":
+                    cstats.hits_from_warm += 1
+                else:
+                    cstats.hits_from_demand += 1
+                if not cache.slot_episode_hit.get(slot, False):
+                    cache.slot_episode_hit[slot] = True
+                    cache.slot_first_hit_tick[slot] = cache._tick
+                    if src == "prefetch":
+                        cstats.first_hits_from_prefetch += 1
+                    else:
+                        cstats.first_hits_from_demand += 1
+
         # Reserve the whole current-iteration working set before any eviction.
         cache.pin_step({(layer, g) for g in needed})
         miss_event = cache.load(
-            [(layer, g) for g in misses], horizon, cur_idx, bucket
+            [(layer, g) for g in misses],
+            horizon,
+            cur_idx,
+            bucket,
+            source="demand",
+            btype=btype,
         )
-        self.bytes_streamed += len(misses) * cache.per_expert_bytes
+        nbytes_demand = len(misses) * cache.per_expert_bytes
+        self.bytes_streamed += nbytes_demand
+        self.btype_prefetch[btype].bytes_demand += nbytes_demand
 
         # Each wave gets its own (start, end) event pair bracketing only its
         # compute kernel(s). Under waves=2 this deliberately excludes the
@@ -1873,6 +2290,20 @@ class ExpertCacheOffloader(BaseOffloader):
                 end_ev1.record()
                 compute_events.append((start_ev1, end_ev1))
 
+        # Phase 8 (gated by `_detailed_stats`): close out `moe_forward_ms`
+        # (layer-0 entry through this layer's compute end) when this is the
+        # pass's last layer. Reuses `self._moe_start_ev`, set at the top of
+        # this call when `cur_idx==0`.
+        if (
+            cuda
+            and self._detailed_stats
+            and cur_idx == len(self._layer_order) - 1
+            and compute_events
+        ):
+            moe_end_ev = torch.cuda.Event(enable_timing=True)
+            moe_end_ev.record()
+            self._pending_moe_timing.append((btype, self._moe_start_ev, moe_end_ev))
+
         if compute_events:
             pending = self._pending_timing.setdefault(layer, deque())
             if pending:
@@ -1882,7 +2313,9 @@ class ExpertCacheOffloader(BaseOffloader):
                 self._timing_would_have_discarded_count[bucket] += 1
             pending.append((bucket, num_tokens, compute_events))
 
-        self._issue_prefetch(bucket, num_tokens, len(misses), predicted, cur_idx)
+        pf_result = self._issue_prefetch(
+            bucket, btype, num_tokens, len(misses), predicted, cur_idx
+        )
         if cuda:
             done_ev = torch.cuda.Event(enable_timing=True)
             done_ev.record()
@@ -1890,49 +2323,119 @@ class ExpertCacheOffloader(BaseOffloader):
             self._last_step_bucket = bucket
         cache.unpin_step()
         self._maybe_log_stats(cur_idx)
+        self._trace_write(
+            {
+                "type": "step",
+                "layer": layer,
+                "layer_idx": cur_idx,
+                "bucket": bucket,
+                "btype": btype,
+                "num_tokens": num_tokens,
+                "hits": len(hits),
+                "misses": len(misses),
+                "pf_proposed": pf_result[0],
+                "pf_fetchable": pf_result[1],
+                "pf_issued": pf_result[2],
+                "pf_budget": pf_result[3],
+            }
+        )
 
     def _issue_prefetch(
         self,
         bucket: str,
+        btype: str,
         num_tokens: int,
         num_misses: int,
         predicted: list[Key],
         cur_layer_idx: int,
-    ) -> None:
+    ) -> tuple[int, int, int, int]:
+        """Issue speculative prefetch for `predicted`, budgeted by
+        `_transfer_budget`. Returns `(pf_proposed, pf_fetchable, pf_issued,
+        budget)` for the caller's trace record; the same values also feed
+        `btype_prefetch`'s cumulative satisfaction/usefulness stats
+        (Phase 8, stats-only -- see `_BTypePrefetchStats`).
+        """
         assert self._cache is not None
-        budget = self._transfer_budget(bucket, num_tokens, num_misses)
-        if budget <= 0 or self.prefetch_horizon == 0:
-            self.prefetch_budget_zero[bucket] += 1
-            return
-        self.prefetch_budget_sum[bucket] += budget
-        self.prefetch_budget_count[bucket] += 1
+        pstats = self.btype_prefetch[btype]
         # `predicted` is the single per-step predictor query (priority order,
         # upcoming layers only -- current/past layers are stale by construction
         # and never enqueued; cyclic near the end of a pass, see
         # `_upcoming_layers`). Its set is the eviction-protection horizon.
         horizon = set(predicted)
-        queue: deque[Key] = deque(predicted)
-        batch: list[Key] = []
-        while queue and len(batch) < budget:
-            key = queue.popleft()
-            if self._cache.is_resident(*key):  # promote-on-hit / already there
-                continue
-            batch.append(key)
-        # Disambiguate WHY the loop stopped: candidates ran out first (more
-        # transfer budget would not have helped this step) vs the budget
-        # ceiling was hit while candidates remained (more budget WOULD help).
-        if queue:
-            self.prefetch_budget_limited[bucket] += 1
+        pf_proposed = len(predicted)
+        # `pf_fetchable`: predicted AND not already resident -- the honest
+        # denominator for "were the prefetch requests satisfied" (unlike
+        # `pf_proposed`, which during prefill is a constant: P7.3 bypasses
+        # the predictor and proposes every expert of the upcoming layer
+        # unconditionally). Computed independent of `budget` so it reflects
+        # true candidate demand, not how much of it the loop below got to.
+        # Gated by `_detailed_stats` (Phase 8): the set-diff itself is cheap,
+        # but it's one more thing on the decode critical path with nothing to
+        # show for it when nothing is consuming these stats.
+        if self._detailed_stats:
+            pf_fetchable = len(horizon - self._cache.key_to_slot.keys())
+            pstats.pf_proposed_sum += pf_proposed
+            pstats.pf_fetchable_sum += pf_fetchable
         else:
-            self.prefetch_queue_exhausted[bucket] += 1
-        if not batch:
-            return
-        ev = self._cache.load(batch, horizon, cur_layer_idx, bucket)
-        self.prefetch_loaded += len(batch)
-        self.bucket_stats[bucket]["prefetch_loaded"] += len(batch)
-        self.bytes_streamed += len(batch) * self._cache.per_expert_bytes
-        if ev is not None:
-            self._pending_prefetch.append((ev, frozenset(batch)))
+            pf_fetchable = 0
+
+        budget = self._transfer_budget(bucket, num_tokens, num_misses)
+        pf_issued = 0
+        if budget <= 0 or self.prefetch_horizon == 0:
+            self.prefetch_budget_zero[bucket] += 1
+        else:
+            self.prefetch_budget_sum[bucket] += budget
+            self.prefetch_budget_count[bucket] += 1
+            pstats.pf_budget_sum += budget
+            pstats.pf_budget_count += 1
+            queue: deque[Key] = deque(predicted)
+            batch: list[Key] = []
+            while queue and len(batch) < budget:
+                key = queue.popleft()
+                if self._cache.is_resident(*key):  # promote-on-hit / already there
+                    continue
+                batch.append(key)
+            # Disambiguate WHY the loop stopped: candidates ran out first (more
+            # transfer budget would not have helped this step) vs the budget
+            # ceiling was hit while candidates remained (more budget WOULD help).
+            if queue:
+                self.prefetch_budget_limited[bucket] += 1
+            else:
+                self.prefetch_queue_exhausted[bucket] += 1
+            pf_issued = len(batch)
+            if batch:
+                ev = self._cache.load(
+                    batch,
+                    horizon,
+                    cur_layer_idx,
+                    bucket,
+                    source="prefetch",
+                    btype=btype,
+                )
+                self.prefetch_loaded += len(batch)
+                self.bucket_stats[bucket]["prefetch_loaded"] += len(batch)
+                nbytes = len(batch) * self._cache.per_expert_bytes
+                self.bytes_streamed += nbytes
+                pstats.bytes_prefetch += nbytes
+                if ev is not None:
+                    self._pending_prefetch.append((ev, frozenset(batch)))
+
+        if self._detailed_stats:
+            pstats.pf_issued_sum += pf_issued
+            if pf_fetchable == 0:
+                pstats.sat_na += 1
+            else:
+                r = pf_issued / pf_fetchable
+                pstats.sat_ratio_sum += r
+                pstats.sat_ratio_count += 1
+                pstats.sat_histogram[min(9, int(r * 10))] += 1
+                if r >= 1.0:
+                    pstats.sat_full += 1
+                elif r <= 0.0:
+                    pstats.sat_none += 1
+                if r >= 0.5:
+                    pstats.sat_ge_half += 1
+        return pf_proposed, pf_fetchable, pf_issued, budget
 
     def _bucket_metrics(self, bucket: str) -> dict[str, float]:
         s = self.bucket_stats[bucket]
@@ -2014,6 +2517,122 @@ class ExpertCacheOffloader(BaseOffloader):
             "real_sample_experts": real_count,
         }
 
+    def _btype_metrics(self, btype: str) -> dict:
+        """Phase 8: the full per-`btype` (3-way: prefill_only/mixed/
+        decode_only, plus unclassified) statistics block -- hit/miss
+        decomposition, prefetch provenance and satisfaction, predictor
+        quality, eviction pressure, and iteration/moe_forward timing. See
+        `_BTypeCacheStats`/`_BTypePrefetchStats`/`_BTypeTimingStats` for what
+        each field means and where it's accumulated."""
+        cache = self._cache
+        cstats = (
+            cache.btype_cache_stats.get(btype, _BTypeCacheStats())
+            if cache is not None
+            else _BTypeCacheStats()
+        )
+        pstats = self.btype_prefetch.get(btype, _BTypePrefetchStats())
+        tstats = self.btype_timing.get(btype, _BTypeTimingStats())
+        per_expert_bytes = cache.per_expert_bytes if cache is not None else 0
+
+        hits = (
+            cstats.hits_from_prefetch + cstats.hits_from_demand + cstats.hits_from_warm
+        )
+        misses = cstats.miss_compulsory + cstats.miss_capacity
+        needed = hits + misses
+        first_hits = cstats.first_hits_from_prefetch + cstats.first_hits_from_demand
+        pf_used_wasted = cstats.pf_used + cstats.pf_wasted
+        sat_denom = pstats.sat_ratio_count
+
+        return {
+            "passes": self._btype_counts.get(btype, 0),
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": hits / needed if needed else 0.0,
+            "miss_compulsory": cstats.miss_compulsory,
+            "miss_capacity": cstats.miss_capacity,
+            "miss_capacity_share": cstats.miss_capacity / misses if misses else 0.0,
+            "hits_from_prefetch": cstats.hits_from_prefetch,
+            "hits_from_demand": cstats.hits_from_demand,
+            "hits_from_warm": cstats.hits_from_warm,
+            "hit_prefetch_ratio": (
+                cstats.hits_from_prefetch / hits if hits else 0.0
+            ),
+            "first_hits_from_prefetch": cstats.first_hits_from_prefetch,
+            "first_hits_from_demand": cstats.first_hits_from_demand,
+            "first_hit_prefetch_ratio": (
+                cstats.first_hits_from_prefetch / first_hits if first_hits else 0.0
+            ),
+            "pf_proposed_sum": pstats.pf_proposed_sum,
+            "pf_fetchable_sum": pstats.pf_fetchable_sum,
+            "pf_issued_sum": pstats.pf_issued_sum,
+            "avg_pf_budget": (
+                pstats.pf_budget_sum / pstats.pf_budget_count
+                if pstats.pf_budget_count
+                else 0.0
+            ),
+            "sat_full": pstats.sat_full,
+            "sat_none": pstats.sat_none,
+            "sat_ge_half": pstats.sat_ge_half,
+            "sat_na": pstats.sat_na,
+            "sat_full_rate": pstats.sat_full / sat_denom if sat_denom else 0.0,
+            "sat_none_rate": pstats.sat_none / sat_denom if sat_denom else 0.0,
+            "sat_ge_half_rate": pstats.sat_ge_half / sat_denom if sat_denom else 0.0,
+            "sat_mean_ratio": pstats.sat_ratio_sum / sat_denom if sat_denom else 0.0,
+            "sat_histogram": list(pstats.sat_histogram),
+            "pf_used": cstats.pf_used,
+            "pf_wasted": cstats.pf_wasted,
+            "pf_precision": (
+                cstats.pf_used / pf_used_wasted if pf_used_wasted else 0.0
+            ),
+            "pf_avg_lead_ticks": (
+                cstats.pf_lead_ticks_sum / cstats.pf_lead_ticks_count
+                if cstats.pf_lead_ticks_count
+                else 0.0
+            ),
+            "pred_recall": (
+                pstats.pred_recall_sum / pstats.pred_count
+                if pstats.pred_count
+                else 0.0
+            ),
+            "pred_precision": (
+                pstats.pred_precision_sum / pstats.pred_count
+                if pstats.pred_count
+                else 0.0
+            ),
+            "pred_count": pstats.pred_count,
+            "evictions": cstats.evictions,
+            "evictions_of_horizon": cstats.evictions_of_horizon,
+            "evictions_of_prefetched_unused": cstats.evictions_of_prefetched_unused,
+            "refetch_within_pass": cstats.refetch_within_pass,
+            "loads_with_eviction": cstats.loads_with_eviction,
+            "avg_free_slots_at_load": (
+                cstats.free_slots_at_load_sum / cstats.free_slots_at_load_count
+                if cstats.free_slots_at_load_count
+                else 0.0
+            ),
+            "bytes_demand": pstats.bytes_demand,
+            "bytes_prefetch": pstats.bytes_prefetch,
+            "bytes_wasted": cstats.pf_wasted * per_expert_bytes,
+            "iteration_ms": {
+                "count": tstats.iter_count,
+                "mean": (
+                    tstats.iter_sum_ms / tstats.iter_count if tstats.iter_count else 0.0
+                ),
+                "min": tstats.iter_min_ms if tstats.iter_count else 0.0,
+                "max": tstats.iter_max_ms,
+                "histogram": list(tstats.iter_hist),
+            },
+            "moe_forward_ms": {
+                "count": tstats.moe_count,
+                "mean": (
+                    tstats.moe_sum_ms / tstats.moe_count if tstats.moe_count else 0.0
+                ),
+                "min": tstats.moe_min_ms if tstats.moe_count else 0.0,
+                "max": tstats.moe_max_ms,
+                "histogram": list(tstats.moe_hist),
+            },
+        }
+
     def get_stats(self) -> dict:
         return {
             "hot_hits": self.hot_hits,
@@ -2037,17 +2656,59 @@ class ExpertCacheOffloader(BaseOffloader):
                 **self._timing_diagnostics("decode"),
             },
             "transfer_calibration": self._transfer_calibration_stats(),
+            "btype_counts": dict(self._btype_counts),
+            "btype": {bt: self._btype_metrics(bt) for bt in BTYPES},
         }
+
+    def _dump_stats_json(self) -> None:
+        """Atomically (write-then-rename) rewrite `get_stats()` to
+        `VLLM_EXPERT_CACHE_STATS_JSON` (PLAN §4). Unlike the atexit-only
+        final log line, this survives a SIGTERM-killed server: it is
+        rewritten periodically from `_maybe_log_stats`, not only at exit."""
+        if not self._stats_json_path:
+            return
+        try:
+            tmp_path = f"{self._stats_json_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w") as f:
+                json.dump(self.get_stats(), f, indent=2, default=str)
+            os.replace(tmp_path, self._stats_json_path)
+        except Exception:
+            logger.exception("[ExpertCacheOffloader] failed to dump stats JSON")
+
+    def _trace_write(self, record: dict) -> None:
+        """Append one JSONL record to `VLLM_EXPERT_CACHE_TRACE` (PLAN §4),
+        buffered and flushed every `_TRACE_FLUSH_EVERY` records. No-op (zero
+        overhead beyond the env lookup already cached in `__init__`) unless
+        the env var is set."""
+        if not self._trace_path:
+            return
+        record.setdefault("pass", self._pass_count)
+        self._trace_buffer.append(json.dumps(record, default=str))
+        if len(self._trace_buffer) >= self._TRACE_FLUSH_EVERY:
+            self._flush_trace()
+
+    def _flush_trace(self) -> None:
+        if not self._trace_path or not self._trace_buffer:
+            return
+        try:
+            with open(self._trace_path, "a") as f:
+                f.write("\n".join(self._trace_buffer) + "\n")
+            self._trace_buffer.clear()
+        except Exception:
+            logger.exception("[ExpertCacheOffloader] failed to flush trace")
 
     def _maybe_log_stats(self, cur_idx: int) -> None:
         """Emit a periodic stats line once per forward pass (layer 0 marks a new
         pass), so a long benchmark run's log has a running trail of bucketed
-        hit-rate / prefetch-ratio without waiting for shutdown."""
+        hit-rate / prefetch-ratio without waiting for shutdown. Also
+        (Phase 8) periodically rewrites the JSON stats snapshot, on the same
+        cadence -- see `_dump_stats_json`."""
         if cur_idx != 0:
             return
         self._pass_count += 1
         if self._pass_count % self._STATS_LOG_INTERVAL == 0:
             self._log_stats_line()
+            self._dump_stats_json()
 
     def _log_stats_line(self) -> None:
         pf, dc = self._bucket_metrics("prefill"), self._bucket_metrics("decode")
@@ -2089,11 +2750,34 @@ class ExpertCacheOffloader(BaseOffloader):
             xfer["fitted_marginal_ms_per_expert"], xfer["fitted_fixed_ms"],
             xfer["effective_ms_per_expert"], xfer["real_sample_experts"],
         )
+        for bt in BTYPES:
+            bm = self._btype_metrics(bt)
+            if bm["passes"] == 0 and bm["hits"] == 0 and bm["misses"] == 0:
+                continue
+            logger.info(
+                "[ExpertCacheOffloader] btype=%s (pass=%d) passes=%d "
+                "hits=%d misses=%d hit_rate=%.3f miss_compulsory=%d "
+                "miss_capacity=%d hit_prefetch_ratio=%.3f "
+                "pf_precision=%.3f sat_full_rate=%.3f sat_none_rate=%.3f "
+                "sat_na=%d pred_recall=%.3f pred_precision=%.3f "
+                "evictions=%d evictions_of_horizon=%d "
+                "iteration_ms_mean=%.3f (n=%d) moe_forward_ms_mean=%.3f (n=%d)",
+                bt, self._pass_count, bm["passes"],
+                bm["hits"], bm["misses"], bm["hit_rate"], bm["miss_compulsory"],
+                bm["miss_capacity"], bm["hit_prefetch_ratio"],
+                bm["pf_precision"], bm["sat_full_rate"], bm["sat_none_rate"],
+                bm["sat_na"], bm["pred_recall"], bm["pred_precision"],
+                bm["evictions"], bm["evictions_of_horizon"],
+                bm["iteration_ms"]["mean"], bm["iteration_ms"]["count"],
+                bm["moe_forward_ms"]["mean"], bm["moe_forward_ms"]["count"],
+            )
 
     def _log_final_stats(self) -> None:
         # Registered via atexit; never let shutdown-time logging raise.
         try:
             logger.info("[ExpertCacheOffloader] final stats:")
             self._log_stats_line()
+            self._dump_stats_json()
+            self._flush_trace()
         except Exception:
             pass
