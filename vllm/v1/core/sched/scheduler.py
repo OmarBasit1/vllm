@@ -225,6 +225,13 @@ class Scheduler(SchedulerInterface):
         )
         self.layered_waiting: deque[Request] = deque()
         self.layered_inflight: dict[str, _LayeredPrefillReqState] = {}
+        # req_ids whose runner-side LayeredPrefillState should be dropped in
+        # the next SchedulerOutput -- either retired normally by
+        # _retire_layered_cohort or aborted mid-prefill by finish_requests.
+        # Aborts must go through here too: without it the runner keeps that
+        # request's stashed hidden_states/residual (O(prompt_len x hidden)
+        # GPU tensors) alive forever.
+        self.layered_pending_finished: set[str] = set()
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -487,6 +494,12 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+
+        if self.layered_prefill_enabled and self.layered_inflight:
+            # Before the waiting loop, not after it -- see the method
+            # docstring for why that placement is worth one whole engine
+            # iteration of TTFT per request.
+            self._retire_layered_cohort()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -1200,7 +1213,11 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
 
-        if self.layered_prefill_enabled and (self.layered_waiting or self.layered_inflight):
+        if self.layered_prefill_enabled and (
+            self.layered_waiting
+            or self.layered_inflight
+            or self.layered_pending_finished
+        ):
             self._schedule_layered(scheduler_output)
 
         return scheduler_output
@@ -1323,6 +1340,37 @@ class Scheduler(SchedulerInterface):
         num_groups = min(num_groups, self.layered_num_decoder_layers)
         return -(-self.layered_num_decoder_layers // num_groups)
 
+    def _retire_layered_cohort(self) -> None:
+        """Hand every in-flight layered request that has finished its last
+        layer group to the normal path for its finish step (PLAN.md sec 3.2).
+
+        Called at the *start* of `schedule()`, deliberately. Any request
+        still in `layered_inflight` here had its `group_idx` issued in a
+        previous `SchedulerOutput`, and the runner executes those in order,
+        so a request sitting at `group_idx == num_groups - 1` has already
+        had its last group executed and its KV fully written -- it is ready
+        for the finish step right now.
+
+        Retiring here rather than from `_schedule_layered` (which runs at
+        the very *end* of `schedule()`, after the waiting loop has already
+        picked its batch) saves a full engine iteration of TTFT per
+        request: prepending to `self.waiting` after the waiting loop has
+        run means the finish step cannot be scheduled until the next step,
+        so the whole iteration in between does no layered work at all. It
+        also closes the equivalent inter-cohort bubble, since emptying
+        `layered_inflight` here lets `_schedule_layered` admit the next
+        cohort at the end of this same step instead of the next one.
+        """
+        for req_id, state in list(self.layered_inflight.items()):
+            if state.group_idx < state.num_groups - 1:
+                continue
+            request = state.request
+            request.status = RequestStatus.WAITING
+            request.num_computed_tokens = request.num_tokens - 1
+            self.waiting.prepend_request(request)
+            del self.layered_inflight[req_id]
+            self.layered_pending_finished.add(req_id)
+
     def _schedule_layered(self, scheduler_output: SchedulerOutput) -> None:
         """Admit a new layered-prefill cohort (if none is in flight) and
         advance every in-flight member by one layer group, mutating
@@ -1348,10 +1396,13 @@ class Scheduler(SchedulerInterface):
         why free-running staggered admission was deliberately not built).
         Requests that arrive while a cohort is in flight simply wait in
         `layered_waiting` for the next one.
+
+        Completion is *not* handled here -- `_retire_layered_cohort` does it
+        at the start of `schedule()` instead (see that method for why). This
+        method only drains the ids it queued onto the wire.
         """
         new_layered: list[NewLayeredPrefillReqData] = []
         group_idx_map: dict[str, int] = {}
-        finished: set[str] = set()
 
         if not self.layered_inflight and self.layered_waiting:
             # Bound cohort size by both the configured knob and the
@@ -1400,23 +1451,15 @@ class Scheduler(SchedulerInterface):
             if req_id in group_idx_map:
                 continue  # admitted (group 0) this same step, above
             state.group_idx += 1
-            if state.group_idx >= state.num_groups:
-                # All groups done: hand the last prompt token to the normal
-                # path (the "finish step", PLAN.md sec 3.2) -- mirrors the
-                # remote-KV precedent (scheduler.py num_computed_tokens > 0
-                # branch in the waiting loop) rather than sampling here.
-                request = state.request
-                request.status = RequestStatus.WAITING
-                request.num_computed_tokens = request.num_tokens - 1
-                self.waiting.prepend_request(request)
-                del self.layered_inflight[req_id]
-                finished.add(req_id)
-            else:
-                group_idx_map[req_id] = state.group_idx
+            # _retire_layered_cohort already removed anything that had
+            # reached its last group, so there is always a group left here.
+            assert state.group_idx < state.num_groups
+            group_idx_map[req_id] = state.group_idx
 
         scheduler_output.scheduled_new_layered_reqs = new_layered
         scheduler_output.layered_prefill_group_idx = group_idx_map
-        scheduler_output.finished_layered_req_ids = finished
+        scheduler_output.finished_layered_req_ids = self.layered_pending_finished
+        self.layered_pending_finished = set()
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2292,6 +2335,10 @@ class Scheduler(SchedulerInterface):
                 # structure holds it now instead.
                 if req_id in self.layered_inflight:
                     del self.layered_inflight[req_id]
+                    # Tell the runner to drop this request's stashed
+                    # hidden_states/residual; nothing else ever will, since
+                    # it no longer reaches _retire_layered_cohort.
+                    self.layered_pending_finished.add(req_id)
                 else:
                     try:
                         self.layered_waiting.remove(request)
@@ -2442,6 +2489,7 @@ class Scheduler(SchedulerInterface):
             or self.has_finished_requests()
             or bool(self.layered_waiting)
             or bool(self.layered_inflight)
+            or bool(self.layered_pending_finished)
             or (self.connector is not None and self.connector.has_pending_push_work())
         )
 

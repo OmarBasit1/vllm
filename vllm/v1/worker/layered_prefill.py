@@ -103,10 +103,11 @@ def build_single_seq_attn_metadata(
     """
     num_tokens = positions.shape[0]
     device = runner.device
-    query_start_loc = torch.tensor(
-        [0, num_tokens], dtype=torch.int32, device=device
-    )
-    query_start_loc_cpu = query_start_loc.cpu()
+    # Build on CPU and copy up, rather than the other way round: a
+    # `.cpu()` here is a device sync on every admission, which with cohort
+    # admission means one sync per member per cohort.
+    query_start_loc_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
+    query_start_loc = query_start_loc_cpu.to(device, non_blocking=True)
     seq_lens = torch.tensor([num_tokens], dtype=torch.int32, device=device)
     is_prefilling = torch.tensor([True], device=device)
 

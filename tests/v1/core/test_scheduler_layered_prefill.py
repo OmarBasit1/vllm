@@ -136,6 +136,72 @@ def test_cohort_advances_in_lockstep():
     assert len(output.finished_layered_req_ids) == 3
 
 
+def test_finish_step_scheduled_in_same_step_as_retirement():
+    """The finish step (last prompt token, sampled through the normal path)
+    must be scheduled in the SAME `schedule()` call that retires the request
+    from `layered_inflight` -- not the one after it.
+
+    `_retire_layered_cohort` runs at the start of `schedule()` precisely so
+    the retired request is sitting in `self.waiting` before the waiting loop
+    picks its batch. Retiring from `_schedule_layered` instead (which runs
+    after that loop) costs a full engine iteration of TTFT per request, so
+    this asserts the scheduling actually lands in the same step."""
+    scheduler = create_layered_scheduler(
+        layered_max_inflight=2, layered_layers_per_group=4
+    )
+    requests = create_requests(num_requests=2, num_tokens=40, max_tokens=1)
+    for req in requests:
+        scheduler.add_request(req)
+
+    # 12 layers / 4 per group = 3 groups: admit, then two advances.
+    scheduler.schedule()
+    scheduler.schedule()
+    output = scheduler.schedule()
+    assert all(s.group_idx == 2 for s in scheduler.layered_inflight.values())
+    # Last group runs this step; nothing retired yet.
+    assert not output.finished_layered_req_ids
+
+    output = scheduler.schedule()
+    assert len(scheduler.layered_inflight) == 0
+    assert len(output.finished_layered_req_ids) == 2
+    for req in requests:
+        assert output.num_scheduled_tokens.get(req.request_id) == 1, (
+            "the finish step must be scheduled in the same step the request "
+            "is retired, otherwise a whole engine iteration is wasted"
+        )
+
+
+def test_abort_midflight_tells_runner_to_drop_state():
+    """Aborting a request mid-layered-prefill must put its id on
+    `finished_layered_req_ids` so the runner drops the stashed
+    hidden_states/residual.
+
+    Those are O(prompt_len x hidden) GPU tensors and the runner's only
+    cleanup path is that wire field -- an aborted request never reaches
+    `_retire_layered_cohort`, so without this the state leaks for the
+    lifetime of the process."""
+    scheduler = create_layered_scheduler(
+        layered_max_inflight=2, layered_layers_per_group=4
+    )
+    requests = create_requests(num_requests=2, num_tokens=40, max_tokens=1)
+    for req in requests:
+        scheduler.add_request(req)
+    scheduler.schedule()
+    assert len(scheduler.layered_inflight) == 2
+
+    victim = requests[0]
+    scheduler.finish_requests(victim.request_id, RequestStatus.FINISHED_ABORTED)
+    assert victim.request_id not in scheduler.layered_inflight
+
+    output = scheduler.schedule()
+    assert victim.request_id in output.finished_layered_req_ids, (
+        "aborted mid-prefill request never signalled to the runner; its "
+        "stashed GPU tensors would leak"
+    )
+    # The surviving member is unaffected and keeps advancing.
+    assert requests[1].request_id in scheduler.layered_inflight
+
+
 def test_cohort_respects_max_inflight_cap():
     """5 eligible requests waiting, `layered_max_inflight=2`: only 2 are
     admitted per cohort, not all 5 -- the knob actually bounds cohort

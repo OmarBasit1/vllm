@@ -262,10 +262,11 @@ class SchedulerOutput:
     # step. Always covers group 0 for entries also in
     # `scheduled_new_layered_reqs`.
     layered_prefill_group_idx: dict[str, int] = field(default_factory=dict)
-    # Layered requests that finished their last group this step; the
-    # request's remaining (last) prompt token is handed back to the normal
-    # scheduling path in the same step this is set, so the runner should
-    # drop its cached LayeredPrefillState for these ids now.
+    # Layered requests the runner should drop its cached
+    # LayeredPrefillState for: either they finished their last group (their
+    # remaining last prompt token is handed back to the normal scheduling
+    # path in this same step) or they were aborted mid-prefill. Both cases
+    # go through here -- it is the runner's only cleanup signal.
     finished_layered_req_ids: set[str] = field(default_factory=set)
 
     @classmethod

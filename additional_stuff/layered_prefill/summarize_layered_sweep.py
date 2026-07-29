@@ -59,6 +59,12 @@ def main():
         "expert_cache sizing comment -- used to turn misses into an "
         "approximate load-volume figure.",
     )
+    ap.add_argument(
+        "--baseline-cfg",
+        default="expert_cache_w2_baseline",
+        help="config name (without the _b<batch> suffix) to take ratios "
+        "against, matched per batch size.",
+    )
     args = ap.parse_args()
     exp_dir = Path(args.exp_dir)
     results_dir = exp_dir / "results"
@@ -98,17 +104,37 @@ def main():
             }
         )
 
+    # Ratios against the layered-prefill-off baseline *at the same batch*
+    # -- the acceptance bar (PLAN.md sec 10.5) is stated in these terms
+    # ("beat baseline mean TTFT without regressing throughput"), so compute
+    # them here rather than leaving every reader to re-derive them.
+    baselines = {
+        r["batch"]: r for r in rows if r["cfg"] == args.baseline_cfg
+    }
+    for r in rows:
+        base = baselines.get(r["batch"])
+        for key, ratio_col in (
+            ("mean_ttft_ms", "ttft_ratio"),
+            ("mean_tpot_ms", "tpot_ratio"),
+            ("request_throughput", "thr_ratio"),
+        ):
+            if base is None or not base.get(key) or r.get(key) is None:
+                r[ratio_col] = None
+            else:
+                r[ratio_col] = round(r[key] / base[key], 3)
+
     rows.sort(key=lambda r: (r["batch"], r["cfg"]))
 
     cols = [
         "batch",
         "cfg",
         "mean_ttft_ms",
-        "p50_ttft_ms",
+        "ttft_ratio",
         "p90_ttft_ms",
         "mean_tpot_ms",
-        "p50_tpot_ms",
+        "tpot_ratio",
         "request_throughput",
+        "thr_ratio",
         "output_throughput",
         "hit_rate",
         "load_gb_approx",
@@ -126,6 +152,42 @@ def main():
     missing_stats = [r["cfg"] + f"_b{r['batch']}" for r in rows if r["hits"] is None]
     if missing_stats:
         print(f"(no ExpertCacheOffloader stats line found for: {missing_stats})")
+
+    # State the acceptance bar's verdict outright: a TPOT-only win is what
+    # Phase 5 nearly mistook for success (TPOT 0.41x while TTFT was 13.6x
+    # worse), so the check deliberately ignores TPOT.
+    cleared = [
+        r
+        for r in rows
+        if r["cfg"] != args.baseline_cfg
+        and r.get("ttft_ratio") is not None
+        and r["ttft_ratio"] < 1.0
+        and (r.get("thr_ratio") or 0) >= 1.0
+    ]
+    print(
+        "\nacceptance bar (PLAN.md sec 10.5) -- beat baseline mean TTFT at the "
+        "same batch without regressing throughput:"
+    )
+    if cleared:
+        for r in cleared:
+            print(
+                f"  CLEARED: {r['cfg']} b{r['batch']} "
+                f"ttft={r['ttft_ratio']}x thr={r['thr_ratio']}x"
+            )
+    else:
+        best = min(
+            (r for r in rows if r["cfg"] != args.baseline_cfg
+             and r.get("ttft_ratio") is not None),
+            key=lambda r: r["ttft_ratio"],
+            default=None,
+        )
+        detail = (
+            f" (best: {best['cfg']} b{best['batch']} at {best['ttft_ratio']}x "
+            f"TTFT, thr {best['thr_ratio']}x)"
+            if best
+            else ""
+        )
+        print(f"  NOT CLEARED by any config here{detail}")
 
 
 if __name__ == "__main__":

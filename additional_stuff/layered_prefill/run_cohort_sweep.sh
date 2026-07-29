@@ -5,15 +5,21 @@
 # TTFT without regressing throughput. "TPOT improved" is NOT sufficient
 # evidence (Phase 5 already had TPOT at 0.41x while TTFT was 13.6x worse).
 #
-# Scope: fixed at batch=8 (Phase 5's worst case, where head-of-line
-# blocking was most severe and a fix should be most visible), sweeping
-# layers_per_group in LAYERS_GRID x layered_max_inflight in INFLIGHT_GRID.
-# Reuses Phase 5's exp30 results for max_inflight=1 (identical config,
-# baseline + each layers_per_group at batch=8) rather than re-running them
-# -- see seed_existing_b8_results() below.
+# Axes: layers_per_group in LAYERS_GRID x layered_max_inflight in
+# INFLIGHT_GRID x --max-num-seqs in BATCH_GRID. Reuses Phase 5's exp30
+# results for max_inflight=1 at batch=8 (identical config) rather than
+# re-running them -- see seed_existing_b8_results() below; every other
+# batch gets its own freshly-measured baseline.
+#
+# BATCH_GRID matters more than it looks: the client runs with
+# --max-concurrency == --max-num-seqs, so at batch=8 there are rarely 8
+# requests wanting prefill at the same instant and cohorts form well below
+# layered_max_inflight regardless of the knob. Larger batches are the only
+# regime where a big cohort can actually assemble.
 #
 # Usage:
 #   ./run_cohort_sweep.sh sweep
+#   BATCH_GRID="16" LAYERS_GRID="12" INFLIGHT_GRID="8" ./run_cohort_sweep.sh sweep
 set -uo pipefail
 
 ENV_BIN=${ENV_BIN:-/home/obasit/miniconda3/envs/vllm-moe-expert-cache/bin}
@@ -26,7 +32,7 @@ CHUNKDIR="$(cd "$SCRIPTDIR/../chunked_v_non_chunked" && pwd)"
 MODEL=Qwen/Qwen3-Coder-30B-A3B-Instruct
 PORT=8002
 NPROMPTS=${NPROMPTS:-100}
-BATCH=${BATCH:-8}
+BATCH_GRID=${BATCH_GRID:-"8"}
 LAYERS_GRID=${LAYERS_GRID:-"1 4 12"}
 INFLIGHT_GRID=${INFLIGHT_GRID:-"2 4 8"}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-8192}
@@ -51,6 +57,8 @@ EXPERT_CACHE_COMMON="--offload-backend expert_cache --expert-cache-capacity 3072
   --expert-cache-predictor-artifacts /export3/obasit/ClusterMoE/qwen3_coder \
   --expert-cache-waves 2 --enforce-eager"
 
+BASELINE_ARGS="$EXPERT_CACHE_COMMON"
+
 layered_args() {  # $1=layers_per_group $2=max_inflight
   echo "$EXPERT_CACHE_COMMON --enable-layered-prefill --layered-layers-per-group $1 --layered-max-inflight $2"
 }
@@ -63,10 +71,18 @@ seed_existing_b8_results() {
   # instead of re-running them.
   cp "$SRC_EXP/results/expert_cache_w2_baseline_b${BATCH}.json" \
      "$EXP/results/expert_cache_w2_baseline_b${BATCH}.json" 2>/dev/null
+  cp "$SRC_EXP/logs/server_expert_cache_w2_baseline_b${BATCH}.log" \
+     "$EXP/logs/server_expert_cache_w2_baseline_b${BATCH}.log" 2>/dev/null
   for layers in $LAYERS_GRID; do
     local src="$SRC_EXP/results/expert_cache_w2_layered_L${layers}_b${BATCH}.json"
     local dst="$EXP/results/expert_cache_w2_layered_L${layers}_mi1_b${BATCH}.json"
     [ -f "$src" ] && cp "$src" "$dst"
+    # Copy the server log too, not just the result: summarize_layered_sweep.py
+    # scrapes the ExpertCacheOffloader stats line out of it, so a seeded row
+    # with no log shows up with a blank hit_rate/load_gb.
+    local srclog="$SRC_EXP/logs/server_expert_cache_w2_layered_L${layers}_b${BATCH}.log"
+    local dstlog="$EXP/logs/server_expert_cache_w2_layered_L${layers}_mi1_b${BATCH}.log"
+    [ -f "$srclog" ] && cp "$srclog" "$dstlog"
   done
   echo "[$(date +%T)] seeded max_inflight=1 results from $SRC_EXP"
 }
@@ -171,18 +187,36 @@ cmd=${1:-sweep}
 
 case $cmd in
   sweep)
-    seed_existing_b8_results
-    for layers in $LAYERS_GRID; do
-      for mi in $INFLIGHT_GRID; do
-        cfg="expert_cache_w2_layered_L${layers}_mi${mi}_b${BATCH}"
-        if result_complete "$cfg"; then
-          echo "[$(date +%T)] skip $cfg: already complete"
-          continue
+    for BATCH in $BATCH_GRID; do
+      # Phase 5's exp30 only ever ran batch {2,4,8}; any other batch needs
+      # its own baseline measured here, or the layered numbers have nothing
+      # comparable to be a ratio against.
+      if [ "$BATCH" = 8 ]; then
+        seed_existing_b8_results
+      fi
+      cfg="expert_cache_w2_baseline_b${BATCH}"
+      if result_complete "$cfg"; then
+        echo "[$(date +%T)] skip $cfg: already complete"
+      else
+        if start_server_ready "$cfg" "$BASELINE_ARGS"; then
+          check_offloader "$cfg"
+          run_bench "$cfg"
+          stop_server
         fi
-        start_server_ready "$cfg" "$(layered_args "$layers" "$mi")" || continue
-        check_offloader "$cfg"
-        run_bench "$cfg"
-        stop_server
+      fi
+
+      for layers in $LAYERS_GRID; do
+        for mi in $INFLIGHT_GRID; do
+          cfg="expert_cache_w2_layered_L${layers}_mi${mi}_b${BATCH}"
+          if result_complete "$cfg"; then
+            echo "[$(date +%T)] skip $cfg: already complete"
+            continue
+          fi
+          start_server_ready "$cfg" "$(layered_args "$layers" "$mi")" || continue
+          check_offloader "$cfg"
+          run_bench "$cfg"
+          stop_server
+        done
       done
     done
     ;;
