@@ -126,6 +126,18 @@ class SchedulerConfig:
     `layered_layers_per_group` instead. Only used when
     `enable_layered_prefill` is set."""
 
+    layered_max_inflight: int = Field(default=1, ge=1)
+    """(Phase 6, agents_verticle_slicing/PLAN.md sec 10) Maximum number of
+    requests layered-prefilled together as one group-aligned cohort: a
+    cohort is admitted all at once (all members start at layer group 0
+    together) and advanced in lockstep, one group per engine iteration, so
+    every cohort member's sub-pass runs the SAME layers back to back within
+    an iteration and reuses a warm expert cache -- requests that arrive
+    while a cohort is in flight wait for the next one rather than joining
+    at a misaligned group offset. Default 1 preserves the original
+    single-in-flight behavior. Only used when `enable_layered_prefill` is
+    set."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 

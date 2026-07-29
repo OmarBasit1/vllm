@@ -219,6 +219,7 @@ class Scheduler(SchedulerInterface):
         self.layered_auto_groups_target_tokens = (
             self.scheduler_config.layered_auto_groups_target_tokens
         )
+        self.layered_max_inflight = self.scheduler_config.layered_max_inflight
         self.layered_num_decoder_layers = (
             vllm_config.model_config.hf_text_config.num_hidden_layers
         )
@@ -1323,8 +1324,8 @@ class Scheduler(SchedulerInterface):
         return -(-self.layered_num_decoder_layers // num_groups)
 
     def _schedule_layered(self, scheduler_output: SchedulerOutput) -> None:
-        """Admit one new layered-prefill request (if a slot is free) and
-        advance every in-flight one by one layer group, mutating
+        """Admit a new layered-prefill cohort (if none is in flight) and
+        advance every in-flight member by one layer group, mutating
         `scheduler_output` in place. Called at the very end of `schedule()`,
         after the normal running/waiting scheduling has already built
         `scheduler_output` -- layered requests never participate in that
@@ -1334,23 +1335,47 @@ class Scheduler(SchedulerInterface):
         `LayeredPrefillExecutor` in the model runner from the same static
         inputs (`layered_layers_per_group`, decoder layer count), so the two
         sides agree without the group count needing to cross the wire.
+
+        Cohort admission (PLAN.md sec 10.2): a cohort is only ever formed
+        when `layered_inflight` is completely empty -- every member starts
+        at group_idx 0 together, in this same scheduling step, and the loop
+        below advances them all in lockstep (one group per iteration) for
+        the rest of their lifetime. This keeps cohort members group-aligned
+        so their sub-passes run the SAME layers back to back each iteration
+        and reuse a warm expert cache, instead of each sitting on a
+        different layer (which would be close to the worst-case access
+        pattern for an offloaded expert cache -- see PLAN.md sec 10.2 for
+        why free-running staggered admission was deliberately not built).
+        Requests that arrive while a cohort is in flight simply wait in
+        `layered_waiting` for the next one.
         """
         new_layered: list[NewLayeredPrefillReqData] = []
         group_idx_map: dict[str, int] = {}
         finished: set[str] = set()
 
         if not self.layered_inflight and self.layered_waiting:
-            request = self.layered_waiting.popleft()
-            num_new_tokens = request.num_tokens - 1
-            new_blocks = self.kv_cache_manager.allocate_slots(
-                request,
-                num_new_tokens,
-                has_scheduled_reqs=bool(self.running),
-            )
-            if new_blocks is None:
-                # Not enough free KV space this step; retry next step.
-                self.layered_waiting.appendleft(request)
-            else:
+            # Bound cohort size by both the configured knob and the
+            # remaining `max_num_seqs` budget -- layered in-flight requests
+            # are invisible to `len(self.running)` (they never join it), so
+            # without this a cohort could push total concurrent work past
+            # what the engine was configured for (PLAN.md sec 10.4, risk 2).
+            available_budget = max(0, self.max_num_running_reqs - len(self.running))
+            cohort_cap = min(self.layered_max_inflight, available_budget)
+            while len(self.layered_inflight) < cohort_cap and self.layered_waiting:
+                request = self.layered_waiting.popleft()
+                num_new_tokens = request.num_tokens - 1
+                new_blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    num_new_tokens,
+                    has_scheduled_reqs=bool(self.running),
+                )
+                if new_blocks is None:
+                    # Not enough free KV space this step for this request --
+                    # put it back and stop growing the cohort (preserve FIFO
+                    # order rather than letting a later, smaller request
+                    # skip ahead of it into blocks it needs).
+                    self.layered_waiting.appendleft(request)
+                    break
                 (block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
                 layers_per_group = self._layered_layers_per_group_for(num_new_tokens)
                 num_groups = -(-self.layered_num_decoder_layers // layers_per_group)

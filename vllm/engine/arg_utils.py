@@ -645,6 +645,7 @@ class EngineArgs:
     layered_auto_groups_target_tokens: int = (
         SchedulerConfig.layered_auto_groups_target_tokens
     )
+    layered_max_inflight: int = SchedulerConfig.layered_max_inflight
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
@@ -1572,6 +1573,10 @@ class EngineArgs:
             **scheduler_kwargs["layered_auto_groups_target_tokens"],
         )
         scheduler_group.add_argument(
+            "--layered-max-inflight",
+            **scheduler_kwargs["layered_max_inflight"],
+        )
+        scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
         )
         scheduler_group.add_argument(
@@ -2300,6 +2305,7 @@ class EngineArgs:
             layered_layers_per_group=self.layered_layers_per_group,
             layered_min_prompt_tokens=self.layered_min_prompt_tokens,
             layered_auto_groups_target_tokens=self.layered_auto_groups_target_tokens,
+            layered_max_inflight=self.layered_max_inflight,
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:
