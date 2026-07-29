@@ -89,6 +89,33 @@ class SchedulerConfig:
     In real usage, this should be set in `EngineArgs.create_engine_config`.
     """
 
+    enable_layered_prefill: bool = False
+    """(Experimental, Phase 2/3 -- see agents_verticle_slicing/PLAN.md)
+    Vertically partition eligible prompts across contiguous decoder-layer
+    groups instead of chunking along the token axis: each engine iteration
+    runs one layer group's prefill for the admitted prompt alongside the
+    normal decode batch, so every layer processes the prompt exactly once
+    (arXiv:2510.08055). Default False: zero behavior change unless set.
+    Orthogonal to but not yet combined with `enable_chunked_prefill` in
+    the same request. Requires a single pipeline-parallel rank and a
+    decoder shaped like Qwen3-MoE (see
+    `vllm.v1.worker.layered_prefill.supports_layered_prefill`); excludes
+    LoRA, multimodal, pooling, prompt-embeds, structured-output, and
+    speculative-decoding requests, which always take the normal path."""
+
+    layered_layers_per_group: int = Field(default=4, ge=1)
+    """Number of contiguous decoder layers run per layered-prefill group
+    per engine iteration (the paper's `N_lg` tuning knob, expressed as a
+    layer count rather than a group count). Only used when
+    `enable_layered_prefill` is set."""
+
+    layered_min_prompt_tokens: int = Field(default=512, ge=2)
+    """Minimum prompt length (in tokens) for a request to take the
+    layered-prefill path; shorter prompts use the normal path. Must be
+    >= 2 (layered prefill covers tokens `0..L-2`; the last prompt token is
+    always handled by the normal path's "finish step"). Only used when
+    `enable_layered_prefill` is set."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 

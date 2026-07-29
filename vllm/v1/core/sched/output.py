@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -249,6 +249,25 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Layered prefill (see vllm.v1.worker.layered_prefill and
+    # agents_verticle_slicing/PLAN.md). Requests admitted to the layered
+    # path this step, for which the runner must start a fresh
+    # LayeredPrefillState (block_ids/prompt_token_ids are only ever sent
+    # once, on the step a request is admitted).
+    scheduled_new_layered_reqs: list["NewLayeredPrefillReqData"] = field(
+        default_factory=list
+    )
+    # req_id -> the 0-indexed layer group to run this step, for every
+    # layered request (newly admitted or already in flight) with work this
+    # step. Always covers group 0 for entries also in
+    # `scheduled_new_layered_reqs`.
+    layered_prefill_group_idx: dict[str, int] = field(default_factory=dict)
+    # Layered requests that finished their last group this step; the
+    # request's remaining (last) prompt token is handed back to the normal
+    # scheduling path in the same step this is set, so the runner should
+    # drop its cached LayeredPrefillState for these ids now.
+    finished_layered_req_ids: set[str] = field(default_factory=set)
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
@@ -262,6 +281,17 @@ class SchedulerOutput:
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
         )
+
+
+@dataclass
+class NewLayeredPrefillReqData:
+    """One-time payload for a request newly admitted to the layered-prefill
+    path (see `SchedulerOutput.scheduled_new_layered_reqs`)."""
+
+    req_id: str
+    prompt_token_ids: list[int]
+    block_ids: tuple[list[int], ...]
+    layers_per_group: int
 
 
 @dataclass

@@ -216,6 +216,7 @@ from vllm.v1.worker.gpu.attn_utils import _reshape_attention_kv_cache
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
+from vllm.v1.worker.layered_prefill import LayeredPrefillExecutor, LayeredPrefillState
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
@@ -933,6 +934,16 @@ class GPUModelRunner(
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
         self.kv_connector_output: KVConnectorOutput | None = None
+
+        # Layered prefill (see vllm.v1.worker.layered_prefill and
+        # agents_verticle_slicing/PLAN.md). One executor for the whole
+        # runner lifetime -- layers_per_group is a single engine-wide
+        # SchedulerConfig value, not per-request -- built lazily on first
+        # use since it needs the loaded model. State is per-request and
+        # keyed by req_id, populated/drained by _run_layered_prefill_step
+        # each step from the matching SchedulerOutput fields.
+        self._layered_prefill_executor: LayeredPrefillExecutor | None = None
+        self.layered_prefill_states: dict[str, LayeredPrefillState] = {}
         self.mamba_state_idx: dict[str, int] = {}
         self._mamba_bufs: mamba_utils.MambaBuffers | None = None
         self.mamba_prev_last_scheduled_idx: CpuGpuBuffer | None = None
@@ -4094,6 +4105,42 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
+    def _run_layered_prefill_step(self, scheduler_output: "SchedulerOutput") -> None:
+        """Runner-side half of layered prefill (see
+        vllm.v1.worker.layered_prefill and agents_verticle_slicing/PLAN.md):
+        start any newly-admitted layered requests and run one layer group
+        for every layered request with work this step, entirely outside
+        the normal decode/prefill batch (no input_batch membership, no
+        sampling). Safe to call on a step with zero decode tokens scheduled
+        -- this is in fact the only work such a step may have.
+        """
+        for new_req in scheduler_output.scheduled_new_layered_reqs:
+            if self._layered_prefill_executor is None:
+                self._layered_prefill_executor = LayeredPrefillExecutor(
+                    self, new_req.layers_per_group
+                )
+            token_ids = torch.tensor(
+                new_req.prompt_token_ids, dtype=torch.long, device=self.device
+            )
+            self.layered_prefill_states[new_req.req_id] = (
+                self._layered_prefill_executor.start(token_ids, new_req.block_ids)
+            )
+
+        assert self._layered_prefill_executor is not None or not (
+            scheduler_output.layered_prefill_group_idx
+        )
+        for req_id, group_idx in scheduler_output.layered_prefill_group_idx.items():
+            state = self.layered_prefill_states[req_id]
+            assert state.next_group == group_idx, (
+                f"layered prefill group cursor mismatch for {req_id}: "
+                f"runner at {state.next_group}, scheduler asked for {group_idx}"
+            )
+            assert self._layered_prefill_executor is not None
+            self._layered_prefill_executor.run_next_group(state)
+
+        for req_id in scheduler_output.finished_layered_req_ids:
+            self.layered_prefill_states.pop(req_id, None)
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -4148,6 +4195,15 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                if (
+                    scheduler_output.scheduled_new_layered_reqs
+                    or scheduler_output.layered_prefill_group_idx
+                    or scheduler_output.finished_layered_req_ids
+                ):
+                    # A layered-prefill-only step: no decode/prefill tokens
+                    # scheduled through the normal path, but there is real
+                    # GPU work to do (see _run_layered_prefill_step).
+                    self._run_layered_prefill_step(scheduler_output)
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
@@ -4462,6 +4518,16 @@ class GPUModelRunner(
         # previous model forward without breaking async scheduling.
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
+
+        if (
+            scheduler_output.scheduled_new_layered_reqs
+            or scheduler_output.layered_prefill_group_idx
+            or scheduler_output.finished_layered_req_ids
+        ):
+            # Runs its own separate set_forward_context; the decode pass's
+            # context above has already been exited by this point, so the
+            # two cannot interfere.
+            self._run_layered_prefill_step(scheduler_output)
 
         return None
 

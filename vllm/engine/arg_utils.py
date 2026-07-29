@@ -639,6 +639,10 @@ class EngineArgs:
     enable_chunked_prefill: bool | None = None
     disable_chunked_mm_input: bool = SchedulerConfig.disable_chunked_mm_input
 
+    enable_layered_prefill: bool = SchedulerConfig.enable_layered_prefill
+    layered_layers_per_group: int = SchedulerConfig.layered_layers_per_group
+    layered_min_prompt_tokens: int = SchedulerConfig.layered_min_prompt_tokens
+
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
 
@@ -1550,6 +1554,17 @@ class EngineArgs:
             "--disable-chunked-mm-input", **scheduler_kwargs["disable_chunked_mm_input"]
         )
         scheduler_group.add_argument(
+            "--enable-layered-prefill", **scheduler_kwargs["enable_layered_prefill"]
+        )
+        scheduler_group.add_argument(
+            "--layered-layers-per-group",
+            **scheduler_kwargs["layered_layers_per_group"],
+        )
+        scheduler_group.add_argument(
+            "--layered-min-prompt-tokens",
+            **scheduler_kwargs["layered_min_prompt_tokens"],
+        )
+        scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
         )
         scheduler_group.add_argument(
@@ -2274,6 +2289,9 @@ class EngineArgs:
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             stream_interval=self.stream_interval,
+            enable_layered_prefill=self.enable_layered_prefill,
+            layered_layers_per_group=self.layered_layers_per_group,
+            layered_min_prompt_tokens=self.layered_min_prompt_tokens,
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:

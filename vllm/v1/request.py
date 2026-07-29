@@ -347,6 +347,10 @@ class RequestStatus(enum.IntEnum):
     WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR = enum.auto()
     WAITING_FOR_REMOTE_KVS = enum.auto()
     WAITING_FOR_STREAMING_REQ = enum.auto()
+    # Layered prefill (see vllm.v1.worker.layered_prefill): request is
+    # outside the normal running/waiting queues while its layer groups are
+    # executed one per iteration; never preempted from this state.
+    LAYERED_PREFILLING = enum.auto()
     RUNNING = enum.auto()
     PREEMPTED = enum.auto()
     # Note: anything after PREEMPTED will be considered

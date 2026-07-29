@@ -4,7 +4,7 @@ import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -43,6 +43,7 @@ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
+    NewLayeredPrefillReqData,
     NewRequestData,
     SchedulerOutput,
 )
@@ -64,6 +65,19 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _LayeredPrefillReqState:
+    """Scheduler-side bookkeeping for one request on the layered-prefill
+    path (see vllm.v1.worker.layered_prefill and
+    agents_verticle_slicing/PLAN.md). Lives in `Scheduler.layered_inflight`,
+    entirely outside `self.running`/`self.waiting`/`self.skipped_waiting`."""
+
+    request: Request
+    block_ids: tuple[list[int], ...]
+    group_idx: int
+    num_groups: int
 
 
 class Scheduler(SchedulerInterface):
@@ -189,6 +203,24 @@ class Scheduler(SchedulerInterface):
         # requests so that they can free the cached states for those requests.
         # This is flushed at the end of each scheduling step.
         self.finished_req_ids: set[str] = set()
+
+        # Layered prefill (see vllm.v1.worker.layered_prefill and
+        # agents_verticle_slicing/PLAN.md): requests here never enter
+        # self.running/self.waiting/self.skipped_waiting. Disabled whenever
+        # a KV connector is configured or the model has more than one KV
+        # cache group (neither is supported yet -- see PLAN.md sec 6).
+        self.layered_prefill_enabled = (
+            self.scheduler_config.enable_layered_prefill
+            and self.connector is None
+            and len(kv_cache_config.kv_cache_groups) == 1
+        )
+        self.layered_layers_per_group = self.scheduler_config.layered_layers_per_group
+        self.layered_min_prompt_tokens = self.scheduler_config.layered_min_prompt_tokens
+        self.layered_num_decoder_layers = (
+            vllm_config.model_config.hf_text_config.num_hidden_layers
+        )
+        self.layered_waiting: deque[Request] = deque()
+        self.layered_inflight: dict[str, _LayeredPrefillReqState] = {}
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -1163,6 +1195,10 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+
+        if self.layered_prefill_enabled and (self.layered_waiting or self.layered_inflight):
+            self._schedule_layered(scheduler_output)
+
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1243,6 +1279,102 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+
+    def _layered_prefill_eligible(self, request: Request) -> bool:
+        """Whether `request` should take the layered-prefill path instead
+        of the normal waiting queue. Only called when
+        `self.layered_prefill_enabled` (checked by the caller). See
+        agents_verticle_slicing/PLAN.md sec 6 for why each of these is
+        excluded for now."""
+        if request.num_tokens - 1 < self.layered_min_prompt_tokens:
+            return False
+        if request.prompt_token_ids is None:
+            return False  # prompt-embeds-only request
+        if request.lora_request is not None:
+            return False
+        if request.mm_features:
+            return False
+        if request.pooling_params is not None:
+            return False
+        if request.structured_output_request is not None:
+            return False
+        if request.resumable:
+            return False
+        if self.num_spec_tokens > 0:
+            return False
+        return True
+
+    def _schedule_layered(self, scheduler_output: SchedulerOutput) -> None:
+        """Admit one new layered-prefill request (if a slot is free) and
+        advance every in-flight one by one layer group, mutating
+        `scheduler_output` in place. Called at the very end of `schedule()`,
+        after the normal running/waiting scheduling has already built
+        `scheduler_output` -- layered requests never participate in that
+        loop, so nothing here can affect its token-budget accounting.
+
+        A request's `num_groups` is computed independently here and by
+        `LayeredPrefillExecutor` in the model runner from the same static
+        inputs (`layered_layers_per_group`, decoder layer count), so the two
+        sides agree without the group count needing to cross the wire.
+        """
+        new_layered: list[NewLayeredPrefillReqData] = []
+        group_idx_map: dict[str, int] = {}
+        finished: set[str] = set()
+
+        if not self.layered_inflight and self.layered_waiting:
+            request = self.layered_waiting.popleft()
+            num_new_tokens = request.num_tokens - 1
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                has_scheduled_reqs=bool(self.running),
+            )
+            if new_blocks is None:
+                # Not enough free KV space this step; retry next step.
+                self.layered_waiting.appendleft(request)
+            else:
+                (block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
+                num_groups = -(
+                    -self.layered_num_decoder_layers // self.layered_layers_per_group
+                )
+                self.layered_inflight[request.request_id] = _LayeredPrefillReqState(
+                    request=request,
+                    block_ids=(block_ids,),
+                    group_idx=0,
+                    num_groups=num_groups,
+                )
+                assert request.prompt_token_ids is not None
+                new_layered.append(
+                    NewLayeredPrefillReqData(
+                        req_id=request.request_id,
+                        prompt_token_ids=request.prompt_token_ids[:num_new_tokens],
+                        block_ids=(block_ids,),
+                        layers_per_group=self.layered_layers_per_group,
+                    )
+                )
+                group_idx_map[request.request_id] = 0
+
+        for req_id, state in list(self.layered_inflight.items()):
+            if req_id in group_idx_map:
+                continue  # admitted (group 0) this same step, above
+            state.group_idx += 1
+            if state.group_idx >= state.num_groups:
+                # All groups done: hand the last prompt token to the normal
+                # path (the "finish step", PLAN.md sec 3.2) -- mirrors the
+                # remote-KV precedent (scheduler.py num_computed_tokens > 0
+                # branch in the waiting loop) rather than sampling here.
+                request = state.request
+                request.status = RequestStatus.WAITING
+                request.num_computed_tokens = request.num_tokens - 1
+                self.waiting.prepend_request(request)
+                del self.layered_inflight[req_id]
+                finished.add(req_id)
+            else:
+                group_idx_map[req_id] = state.group_idx
+
+        scheduler_output.scheduled_new_layered_reqs = new_layered
+        scheduler_output.layered_prefill_group_idx = group_idx_map
+        scheduler_output.finished_layered_req_ids = finished
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2065,7 +2197,11 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
-            self._enqueue_waiting_request(request)
+            if self.layered_prefill_enabled and self._layered_prefill_eligible(request):
+                request.status = RequestStatus.LAYERED_PREFILLING
+                self.layered_waiting.append(request)
+            else:
+                self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.connector is not None:
                 self.connector.on_new_request(request)
@@ -2108,6 +2244,17 @@ class Scheduler(SchedulerInterface):
             valid_requests.append(request)
             if request.status == RequestStatus.RUNNING:
                 running_requests_to_remove.add(request)
+            elif request.status == RequestStatus.LAYERED_PREFILLING:
+                # Never in self.running/self.waiting/self.skipped_waiting;
+                # remove from whichever layered-prefill side-channel
+                # structure holds it now instead.
+                if req_id in self.layered_inflight:
+                    del self.layered_inflight[req_id]
+                else:
+                    try:
+                        self.layered_waiting.remove(request)
+                    except ValueError:
+                        pass
             else:
                 if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
                     self.num_waiting_for_streaming_input -= 1
@@ -2251,6 +2398,8 @@ class Scheduler(SchedulerInterface):
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
+            or bool(self.layered_waiting)
+            or bool(self.layered_inflight)
             or (self.connector is not None and self.connector.has_pending_push_work())
         )
 
