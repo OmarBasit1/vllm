@@ -642,6 +642,9 @@ class EngineArgs:
     enable_layered_prefill: bool = SchedulerConfig.enable_layered_prefill
     layered_layers_per_group: int = SchedulerConfig.layered_layers_per_group
     layered_min_prompt_tokens: int = SchedulerConfig.layered_min_prompt_tokens
+    layered_auto_groups_target_tokens: int = (
+        SchedulerConfig.layered_auto_groups_target_tokens
+    )
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
@@ -1565,6 +1568,10 @@ class EngineArgs:
             **scheduler_kwargs["layered_min_prompt_tokens"],
         )
         scheduler_group.add_argument(
+            "--layered-auto-groups-target-tokens",
+            **scheduler_kwargs["layered_auto_groups_target_tokens"],
+        )
+        scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
         )
         scheduler_group.add_argument(
@@ -2292,6 +2299,7 @@ class EngineArgs:
             enable_layered_prefill=self.enable_layered_prefill,
             layered_layers_per_group=self.layered_layers_per_group,
             layered_min_prompt_tokens=self.layered_min_prompt_tokens,
+            layered_auto_groups_target_tokens=self.layered_auto_groups_target_tokens,
         )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:

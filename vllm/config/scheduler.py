@@ -116,6 +116,16 @@ class SchedulerConfig:
     always handled by the normal path's "finish step"). Only used when
     `enable_layered_prefill` is set."""
 
+    layered_auto_groups_target_tokens: int = Field(default=0, ge=0)
+    """If > 0, size each request's number of layer groups adaptively so
+    per-iteration prefill work approximately matches a chunk of this many
+    tokens -- the paper's (arXiv:2510.08055 sec 4.4) policy mapped onto the
+    layer axis: `num_groups = max(1, ceil((L-1) / target_tokens))`,
+    `layers_per_group = ceil(num_hidden_layers / num_groups)`. 0 (default)
+    disables this and every request uses the static
+    `layered_layers_per_group` instead. Only used when
+    `enable_layered_prefill` is set."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 

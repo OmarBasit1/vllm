@@ -216,6 +216,9 @@ class Scheduler(SchedulerInterface):
         )
         self.layered_layers_per_group = self.scheduler_config.layered_layers_per_group
         self.layered_min_prompt_tokens = self.scheduler_config.layered_min_prompt_tokens
+        self.layered_auto_groups_target_tokens = (
+            self.scheduler_config.layered_auto_groups_target_tokens
+        )
         self.layered_num_decoder_layers = (
             vllm_config.model_config.hf_text_config.num_hidden_layers
         )
@@ -1304,6 +1307,21 @@ class Scheduler(SchedulerInterface):
             return False
         return True
 
+    def _layered_layers_per_group_for(self, num_layered_tokens: int) -> int:
+        """Static `layered_layers_per_group` unless
+        `layered_auto_groups_target_tokens` (>0) requests the adaptive
+        per-request sizing from arXiv:2510.08055 sec 4.4, mapped onto the
+        layer axis (mirrors `LayerGroupPlan.make_auto` in
+        vllm.v1.worker.layered_prefill -- not imported here to avoid a
+        core-depends-on-worker layering violation; keep the two formulas
+        in sync if either changes)."""
+        target = self.layered_auto_groups_target_tokens
+        if target <= 0:
+            return self.layered_layers_per_group
+        num_groups = max(1, -(-num_layered_tokens // target))
+        num_groups = min(num_groups, self.layered_num_decoder_layers)
+        return -(-self.layered_num_decoder_layers // num_groups)
+
     def _schedule_layered(self, scheduler_output: SchedulerOutput) -> None:
         """Admit one new layered-prefill request (if a slot is free) and
         advance every in-flight one by one layer group, mutating
@@ -1334,9 +1352,8 @@ class Scheduler(SchedulerInterface):
                 self.layered_waiting.appendleft(request)
             else:
                 (block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
-                num_groups = -(
-                    -self.layered_num_decoder_layers // self.layered_layers_per_group
-                )
+                layers_per_group = self._layered_layers_per_group_for(num_new_tokens)
+                num_groups = -(-self.layered_num_decoder_layers // layers_per_group)
                 self.layered_inflight[request.request_id] = _LayeredPrefillReqState(
                     request=request,
                     block_ids=(block_ids,),
@@ -1349,7 +1366,7 @@ class Scheduler(SchedulerInterface):
                         req_id=request.request_id,
                         prompt_token_ids=request.prompt_token_ids[:num_new_tokens],
                         block_ids=(block_ids,),
-                        layers_per_group=self.layered_layers_per_group,
+                        layers_per_group=layers_per_group,
                     )
                 )
                 group_idx_map[request.request_id] = 0

@@ -936,14 +936,19 @@ class GPUModelRunner(
         self.kv_connector_output: KVConnectorOutput | None = None
 
         # Layered prefill (see vllm.v1.worker.layered_prefill and
-        # agents_verticle_slicing/PLAN.md). One executor for the whole
-        # runner lifetime -- layers_per_group is a single engine-wide
-        # SchedulerConfig value, not per-request -- built lazily on first
-        # use since it needs the loaded model. State is per-request and
-        # keyed by req_id, populated/drained by _run_layered_prefill_step
-        # each step from the matching SchedulerOutput fields.
-        self._layered_prefill_executor: LayeredPrefillExecutor | None = None
-        self.layered_prefill_states: dict[str, LayeredPrefillState] = {}
+        # agents_verticle_slicing/PLAN.md). Executors are cheap (just a
+        # layer-group plan) and keyed by layers_per_group -- with
+        # SchedulerConfig.layered_auto_groups_target_tokens set, different
+        # requests can get different layers_per_group, so one cached
+        # instance is not enough; built lazily per distinct value since
+        # each needs the loaded model. State is per-request and keyed by
+        # req_id, populated/drained by _run_layered_prefill_step each step
+        # from the matching SchedulerOutput fields.
+        self._layered_prefill_executors: dict[int, LayeredPrefillExecutor] = {}
+        # req_id -> (the executor that built this state's plan, the state)
+        self.layered_prefill_states: dict[
+            str, tuple[LayeredPrefillExecutor, LayeredPrefillState]
+        ] = {}
         self.mamba_state_idx: dict[str, int] = {}
         self._mamba_bufs: mamba_utils.MambaBuffers | None = None
         self.mamba_prev_last_scheduled_idx: CpuGpuBuffer | None = None
@@ -4115,28 +4120,23 @@ class GPUModelRunner(
         -- this is in fact the only work such a step may have.
         """
         for new_req in scheduler_output.scheduled_new_layered_reqs:
-            if self._layered_prefill_executor is None:
-                self._layered_prefill_executor = LayeredPrefillExecutor(
-                    self, new_req.layers_per_group
-                )
+            executor = self._layered_prefill_executors.get(new_req.layers_per_group)
+            if executor is None:
+                executor = LayeredPrefillExecutor(self, new_req.layers_per_group)
+                self._layered_prefill_executors[new_req.layers_per_group] = executor
             token_ids = torch.tensor(
                 new_req.prompt_token_ids, dtype=torch.long, device=self.device
             )
-            self.layered_prefill_states[new_req.req_id] = (
-                self._layered_prefill_executor.start(token_ids, new_req.block_ids)
-            )
+            state = executor.start(token_ids, new_req.block_ids)
+            self.layered_prefill_states[new_req.req_id] = (executor, state)
 
-        assert self._layered_prefill_executor is not None or not (
-            scheduler_output.layered_prefill_group_idx
-        )
         for req_id, group_idx in scheduler_output.layered_prefill_group_idx.items():
-            state = self.layered_prefill_states[req_id]
+            executor, state = self.layered_prefill_states[req_id]
             assert state.next_group == group_idx, (
                 f"layered prefill group cursor mismatch for {req_id}: "
                 f"runner at {state.next_group}, scheduler asked for {group_idx}"
             )
-            assert self._layered_prefill_executor is not None
-            self._layered_prefill_executor.run_next_group(state)
+            executor.run_next_group(state)
 
         for req_id in scheduler_output.finished_layered_req_ids:
             self.layered_prefill_states.pop(req_id, None)
