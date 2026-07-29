@@ -78,9 +78,10 @@ def build_single_seq_attn_metadata(
     runner,
     positions: torch.Tensor,
     block_ids: list[list[int]],
-) -> dict:
+) -> tuple[dict, dict]:
     """Build a per-layer `AttentionMetadata` dict for one pure-prefill
-    sequence of `len(positions)` tokens.
+    sequence of `len(positions)` tokens, plus the matching per-layer
+    slot-mapping dict `set_forward_context` needs.
 
     Reuses the model runner's live attention-group builders and persistent
     per-layer KV cache tensors -- the same objects the normal
@@ -88,6 +89,17 @@ def build_single_seq_attn_metadata(
     never joins `input_batch`. `block_ids` is per-KV-cache-group (mirrors
     `NewRequestData.block_ids`); a single-group model (e.g. Qwen3-MoE, one
     full-attention KV cache group) passes a length-1 list.
+
+    Returns `(attn_metadata, slot_mapping_by_layer)`. The second dict must
+    be passed as `set_forward_context(..., slot_mapping=slot_mapping_by_layer)`:
+    `unified_kv_cache_update` (vllm/model_executor/layers/attention/attention.py)
+    reads the actual KV-cache write target from
+    `get_forward_context().slot_mapping[layer_name]` -- a field separate
+    from `AttentionMetadata`/`CommonAttentionMetadata.slot_mapping` -- and
+    silently skips the cache write for any layer missing from it. Mirrors
+    `GPUModelRunner._get_slot_mappings`'s `slot_mappings_by_layer`
+    construction (same slot_mapping tensor broadcast to every layer_name in
+    its KV-cache group).
     """
     num_tokens = positions.shape[0]
     device = runner.device
@@ -99,6 +111,7 @@ def build_single_seq_attn_metadata(
     is_prefilling = torch.tensor([True], device=device)
 
     attn_metadata: dict = {}
+    slot_mapping_by_layer: dict = {}
     kv_cache_groups = runner.kv_cache_config.kv_cache_groups
     for kv_cache_gid, group_spec in enumerate(kv_cache_groups):
         kv_cache_spec = group_spec.kv_cache_spec
@@ -121,6 +134,7 @@ def build_single_seq_attn_metadata(
         block_table.add_row(list(req_block_ids), 0)
         block_table.commit_block_table(1)
         block_table.compute_slot_mapping(1, query_start_loc, positions)
+        slot_mapping = block_table.slot_mapping.gpu[:num_tokens]
 
         common = CommonAttentionMetadata(
             query_start_loc=query_start_loc,
@@ -131,7 +145,7 @@ def build_single_seq_attn_metadata(
             max_query_len=num_tokens,
             max_seq_len=num_tokens,
             block_table_tensor=block_table.get_device_tensor(1),
-            slot_mapping=block_table.slot_mapping.gpu[:num_tokens],
+            slot_mapping=slot_mapping,
             causal=True,
             is_prefilling=is_prefilling,
             positions=positions,
@@ -142,8 +156,9 @@ def build_single_seq_attn_metadata(
             md = builder.build(common_prefix_len=0, common_attn_metadata=common)
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = md
+                slot_mapping_by_layer[layer_name] = slot_mapping
 
-    return attn_metadata
+    return attn_metadata, slot_mapping_by_layer
 
 
 @dataclass
@@ -155,6 +170,7 @@ class LayeredPrefillState:
     token_ids: torch.Tensor
     positions: torch.Tensor
     attn_metadata: dict
+    slot_mapping_by_layer: dict
     next_group: int = 0
     hidden_states: torch.Tensor | None = None
     residual: torch.Tensor | None = None
@@ -208,13 +224,14 @@ class LayeredPrefillExecutor:
         positions = torch.arange(
             num_tokens, device=self.runner.device, dtype=torch.int64
         )
-        attn_metadata = build_single_seq_attn_metadata(
+        attn_metadata, slot_mapping_by_layer = build_single_seq_attn_metadata(
             self.runner, positions, block_ids
         )
         return LayeredPrefillState(
             token_ids=token_ids,
             positions=positions,
             attn_metadata=attn_metadata,
+            slot_mapping_by_layer=slot_mapping_by_layer,
         )
 
     def run_next_group(self, state: LayeredPrefillState) -> LayeredPrefillState:
@@ -228,7 +245,10 @@ class LayeredPrefillExecutor:
         hidden = state.hidden_states
         residual = state.residual
         with set_forward_context(
-            state.attn_metadata, self.runner.vllm_config, num_tokens=num_tokens
+            state.attn_metadata,
+            self.runner.vllm_config,
+            num_tokens=num_tokens,
+            slot_mapping=state.slot_mapping_by_layer,
         ):
             if hidden is None:
                 hidden = self.inner.embed_input_ids(state.token_ids)
