@@ -1466,6 +1466,18 @@ class ExpertCacheOffloader(BaseOffloader):
         # budget to act on it -- see `pred_recall`/`pred_precision`.
         self._last_prediction_for: dict[str, list[int]] = {}
 
+        # -- Phase 6b: layered-prefill visit-order hints (PLAN §11.3) --------
+        # Set once per engine iteration by `note_layered_step` (runner-driven,
+        # empty when there is no layered work) and read by `_upcoming_layers`
+        # / `_predict_upcoming`. `_layered_seams` maps a boundary layer index
+        # to the layers actually visited next, correcting the cyclic-order
+        # assumption at the decode-pass/sub-pass seams. `_layered_subpass`
+        # holds every layer this iteration's sub-pass will run, so the decode
+        # pass's layer steps can spread those loads ahead of time instead of
+        # the sub-pass taking them all on demand.
+        self._layered_seams: dict[int, list[int]] = {}
+        self._layered_subpass: list[int] = []
+
         # Iteration/moe_forward timing (PLAN §3): CUDA events at layer-0 entry
         # bracket one full engine iteration (`iteration_ms`, closed out one
         # pass later) and, within the same pass, the MoE-only span through the
@@ -1799,9 +1811,20 @@ class ExpertCacheOffloader(BaseOffloader):
         layers `0..N-1` back-to-back across consecutive token steps with no
         gap between the last layer of one step and the first of the next.
         Capped at `N-1` steps so it never wraps back around to `cur_idx`
-        itself (and returns nothing for a single-layer model)."""
+        itself (and returns nothing for a single-layer model).
+
+        Layered prefill breaks the cyclic assumption at two seams per
+        iteration (decode's last layer is followed by the sub-pass's first,
+        not layer 0; the sub-pass's last is followed by the *next*
+        iteration's layer 0, not the layer after it). `note_layered_step`
+        supplies the true successors for those boundaries -- PLAN §11.3, and
+        the Phase 4 expert-cache audit's finding (2)."""
         n = len(self._layer_order)
         horizon = min(self.prefetch_horizon, max(0, n - 1))
+        if self._layered_seams:
+            override = self._layered_seams.get(cur_idx)
+            if override is not None:
+                return override[:horizon]
         return [(cur_idx + offset) % n for offset in range(1, horizon + 1)]
 
     def _update_working_set_ema(self, bucket: str, n: int) -> None:
@@ -1862,6 +1885,16 @@ class ExpertCacheOffloader(BaseOffloader):
         warmed), so the actual amount fetched is still budget-limited, not
         request-limited. `predict_k == 0` (prediction explicitly disabled)
         still means "predict nothing", even in prefill.
+
+        Phase 6b (PLAN §11.3, layered prefill): when this iteration will also
+        run a layered sub-pass later on, every expert of the sub-pass's layers
+        is a *certainty*, not a prediction -- the scheduler fixed that layer
+        range before the step began. Those keys are appended after the normal
+        upcoming-layer keys (which stay first, since they are needed sooner),
+        so `_issue_prefetch`'s budget truncation spends each decode layer-step's
+        leftover copy-engine window pulling the group in ahead of time instead
+        of the sub-pass stalling on all of it at once. Priority order within
+        the tail follows sub-pass execution order for the same reason.
         """
         keys: list[Key] = []
         use_full_range = (
@@ -1876,7 +1909,30 @@ class ExpertCacheOffloader(BaseOffloader):
             )
             for g in ids:
                 keys.append((lname, g))
+        if self._layered_subpass and self._cache is not None and self.predict_k != 0:
+            seen = set(keys)
+            for tl in self._layered_subpass:
+                lname = self._layer_order[tl]
+                for g in range(self._cache.global_num_experts):
+                    key = (lname, g)
+                    if key not in seen:
+                        keys.append(key)
         return keys
+
+    def note_layered_step(
+        self,
+        seams: list[tuple[int, list[int]]] | None = None,
+        subpass_layers: list[int] | None = None,
+    ) -> None:
+        """Record this iteration's layered-prefill visit order (PLAN §11.3).
+
+        Replaces the previous iteration's hints wholesale rather than merging,
+        so a stale layer range can never leak into a later step -- the runner
+        calls this every iteration while layered prefill is enabled, passing
+        nothing on steps that happen to have no layered work.
+        """
+        self._layered_seams = {idx: list(nxt) for idx, nxt in (seams or [])}
+        self._layered_subpass = list(subpass_layers or [])
 
     def _horizon_keys(self, cur_idx: int, k: int | None = None) -> set[Key]:
         if k is None:

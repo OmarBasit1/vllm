@@ -4110,6 +4110,130 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
+    def _layered_step_buckets(
+        self, scheduler_output: "SchedulerOutput", start_new: bool
+    ) -> list[tuple[LayeredPrefillExecutor, int, list[LayeredPrefillState]]]:
+        """Group this step's layered work items by
+        `(layers_per_group, group_idx)` for merged execution (Phase 6b
+        Stage 2, PLAN.md sec 11.2) and split each bucket so no merged call
+        exceeds `max_num_batched_tokens` tokens (the peak-activation
+        profile was taken at that size). Cohort members share both keys by
+        construction; auto-groups requests land in separate buckets and
+        still work. Returned in deterministic (group_idx, layers_per_group)
+        order -- `_note_layered_step_to_offloader` relies on this being the
+        execution order.
+
+        With `start_new`, states for newly-admitted requests are created
+        first (cheap since Stage 2 -- no metadata build in `start()`);
+        pre-forward callers (the offloader hint) pass False and only see
+        already-started requests, which is fine because a new cohort's
+        group-0 layers equal the hint they would have produced anyway.
+        """
+        if start_new:
+            for new_req in scheduler_output.scheduled_new_layered_reqs:
+                executor = self._layered_prefill_executors.get(
+                    new_req.layers_per_group
+                )
+                if executor is None:
+                    executor = LayeredPrefillExecutor(
+                        self, new_req.layers_per_group
+                    )
+                    self._layered_prefill_executors[new_req.layers_per_group] = (
+                        executor
+                    )
+                token_ids = torch.tensor(
+                    new_req.prompt_token_ids, dtype=torch.long, device=self.device
+                )
+                state = executor.start(token_ids, new_req.block_ids)
+                self.layered_prefill_states[new_req.req_id] = (executor, state)
+
+        buckets: dict[
+            tuple[int, int], tuple[LayeredPrefillExecutor, list]
+        ] = {}
+        for req_id, group_idx in scheduler_output.layered_prefill_group_idx.items():
+            entry = self.layered_prefill_states.get(req_id)
+            if entry is None:
+                continue  # only when start_new=False saw a brand-new req
+            executor, state = entry
+            key = (group_idx, executor.layers_per_group)
+            if key not in buckets:
+                buckets[key] = (executor, [])
+            buckets[key][1].append(state)
+
+        out: list[tuple[LayeredPrefillExecutor, int, list]] = []
+        for (group_idx, _), (executor, states) in sorted(
+            buckets.items(), key=lambda kv: kv[0]
+        ):
+            chunk: list = []
+            chunk_tokens = 0
+            for state in states:
+                n = state.token_ids.shape[0]
+                if chunk and chunk_tokens + n > self.max_num_tokens:
+                    out.append((executor, group_idx, chunk))
+                    chunk, chunk_tokens = [], 0
+                chunk.append(state)
+                chunk_tokens += n
+            if chunk:
+                out.append((executor, group_idx, chunk))
+        return out
+
+    def _note_layered_step_to_offloader(
+        self, scheduler_output: "SchedulerOutput", has_decode_pass: bool
+    ) -> None:
+        """Publish this iteration's true layer visit order to the offloader
+        before any compute runs (Phase 6b oracle prefetch, PLAN.md sec 11.3).
+
+        Two things the offloader cannot otherwise know: the *seams* where this
+        iteration's layer order departs from plain cyclic `0..N-1` (so its
+        next-layer prefetch stops mispredicting there), and the full set of
+        layers the sub-pass will run later this step (so the decode pass's
+        spare copy-engine window can pull those experts in ahead of time
+        rather than the sub-pass stalling on all of them).
+
+        Called on every step while layered prefill is enabled -- with empty
+        hints when there is no layered work -- so hints can never go stale.
+        """
+        from vllm.model_executor.offloader.base import get_offloader
+
+        offloader = get_offloader()
+        note = getattr(offloader, "note_layered_step", None)
+        if note is None:
+            return
+
+        # Same bucketing (hence same execution order) as the real run, but
+        # without creating states for brand-new requests: this runs before
+        # _run_layered_prefill_step, and a new cohort's group-0 range is
+        # already covered by the buckets an existing member produces (or, for
+        # an all-new cohort, by the fact that its members start at group 0
+        # together, which the next iteration's hint will reflect).
+        buckets = self._layered_step_buckets(scheduler_output, start_new=False)
+        subpass_layers: list[int] = []
+        for executor, group_idx, _states in buckets:
+            start, end = executor.plan.bounds[group_idx]
+            subpass_layers.extend(range(start, end))
+        # De-dup while preserving execution order (two buckets at the same
+        # group_idx but different layers_per_group can overlap).
+        seen: set[int] = set()
+        subpass_layers = [
+            layer
+            for layer in subpass_layers
+            if not (layer in seen or seen.add(layer))
+        ]
+
+        if not subpass_layers:
+            note(seams=None, subpass_layers=None)
+            return
+
+        num_layers = len(self.model.model.layers)
+        seams: list[tuple[int, list[int]]] = []
+        if has_decode_pass:
+            # Decode pass runs 0..N-1, then the sub-pass starts.
+            seams.append((num_layers - 1, list(subpass_layers)))
+        # After the sub-pass's last layer comes the NEXT iteration's layer 0
+        # (its decode pass), not this range's successor.
+        seams.append((subpass_layers[-1], [0]))
+        note(seams=seams, subpass_layers=subpass_layers)
+
     def _run_layered_prefill_step(self, scheduler_output: "SchedulerOutput") -> None:
         """Runner-side half of layered prefill (see
         vllm.v1.worker.layered_prefill and agents_verticle_slicing/PLAN.md):
@@ -4118,25 +4242,21 @@ class GPUModelRunner(
         the normal decode/prefill batch (no input_batch membership, no
         sampling). Safe to call on a step with zero decode tokens scheduled
         -- this is in fact the only work such a step may have.
-        """
-        for new_req in scheduler_output.scheduled_new_layered_reqs:
-            executor = self._layered_prefill_executors.get(new_req.layers_per_group)
-            if executor is None:
-                executor = LayeredPrefillExecutor(self, new_req.layers_per_group)
-                self._layered_prefill_executors[new_req.layers_per_group] = executor
-            token_ids = torch.tensor(
-                new_req.prompt_token_ids, dtype=torch.long, device=self.device
-            )
-            state = executor.start(token_ids, new_req.block_ids)
-            self.layered_prefill_states[new_req.req_id] = (executor, state)
 
-        for req_id, group_idx in scheduler_output.layered_prefill_group_idx.items():
-            executor, state = self.layered_prefill_states[req_id]
-            assert state.next_group == group_idx, (
-                f"layered prefill group cursor mismatch for {req_id}: "
-                f"runner at {state.next_group}, scheduler asked for {group_idx}"
-            )
-            executor.run_next_group(state)
+        Since Phase 6b Stage 2, group-aligned requests run as ONE merged
+        varlen forward per bucket (`run_group_batch`) instead of N
+        sequential single-sequence passes -- the diagnosed 86% structural
+        cost (PROGRESS.md 2026-07-29).
+        """
+        for executor, group_idx, states in self._layered_step_buckets(
+            scheduler_output, start_new=True
+        ):
+            for state in states:
+                assert state.next_group == group_idx, (
+                    "layered prefill group cursor mismatch: runner at "
+                    f"{state.next_group}, scheduler asked for {group_idx}"
+                )
+            executor.run_group_batch(states)
 
         for req_id in scheduler_output.finished_layered_req_ids:
             self.layered_prefill_states.pop(req_id, None)
@@ -4185,6 +4305,13 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+
+            if self.scheduler_config.enable_layered_prefill:
+                # Before any compute this step, so the decode pass's prefetch
+                # already knows what the sub-pass will need (PLAN.md sec 11.3).
+                self._note_layered_step_to_offloader(
+                    scheduler_output, has_decode_pass=bool(num_scheduled_tokens)
+                )
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
                 with self.maybe_get_ec_connector_output(

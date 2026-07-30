@@ -74,21 +74,28 @@ class LayerGroupPlan:
         return len(self.bounds)
 
 
-def build_single_seq_attn_metadata(
+def build_batched_prefill_attn_metadata(
     runner,
     positions: torch.Tensor,
-    block_ids: list[list[int]],
+    num_tokens_per_req: list[int],
+    block_ids_per_req: list[list[list[int]]],
 ) -> tuple[dict, dict]:
-    """Build a per-layer `AttentionMetadata` dict for one pure-prefill
-    sequence of `len(positions)` tokens, plus the matching per-layer
-    slot-mapping dict `set_forward_context` needs.
+    """Build a per-layer `AttentionMetadata` dict for N pure-prefill
+    sequences packed into one varlen batch (Phase 6b Stage 2, PLAN.md sec
+    11.2), plus the matching per-layer slot-mapping dict
+    `set_forward_context` needs.
+
+    `positions` is the concatenation of each request's `arange(len)`;
+    `num_tokens_per_req` gives the split points; `block_ids_per_req[i]` is
+    request i's per-KV-cache-group block id lists (mirrors
+    `NewRequestData.block_ids` -- a single-group model like Qwen3-MoE
+    passes length-1 inner lists).
 
     Reuses the model runner's live attention-group builders and persistent
     per-layer KV cache tensors -- the same objects the normal
-    `execute_model` path uses -- scoped to a single ad hoc request that
-    never joins `input_batch`. `block_ids` is per-KV-cache-group (mirrors
-    `NewRequestData.block_ids`); a single-group model (e.g. Qwen3-MoE, one
-    full-attention KV cache group) passes a length-1 list.
+    `execute_model` path uses -- scoped to an ad hoc request batch that
+    never joins `input_batch`. Each sequence attends only within itself
+    (standard varlen `query_start_loc` semantics).
 
     Returns `(attn_metadata, slot_mapping_by_layer)`. The second dict must
     be passed as `set_forward_context(..., slot_mapping=slot_mapping_by_layer)`:
@@ -101,15 +108,21 @@ def build_single_seq_attn_metadata(
     construction (same slot_mapping tensor broadcast to every layer_name in
     its KV-cache group).
     """
-    num_tokens = positions.shape[0]
+    num_reqs = len(num_tokens_per_req)
+    total_tokens = sum(num_tokens_per_req)
+    max_len = max(num_tokens_per_req)
     device = runner.device
-    # Build on CPU and copy up, rather than the other way round: a
-    # `.cpu()` here is a device sync on every admission, which with cohort
-    # admission means one sync per member per cohort.
-    query_start_loc_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
+    # Build on CPU and copy up, rather than the other way round: a `.cpu()`
+    # here is a device sync per call.
+    qsl_list = [0]
+    for n in num_tokens_per_req:
+        qsl_list.append(qsl_list[-1] + n)
+    query_start_loc_cpu = torch.tensor(qsl_list, dtype=torch.int32)
     query_start_loc = query_start_loc_cpu.to(device, non_blocking=True)
-    seq_lens = torch.tensor([num_tokens], dtype=torch.int32, device=device)
-    is_prefilling = torch.tensor([True], device=device)
+    seq_lens = torch.tensor(
+        num_tokens_per_req, dtype=torch.int32, device=device
+    )
+    is_prefilling = torch.ones(num_reqs, dtype=torch.bool, device=device)
 
     attn_metadata: dict = {}
     slot_mapping_by_layer: dict = {}
@@ -118,34 +131,37 @@ def build_single_seq_attn_metadata(
         kv_cache_spec = group_spec.kv_cache_spec
         if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
             continue
-        req_block_ids = block_ids[kv_cache_gid]
+        group_block_ids = [b[kv_cache_gid] for b in block_ids_per_req]
         block_size = kv_cache_spec.block_size
 
         block_table = BlockTable(
             block_size=block_size,
-            max_num_reqs=1,
-            max_num_blocks_per_req=max(1, len(req_block_ids)),
-            max_num_batched_tokens=num_tokens,
+            max_num_reqs=num_reqs,
+            max_num_blocks_per_req=max(
+                1, max(len(ids) for ids in group_block_ids)
+            ),
+            max_num_batched_tokens=total_tokens,
             pin_memory=False,
             device=device,
             kernel_block_size=block_size,
             cp_kv_cache_interleave_size=1,
             slot_mapping_mode=SlotMappingMode.TOKEN_TO_KV_SLOT,
         )
-        block_table.add_row(list(req_block_ids), 0)
-        block_table.commit_block_table(1)
-        block_table.compute_slot_mapping(1, query_start_loc, positions)
-        slot_mapping = block_table.slot_mapping.gpu[:num_tokens]
+        for row_idx, ids in enumerate(group_block_ids):
+            block_table.add_row(list(ids), row_idx)
+        block_table.commit_block_table(num_reqs)
+        block_table.compute_slot_mapping(num_reqs, query_start_loc, positions)
+        slot_mapping = block_table.slot_mapping.gpu[:total_tokens]
 
         common = CommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens=seq_lens,
-            num_reqs=1,
-            num_actual_tokens=num_tokens,
-            max_query_len=num_tokens,
-            max_seq_len=num_tokens,
-            block_table_tensor=block_table.get_device_tensor(1),
+            num_reqs=num_reqs,
+            num_actual_tokens=total_tokens,
+            max_query_len=max_len,
+            max_seq_len=max_len,
+            block_table_tensor=block_table.get_device_tensor(num_reqs),
             slot_mapping=slot_mapping,
             causal=True,
             is_prefilling=is_prefilling,
@@ -162,16 +178,35 @@ def build_single_seq_attn_metadata(
     return attn_metadata, slot_mapping_by_layer
 
 
+def build_single_seq_attn_metadata(
+    runner,
+    positions: torch.Tensor,
+    block_ids: list[list[int]],
+) -> tuple[dict, dict]:
+    """N=1 wrapper around `build_batched_prefill_attn_metadata`, kept so the
+    Phase 1-5 diagnostics (`equivalence_check*.py`, `finish_step_check.py`,
+    `diag_d3_kv_bytes.py`, ...) keep working unchanged."""
+    return build_batched_prefill_attn_metadata(
+        runner, positions, [positions.shape[0]], [block_ids]
+    )
+
+
 @dataclass
 class LayeredPrefillState:
     """Per-request state carried between group calls: the token/block
     identity (fixed for the request's whole layered-prefill lifetime) plus
-    the running `(hidden_states, residual)` stash and next-group cursor."""
+    the running `(hidden_states, residual)` stash and next-group cursor.
+
+    Since Phase 6b Stage 2 (PLAN.md sec 11.2) attention metadata is no
+    longer prebuilt per request: `run_group_batch` rebuilds it per merged
+    group call from `block_ids`, which is why that now lives here. After a
+    merged call, `hidden_states`/`residual` are views into the batch tensor
+    (kept alive until every member of the batch drops its view -- bounded
+    by the cohort's lifetime, since members advance in lockstep)."""
 
     token_ids: torch.Tensor
     positions: torch.Tensor
-    attn_metadata: dict
-    slot_mapping_by_layer: dict
+    block_ids: list[list[int]]
     next_group: int = 0
     hidden_states: torch.Tensor | None = None
     residual: torch.Tensor | None = None
@@ -209,6 +244,7 @@ class LayeredPrefillExecutor:
         self.inner = inner
         num_layers = inner.end_layer - inner.start_layer
         self.num_layers = num_layers
+        self.layers_per_group = layers_per_group
         self.plan = LayerGroupPlan.make(num_layers, layers_per_group)
 
     def start(
@@ -216,52 +252,99 @@ class LayeredPrefillExecutor:
         token_ids: torch.Tensor,
         block_ids: list[list[int]],
     ) -> LayeredPrefillState:
-        """Build the (reused-every-group) attention metadata for `token_ids`
-        and return a fresh state at group 0. Attention metadata depends
-        only on the token/block identity, which is fixed for the whole
-        prompt across every group -- so it is built exactly once here, not
-        per group call."""
+        """Return a fresh state at group 0. Cheap: since Stage 2, attention
+        metadata is built per merged group call (`run_group_batch`) rather
+        than per request here -- for a cohort of N at G groups that is G
+        builds instead of N."""
         num_tokens = token_ids.shape[0]
         positions = torch.arange(
             num_tokens, device=self.runner.device, dtype=torch.int64
         )
-        attn_metadata, slot_mapping_by_layer = build_single_seq_attn_metadata(
-            self.runner, positions, block_ids
-        )
         return LayeredPrefillState(
             token_ids=token_ids,
             positions=positions,
-            attn_metadata=attn_metadata,
-            slot_mapping_by_layer=slot_mapping_by_layer,
+            block_ids=block_ids,
         )
 
-    def run_next_group(self, state: LayeredPrefillState) -> LayeredPrefillState:
-        """Execute `state.next_group` (embedding the prompt first if this is
-        group 0) and advance the cursor. Mutates and returns `state`."""
-        if state.done:
-            raise RuntimeError("LayeredPrefillState already finished all groups")
-        start, end = self.plan.bounds[state.next_group]
-        num_tokens = state.token_ids.shape[0]
+    def run_group_batch(
+        self, states: list[LayeredPrefillState]
+    ) -> list[LayeredPrefillState]:
+        """Execute the (shared) next layer group for every state in one
+        merged varlen forward pass -- Phase 6b Stage 2 (PLAN.md sec 11.2).
 
-        hidden = state.hidden_states
-        residual = state.residual
+        All states must sit at the same `next_group` (the scheduler's
+        cohort admission guarantees this for cohort members; the runner
+        buckets by `(layers_per_group, group_idx)` before calling). One
+        embed / one pass over `layers[a:b]` / one KV write per group for
+        the whole batch replaces N sequential single-sequence passes --
+        the measured 86% structural cost (PROGRESS.md 2026-07-29
+        bottleneck entry). Mutates and returns `states`.
+        """
+        group = states[0].next_group
+        for state in states:
+            if state.done:
+                raise RuntimeError(
+                    "LayeredPrefillState already finished all groups"
+                )
+            assert state.next_group == group, (
+                "run_group_batch requires group-aligned states: "
+                f"{[s.next_group for s in states]}"
+            )
+        start, end = self.plan.bounds[group]
+        num_tokens_per_req = [s.token_ids.shape[0] for s in states]
+        total_tokens = sum(num_tokens_per_req)
+
+        if len(states) == 1:
+            positions = states[0].positions
+        else:
+            positions = torch.cat([s.positions for s in states])
+        attn_metadata, slot_mapping_by_layer = (
+            build_batched_prefill_attn_metadata(
+                self.runner,
+                positions,
+                num_tokens_per_req,
+                [s.block_ids for s in states],
+            )
+        )
+
         with set_forward_context(
-            state.attn_metadata,
+            attn_metadata,
             self.runner.vllm_config,
-            num_tokens=num_tokens,
-            slot_mapping=state.slot_mapping_by_layer,
+            num_tokens=total_tokens,
+            slot_mapping=slot_mapping_by_layer,
         ):
-            if hidden is None:
-                hidden = self.inner.embed_input_ids(state.token_ids)
+            if group == 0:
+                assert all(s.hidden_states is None for s in states)
+                token_ids = (
+                    states[0].token_ids
+                    if len(states) == 1
+                    else torch.cat([s.token_ids for s in states])
+                )
+                hidden = self.inner.embed_input_ids(token_ids)
+                residual = None
+            elif len(states) == 1:
+                hidden = states[0].hidden_states
+                residual = states[0].residual
+            else:
+                hidden = torch.cat([s.hidden_states for s in states])
+                residual = torch.cat([s.residual for s in states])
             for layer_idx in range(start, end):
                 layer = self.inner.layers[layer_idx]
-                hidden, residual = layer(state.positions, hidden, residual)
+                hidden, residual = layer(positions, hidden, residual)
 
-        state.hidden_states = hidden
-        state.residual = residual
-        state.next_group += 1
-        state.done = state.next_group >= self.plan.num_groups
-        return state
+        offset = 0
+        for state, n in zip(states, num_tokens_per_req):
+            state.hidden_states = hidden[offset : offset + n]
+            state.residual = residual[offset : offset + n]
+            offset += n
+            state.next_group += 1
+            state.done = state.next_group >= self.plan.num_groups
+        return states
+
+    def run_next_group(self, state: LayeredPrefillState) -> LayeredPrefillState:
+        """Single-request convenience wrapper over `run_group_batch`, kept
+        for the Phase 1-5 diagnostics and `run_all_groups`."""
+        return self.run_group_batch([state])[0]
 
     def run_all_groups(
         self,

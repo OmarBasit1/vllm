@@ -128,6 +128,34 @@ class BaseOffloader(ABC):
         """
         yield
 
+    def note_layered_step(
+        self,
+        seams: list[tuple[int, list[int]]] | None = None,
+        subpass_layers: list[int] | None = None,
+    ) -> None:
+        """Tell the offloader this engine iteration will not visit decoder
+        layers in the plain cyclic ``0..N-1`` order (layered prefill, see
+        ``vllm.v1.worker.layered_prefill`` and
+        agents_verticle_slicing/PLAN.md sec 11.3).
+
+        ``seams``: ``(boundary_layer_idx, next_visit_indices)`` pairs -- at
+        ``boundary_layer_idx`` the next layers actually visited are
+        ``next_visit_indices``, not ``boundary_layer_idx + 1 ...``. Without
+        this an offloader that prefetches for "the next layer" mispredicts at
+        every decode-pass/sub-pass boundary.
+
+        ``subpass_layers``: every layer index the layered sub-pass will run
+        later in *this* iteration. Known before the decode pass starts, so an
+        offloader can spread those loads across the decode pass's layer steps
+        instead of taking them on demand when the sub-pass begins.
+
+        The runner calls this once per ``execute_model`` when layered prefill
+        is enabled -- including with both arguments empty on steps with no
+        layered work, so stale hints can never carry over. Default is a no-op
+        so every other offloader is unaffected.
+        """
+        return None
+
 
 class NoopOffloader(BaseOffloader):
     """No-op offloader that returns modules as-is without any offloading."""
