@@ -1542,6 +1542,12 @@ class ExpertCacheOffloader(BaseOffloader):
         self._trace_path = os.environ.get("VLLM_EXPERT_CACHE_TRACE", "")
         self._trace_buffer: list[str] = []
         self._TRACE_FLUSH_EVERY = 200
+        # `VLLM_EXPERT_CACHE_TRACE_ROUTING`: adds the full `needed` gid list
+        # to each step record above, for offline oracle-replay studies (e.g.
+        # the overlap simulator) that need ground-truth routing rather than
+        # just hit/miss counts. Off by default: `needed` is O(num_tokens *
+        # top_k) per step, far larger than the rest of the record.
+        self._trace_routing = bool(os.environ.get("VLLM_EXPERT_CACHE_TRACE_ROUTING"))
 
         # `_detailed_stats`: master gate for the Phase 8 per-btype/provenance/
         # predictor-quality machinery, on by default whenever something would
@@ -2421,22 +2427,23 @@ class ExpertCacheOffloader(BaseOffloader):
             self._last_step_bucket = bucket
         cache.unpin_step()
         self._maybe_log_stats(cur_idx)
-        self._trace_write(
-            {
-                "type": "step",
-                "layer": layer,
-                "layer_idx": cur_idx,
-                "bucket": bucket,
-                "btype": btype,
-                "num_tokens": num_tokens,
-                "hits": len(hits),
-                "misses": len(misses),
-                "pf_proposed": pf_result[0],
-                "pf_fetchable": pf_result[1],
-                "pf_issued": pf_result[2],
-                "pf_budget": pf_result[3],
-            }
-        )
+        step_record = {
+            "type": "step",
+            "layer": layer,
+            "layer_idx": cur_idx,
+            "bucket": bucket,
+            "btype": btype,
+            "num_tokens": num_tokens,
+            "hits": len(hits),
+            "misses": len(misses),
+            "pf_proposed": pf_result[0],
+            "pf_fetchable": pf_result[1],
+            "pf_issued": pf_result[2],
+            "pf_budget": pf_result[3],
+        }
+        if self._trace_routing:
+            step_record["needed"] = needed
+        self._trace_write(step_record)
 
     def _issue_prefetch(
         self,

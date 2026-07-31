@@ -2062,3 +2062,28 @@ def test_trace_write_noop_when_env_unset():
     assert off._trace_path == ""
     off._trace_write({"type": "step"})  # must not raise, nothing buffered
     assert off._trace_buffer == []
+
+
+def test_trace_routing_adds_needed_only_when_enabled(tmp_path, monkeypatch):
+    """`VLLM_EXPERT_CACHE_TRACE_ROUTING` (oracle-replay support) must add the
+    full `needed` gid list to each step record when set, and be absent
+    otherwise -- the default step record shape must not change for existing
+    trace consumers."""
+    import json
+
+    off, cache, mods = _wire(E=8, pool_experts=8, waves=1)
+    out = tmp_path / "trace.jsonl"
+    monkeypatch.setattr(off, "_trace_path", str(out))
+    monkeypatch.setattr(off, "_trace_routing", True)
+    list(off.iter_expert_waves(mods[0], torch.tensor([[1, 4]], device=DEVICE)))
+    off._flush_trace()
+    record = json.loads(out.read_text().strip().splitlines()[0])
+    assert sorted(record["needed"]) == [1, 4]
+
+    monkeypatch.setattr(off, "_trace_routing", False)
+    out2 = tmp_path / "trace2.jsonl"
+    monkeypatch.setattr(off, "_trace_path", str(out2))
+    list(off.iter_expert_waves(mods[1], torch.tensor([[2, 6]], device=DEVICE)))
+    off._flush_trace()
+    record2 = json.loads(out2.read_text().strip().splitlines()[0])
+    assert "needed" not in record2
