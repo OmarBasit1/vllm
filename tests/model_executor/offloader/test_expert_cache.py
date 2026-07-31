@@ -496,6 +496,35 @@ def test_mru_rank_orders_nonhorizon_fresh_first():
     )
 
 
+def test_mru_rank_evicts_unconfirmed_prefetch_over_a_stale_real_hit():
+    """P7.14 regression guard: a key never routed-to since its current
+    residency began (`last_used < episode_start_tick`) must rank as MRU's
+    most evictable, even against a real (if old) hit whose raw `last_used`
+    is numerically smaller. Without this, a mispredicted prefetch's default
+    `last_used=0` reads as "safely ancient" under MRU's inverted scale and
+    squats indefinitely."""
+    policy = MRUEviction()
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=4, tick=100, max_freq=1)
+    # Genuinely used once, long ago (last_used=1), untouched since -- stale,
+    # but confirmed used during its own episode (episode_start_tick=0).
+    real_stale_hit = policy.rank(("l", 0), 0, 1, False, 0, ctx, episode_start_tick=0)
+    # Never routed-to since this residency began (last_used defaults to 0,
+    # episode started at tick 50) -- a pure speculative miss.
+    unconfirmed_prefetch = policy.rank(
+        ("l", 1), 0, 0, False, 0, ctx, episode_start_tick=50
+    )
+    assert unconfirmed_prefetch < real_stale_hit
+
+
+def test_mru_rank_episode_start_tick_defaults_to_prior_behavior():
+    """Omitting `episode_start_tick` (as every pre-P7.14 caller does) must
+    reproduce the exact pre-fix ranking -- a regression guard for callers
+    that don't know about the new parameter."""
+    policy = MRUEviction()
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=4, tick=10, max_freq=1)
+    assert policy.rank(("l", 0), 0, 0, False, 0, ctx) == (False, 1.0)
+
+
 def test_lfu_distance_weight_zero_reproduces_plain_lfu():
     """`distance_weight=0` must be a pure passthrough to plain graded-LFU --
     a regression guard for the pre-Phase-5 behavior."""
@@ -667,6 +696,25 @@ def test_horizon_protected_as_last_resort_under_all_policies():
         horizon = {("layer.1", 2), ("layer.1", 3)}
         victims = cache._pick_victims(2, horizon, cur_layer_idx=0)
         assert set(victims) == {("layer.0", 0), ("layer.0", 1)}, eviction
+
+
+def test_mru_pick_victims_evicts_unconfirmed_prefetch_first():
+    """P7.14 end-to-end: with both pool slots occupied, a genuinely-used
+    expert must survive eviction over a same-pool key that was merely
+    `load()`-ed (like a prefetch) and never bumped since -- exercising the
+    real `_pick_victims` -> `_pick_victims_fast` wiring, not just `rank()`
+    in isolation."""
+    off, cache, _ = _wire(E=8, pool_experts=2)
+    cache.eviction = MRUEviction()
+    cache.load([("layer.0", 0)], horizon=set())
+    cache.bump("layer.0", [0])  # confirmed real hit: last_used=1
+    cache.load([("layer.1", 1)], horizon=set())  # never bumped since loaded
+    # Advance the clock via an unrelated, non-resident key so ("layer.0", 0)'s
+    # last_used=1 reads as clearly stale, isolating the effect under test.
+    for _ in range(10):
+        cache.bump("layer.0", [7])
+    victims = cache._pick_victims(1, horizon=set(), cur_layer_idx=0)
+    assert victims == [("layer.1", 1)]
 
 
 def test_pool_exhausted_when_all_pinned_raises():
@@ -1692,6 +1740,39 @@ def test_pass_btype_computed_once_and_reused_across_layers(monkeypatch):
     assert stats["btype"]["prefill_only"]["hits"] + stats["btype"]["prefill_only"][
         "misses"
     ] == 4  # 2 tokens/step (needed={0,1}) * 2 layers
+
+
+def test_unique_experts_touched_counts_distinct_keys_per_btype(monkeypatch):
+    """`unique_experts_touched` (P7.14) is the size of the DISTINCT (layer,
+    gid) set actually routed-to under a btype, not a running sum -- a gid
+    needed again on a later pass, or shared by name with another layer, must
+    not double count or conflate across layers."""
+    off, cache, mods = _wire(num_layers=2, E=8, pool_experts=8, waves=1)
+    monkeypatch.setattr(off, "_compute_btype", lambda: "decode_only")
+    # layer.0 needs {1, 4}; layer.1 needs {1, 6} -- gid 1 repeats, but
+    # ("layer.0", 1) and ("layer.1", 1) are distinct keys.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[1, 4]], device=DEVICE)))
+    list(off.iter_expert_waves(mods[1], torch.tensor([[1, 6]], device=DEVICE)))
+    # Re-needing the same layer.0 gids on a later pass must not inflate it.
+    list(off.iter_expert_waves(mods[0], torch.tensor([[1, 4]], device=DEVICE)))
+
+    stats = off.get_stats()
+    assert stats["btype"]["decode_only"]["unique_experts_touched"] == 4
+    assert stats["btype"]["prefill_only"]["unique_experts_touched"] == 0
+
+
+def test_unique_experts_touched_excludes_resident_but_unneeded_experts(monkeypatch):
+    """Only experts actually NEEDED this step (hits + misses) count as
+    "touched" -- an expert merely resident in the pool (e.g. left over from
+    an earlier prefetch) that this step's tokens don't route to must not
+    inflate the working-set-size metric. Regression guard against someday
+    swapping the `needed` union for something broader like `resident`."""
+    off, cache, mods = _wire(num_layers=2, E=8, pool_experts=8, waves=1)
+    monkeypatch.setattr(off, "_compute_btype", lambda: "decode_only")
+    cache.load([("layer.0", 5)], horizon=set())  # resident, but not routed-to below
+    list(off.iter_expert_waves(mods[0], torch.tensor([[1, 4]], device=DEVICE)))
+    stats = off.get_stats()
+    assert stats["btype"]["decode_only"]["unique_experts_touched"] == 2  # {1, 4} only
 
 
 def test_detailed_stats_off_by_default_and_skips_compute_btype(monkeypatch):

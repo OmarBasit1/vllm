@@ -112,8 +112,15 @@ SERVER_PID=""
 start_server() {  # $1=cfg $2=batch $3=stage
   local cfg=$1 batch=$2 stage=$3
   echo "[$(date +%T)] starting server: $cfg batch=$batch"
+  # VLLM_EXPERT_CACHE_STATS_JSON: periodically (and atomically, at shutdown)
+  # rewritten with ExpertCacheOffloader.get_stats() -- setting it also
+  # auto-enables `_detailed_stats` (see the field's docstring), which is
+  # required for the btype (prefill_only/mixed/decode_only) breakdown to be
+  # anything other than "unclassified". No-op for uva/prefetch (they have no
+  # expert_cache offloader to read the env var).
   # shellcheck disable=SC2086
-  $NUMACTL $ENV_BIN/vllm serve $COMMON ${BACKEND_ARGS[$cfg]} --max-num-seqs "$batch" \
+  VLLM_EXPERT_CACHE_STATS_JSON="$EXP/results/${cfg}_b${batch}_stats.json" \
+    $NUMACTL $ENV_BIN/vllm serve $COMMON ${BACKEND_ARGS[$cfg]} --max-num-seqs "$batch" \
     > "$EXP/logs/server_${cfg}_b${batch}_${stage}.log" 2>&1 &
   SERVER_PID=$!
 }

@@ -353,8 +353,17 @@ class EvictionPolicy(ABC):
         in_horizon: bool,
         layer_idx: int,
         ctx: EvictionContext,
+        episode_start_tick: int = 0,
     ) -> tuple:
-        """Sort key for a resident expert; *smaller ranks are evicted first*."""
+        """Sort key for a resident expert; *smaller ranks are evicted first*.
+
+        ``episode_start_tick`` (P7.14) is the tick at which the key's CURRENT
+        residency began (``_GlobalExpertCache.slot_load_tick`` for its slot),
+        for policies that want to distinguish "used since this copy was
+        loaded" from "used, but only in some earlier, now-evicted episode."
+        Defaults to 0 (never restricts anything) so policies that don't care
+        about it can ignore the parameter entirely.
+        """
         raise NotImplementedError
 
 
@@ -390,6 +399,7 @@ class LFUEviction(EvictionPolicy):
         in_horizon: bool,
         layer_idx: int,
         ctx: EvictionContext,
+        episode_start_tick: int = 0,
     ) -> tuple:
         base = freq / ctx.max_freq
         w = self.distance_weight
@@ -424,6 +434,7 @@ class LRUEviction(EvictionPolicy):
         in_horizon: bool,
         layer_idx: int,
         ctx: EvictionContext,
+        episode_start_tick: int = 0,
     ) -> tuple:
         base = last_used / ctx.tick
         w = self.distance_weight
@@ -438,7 +449,18 @@ class LRUEviction(EvictionPolicy):
 class MRUEviction(EvictionPolicy):
     """Most-recently-used: the mirror image of LRU (evict the most recently
     used first), no distance term -- the deliberate control arm separating
-    "recency direction" from "distance awareness" as independent axes."""
+    "recency direction" from "distance awareness" as independent axes.
+
+    P7.14: a resident key never actually routed-to since its CURRENT
+    residency began (``last_used < episode_start_tick`` -- a speculative
+    prefetch that missed, or a stale hit carried over from an earlier, since-
+    evicted episode) ranks as MRU's most evictable, ahead of any confirmed
+    hit. Plain ``1 - last_used/tick`` defaults ``last_used`` to 0 for a
+    never-bumped key, which reads as "safely ancient" under MRU's inverted
+    scale -- the opposite of intended -- and would otherwise let a
+    mispredicted prefetch squat in the cache indefinitely, wasting a slot
+    until the (possibly never-arriving) day it's actually used.
+    """
 
     def rank(
         self,
@@ -448,7 +470,10 @@ class MRUEviction(EvictionPolicy):
         in_horizon: bool,
         layer_idx: int,
         ctx: EvictionContext,
+        episode_start_tick: int = 0,
     ) -> tuple:
+        if last_used < episode_start_tick:
+            return (in_horizon, 0.0)
         return (in_horizon, 1.0 - last_used / ctx.tick)
 
 
@@ -886,6 +911,7 @@ class _GlobalExpertCache:
                 k in horizon,
                 self._layer_idx_of[k[0]],
                 ctx,
+                self.slot_load_tick.get(self.key_to_slot[k], 0),
             ),
         )
 
@@ -934,7 +960,16 @@ class _GlobalExpertCache:
         )
 
         if is_mru:
-            keep = 1.0 - last_used_arr / ctx.tick
+            episode_start_arr = np.fromiter(
+                (self.slot_load_tick.get(self.key_to_slot[k], 0) for k in keys),
+                dtype=np.float64,
+                count=n,
+            )
+            keep = np.where(
+                last_used_arr < episode_start_arr,
+                0.0,
+                1.0 - last_used_arr / ctx.tick,
+            )
         else:
             if is_lfu:
                 freq_arr = np.fromiter(
@@ -1453,6 +1488,11 @@ class ExpertCacheOffloader(BaseOffloader):
         # three labels actually occur rather than one being vanishingly rare.
         self._pass_btype: str = "unclassified"
         self._btype_counts: dict[str, int] = dict.fromkeys(BTYPES, 0)
+        # Distinct (layer, gid) actually routed-to (hits + misses, NOT merely
+        # prefetched) under each btype -- the working-set size per regime.
+        # Bounded by num_layers * global_num_experts regardless of run
+        # length, so unlike most Phase 8 counters this never grows unbounded.
+        self.btype_unique_experts: dict[str, set[Key]] = defaultdict(set)
         self.btype_prefetch: dict[str, _BTypePrefetchStats] = defaultdict(
             _BTypePrefetchStats
         )
@@ -2247,6 +2287,8 @@ class ExpertCacheOffloader(BaseOffloader):
         self.cold_streamed += len(misses)
         self.bucket_stats[bucket]["hits"] += len(hits)
         self.bucket_stats[bucket]["misses"] += len(misses)
+        if self._detailed_stats:
+            self.btype_unique_experts[btype].update((layer, g) for g in needed)
 
         # Phase 8 (gated by `_detailed_stats`): 3C miss decomposition and
         # hit-provenance attribution (stats-only -- see `_BTypeCacheStats`).
@@ -2601,6 +2643,7 @@ class ExpertCacheOffloader(BaseOffloader):
 
         return {
             "passes": self._btype_counts.get(btype, 0),
+            "unique_experts_touched": len(self.btype_unique_experts.get(btype, ())),
             "hits": hits,
             "misses": misses,
             "hit_rate": hits / needed if needed else 0.0,
@@ -2812,13 +2855,14 @@ class ExpertCacheOffloader(BaseOffloader):
                 continue
             logger.info(
                 "[ExpertCacheOffloader] btype=%s (pass=%d) passes=%d "
+                "unique_experts_touched=%d "
                 "hits=%d misses=%d hit_rate=%.3f miss_compulsory=%d "
                 "miss_capacity=%d hit_prefetch_ratio=%.3f "
                 "pf_precision=%.3f sat_full_rate=%.3f sat_none_rate=%.3f "
                 "sat_na=%d pred_recall=%.3f pred_precision=%.3f "
                 "evictions=%d evictions_of_horizon=%d "
                 "iteration_ms_mean=%.3f (n=%d) moe_forward_ms_mean=%.3f (n=%d)",
-                bt, self._pass_count, bm["passes"],
+                bt, self._pass_count, bm["passes"], bm["unique_experts_touched"],
                 bm["hits"], bm["misses"], bm["hit_rate"], bm["miss_compulsory"],
                 bm["miss_capacity"], bm["hit_prefetch_ratio"],
                 bm["pf_precision"], bm["sat_full_rate"], bm["sat_none_rate"],
