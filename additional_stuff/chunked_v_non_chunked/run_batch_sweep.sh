@@ -18,6 +18,9 @@
 #   ./run_batch_sweep.sh sweep [cfg...]     # BATCH_GRID sweep (default below)
 #   BATCH_GRID="1 4 16" ./run_batch_sweep.sh sweep uva
 #   PREFILL_MODE=chunked ./run_batch_sweep.sh sweep uva prefetch expert_cache_w2
+#   GPU=1 PORT=8001 TEMPERATURE=0 ./run_batch_sweep.sh sweep expert_cache_w1
+#   DATASET_NAME=random RANDOM_INPUT_LEN=512 RANDOM_OUTPUT_LEN=1000 \
+#     NPROMPTS=20 ./run_batch_sweep.sh sweep expert_cache_w1
 set -uo pipefail
 
 ENV_BIN=${ENV_BIN:-/home/obasit/miniconda3/envs/vllm-moe-expert-cache/bin}
@@ -26,9 +29,35 @@ DATASET=${DATASET:-/export3/obasit/ClusterMoE/experiments/exp1_chunk_interferenc
 DATASET_NAME=${DATASET_NAME:-custom}
 SCRIPTDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL=Qwen/Qwen3-Coder-30B-A3B-Instruct
-PORT=8000
+GPU=${GPU:-0}
+PORT=${PORT:-8000}
 NPROMPTS=${NPROMPTS:-50}
+# TEMPERATURE (env-overridable, default empty = vllm bench serve's own
+# server-side default, i.e. NOT greedy -- see its own deprecation warning).
+# Anything comparing routing/traces across runs needs deterministic decode,
+# so those callers must set TEMPERATURE=0 explicitly.
+TEMPERATURE=${TEMPERATURE:-}
 BATCH_GRID=${BATCH_GRID:-"1 2 4 8 16 24 32"}
+# DATASET_NAME=random (agents_isolation/PLAN_STUDY2_BTYPE.md Stage 1: fixed-
+# length synthetic workloads for decode-heavy/mixed-heavy btype isolation)
+# is fully synthetic -- no --dataset-path needed (RandomDataset.sample()
+# never reads one). RANDOM_RANGE_RATIO=0.0 (default) means fixed lengths,
+# no variance, so the actual btype composition matches the pass-arithmetic
+# model's prediction as closely as possible.
+RANDOM_INPUT_LEN=${RANDOM_INPUT_LEN:-1024}
+RANDOM_OUTPUT_LEN=${RANDOM_OUTPUT_LEN:-128}
+RANDOM_RANGE_RATIO=${RANDOM_RANGE_RATIO:-0.0}
+# CAVEAT: RandomDataset samples both prompt AND length from uniform random
+# vocab ids -- real text has a very different (skewed) expert-routing
+# distribution than garbage tokens do, so `random` is NOT appropriate for
+# any study whose results depend on expert-cache hit rate/routing (e.g.
+# Study 2's btype isolation). Prefer DATASET_NAME=sharegpt +
+# SHAREGPT_OUTPUT_LEN below for those -- real prompts, real live generation,
+# only the target length is overridden.
+# SHAREGPT_OUTPUT_LEN=N overrides --sharegpt-output-len (real prompt text
+# unchanged, only the generation-length target); unset/empty = natural
+# (real reference-completion) length, matching Study 1's original grid.
+SHAREGPT_OUTPUT_LEN=${SHAREGPT_OUTPUT_LEN:-}
 # PREFILL_MODE=nonchunked (default, this directory's original fixed axis) or
 # =chunked (enables vLLM's default chunked-prefill scheduling instead).
 PREFILL_MODE=${PREFILL_MODE:-nonchunked}
@@ -45,7 +74,13 @@ mkdir -p "$EXP/results" "$EXP/logs" "$EXP/monitor"
 
 export HF_HOME=/export3/obasit/hf_home
 export LD_LIBRARY_PATH=$ENV_BIN/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=$GPU
+# agents_isolation/PLAN_STUDY2_BTYPE.md Stage 3: makes custom eviction
+# policies (`--expert-cache-eviction-policy custom_eviction_policies:X`,
+# ClusterMoE root, e.g. `custom_eviction_policies.py`) importable from a
+# live `vllm serve` process -- without this, `create_eviction()`'s
+# `module.path:ClassName` loader raises ModuleNotFoundError at startup.
+export PYTHONPATH="$SCRIPTDIR/../../../${PYTHONPATH:+:$PYTHONPATH}"
 # expert_cache eagerly loads every expert and CPU-pins it at startup, and the
 # HF weights stream from /export3, so engine bring-up can exceed the default
 # ready timeout. Raise it so a slow-but-healthy startup isn't killed (the
@@ -150,7 +185,7 @@ stop_server() {
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2> /dev/null
   wait "$SERVER_PID" 2> /dev/null
   SERVER_PID=""
-  until [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0)" -lt 1000 ]; do
+  until [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$GPU")" -lt 1000 ]; do
     sleep 5
   done
 }
@@ -181,11 +216,34 @@ run_bench() {  # $1=cfg $2=batch
     timed_trace_flags=(--no-self-timed --timed-trace-chunk-hash-size \
       "${TIMED_TRACE_CHUNK_HASH_SIZE:-512}")
   fi
+  local temperature_flags=()
+  [ -n "$TEMPERATURE" ] && temperature_flags=(--temperature "$TEMPERATURE")
+  # random is fully synthetic (RandomDataset.sample() never reads
+  # --dataset-path) -- omit it rather than pass an empty/irrelevant path,
+  # and add the length knobs instead.
+  local dataset_path_flags=(--dataset-path "$DATASET")
+  local random_flags=()
+  if [ "$DATASET_NAME" = "random" ]; then
+    dataset_path_flags=()
+    random_flags=(--random-input-len "$RANDOM_INPUT_LEN" \
+      --random-output-len "$RANDOM_OUTPUT_LEN" \
+      --random-range-ratio "$RANDOM_RANGE_RATIO")
+  fi
+  # sharegpt-output-len overrides the target decode length while keeping the
+  # real human-turn prompt text and live model generation untouched -- unlike
+  # `random` (uniformly-sampled vocab ids for BOTH prompt and length), this
+  # keeps expert routing on real content. Leave SHAREGPT_OUTPUT_LEN unset for
+  # natural (real reference-completion) lengths.
+  local sharegpt_flags=()
+  if [ "$DATASET_NAME" = "sharegpt" ] && [ -n "$SHAREGPT_OUTPUT_LEN" ]; then
+    sharegpt_flags=(--sharegpt-output-len "$SHAREGPT_OUTPUT_LEN")
+  fi
   $NUMACTL $ENV_BIN/vllm bench serve \
     --backend openai --host 127.0.0.1 --port $PORT --model $MODEL \
-    --dataset-name "$DATASET_NAME" --dataset-path "$DATASET" \
+    --dataset-name "$DATASET_NAME" "${dataset_path_flags[@]}" \
     --custom-output-len -1 --num-prompts "$NPROMPTS" --seed 0 --disable-shuffle \
     --ignore-eos --num-warmups 3 --burstiness 1.0 "${timed_trace_flags[@]}" \
+    "${random_flags[@]}" "${sharegpt_flags[@]}" "${temperature_flags[@]}" \
     --request-rate inf --max-concurrency "$batch" \
     --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 \
     --save-result --save-detailed --result-dir "$EXP/results" \

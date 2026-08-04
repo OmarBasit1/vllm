@@ -10,7 +10,12 @@ from pydantic import Field, model_validator
 from vllm.config.utils import config
 
 OffloadBackend = Literal["auto", "uva", "prefetch", "expert_cache"]
-EvictionPolicy = Literal["lfu", "lru", "mru"]
+# "lfu" | "lru" | "mru" | "opt", or "module.path:ClassName" naming a custom
+# EvictionPolicy subclass (see expert_cache.py's create_eviction /
+# _load_custom_eviction). Not a Literal: custom policies are user-defined by
+# name and can't be enumerated at config-definition time -- create_eviction()
+# is the actual validator, at offloader construction time.
+EvictionPolicy = str
 
 
 @config
@@ -136,16 +141,20 @@ class ExpertCacheOffloadConfig:
     by hand. Default 0 disables the check."""
 
     eviction_policy: EvictionPolicy = "lru"
-    """Eviction policy for the shared pool. All three keep predicted-soon
-    ("horizon") experts as a last resort (evicted only if every other
-    resident expert is exhausted first) and can never evict the current
-    step's working set -- no other eviction restriction applies. "lru"
-    (default): graded least-recently-used (recency in layer-steps, not
+    """Eviction policy for the shared pool. "lru"/"lfu"/"mru" keep
+    predicted-soon ("horizon") experts as a last resort (evicted only if
+    every other resident expert is exhausted first) and can never evict the
+    current step's working set -- no other eviction restriction applies.
+    "lru" (default): graded least-recently-used (recency in layer-steps, not
     wall-clock); beat graded "lfu" on both decode hit_rate and ITL in the
     Phase 6 eviction ablation. "lfu": graded least-frequently-used, using
     GLOBAL (all-layer, hit+miss) frequency, not a residency-scoped count.
     "mru": most-recently-used (the mirror image of "lru"; no distance
-    awareness, see `eviction_distance_weight`)."""
+    awareness, see `eviction_distance_weight`). "opt": offline-optimal
+    eviction from a pre-recorded routing trace of a prior identical run
+    (requires `VLLM_EXPERT_CACHE_ORACLE_TABLE` to point at a next-use table
+    built from that trace); the upper bound the other three are measured
+    against, not a deployable policy."""
 
     predictor: str = "hybrid"
     """Predictor identifier. "first_k" statically predicts global expert ids
@@ -210,6 +219,22 @@ class ExpertCacheOffloadConfig:
     Unmatched parameters are not cached. If this set is empty, ALL per-expert
     parameters of each MoE layer are targeted. Uses the same segment-matching
     semantics as `PrefetchOffloadConfig.offload_params`."""
+
+    eviction_by_btype: str | None = None
+    """agents_isolation/PLAN_STUDY2_BTYPE.md Stage 4: per-btype eviction
+    policy override, `"mixed=X,decode_only=Y"` (comma-separated
+    `btype=policy` pairs; `policy` accepts anything `eviction_policy` does,
+    including a `module.path:ClassName` custom spec). `None` (default)
+    disables this entirely -- `eviction_policy`/`eviction_policy_prefill`'s
+    existing 2-way bucket split is unchanged. A btype with no entry here
+    (including "prefill_only"/"unclassified") falls back to that existing
+    bucket-based selection. Requires `_detailed_stats` to be active (the
+    same `_compute_btype()` host-device sync Phase 8's stats already pay,
+    measured +5.8% TPOT / +7.1% ITL when unconditional -- NOT separately
+    re-measured for this feature, since every comparison in Study 2 already
+    ran with it on) -- a btype named here that's never computed (detailed
+    stats off) silently falls back to the bucket-based default rather than
+    erroring, since "unclassified" is already a legitimate btype value."""
 
 
 @config

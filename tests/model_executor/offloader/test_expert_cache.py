@@ -14,6 +14,8 @@ Two tiers:
   exactly, for both waves=1 and waves=2.
 """
 
+import sys
+import types
 from collections import deque
 
 import numpy as np
@@ -23,14 +25,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vllm.model_executor.offloader.expert_cache import (
+    _ORACLE_NEVER,
+    BeladyEviction,
     DummyFirstKPredictor,
     EvictionContext,
+    EvictionPolicy,
     ExpertCacheOffloader,
     ExpertPredictor,
     HybridExpertPredictor,
     LFUEviction,
     LRUEviction,
     MRUEviction,
+    VectorizedEvictionPolicy,
+    VictimFeatures,
     _GlobalExpertCache,
     create_eviction,
     create_predictor,
@@ -190,6 +197,22 @@ def test_eviction_registry_and_rejects_unknown_policy():
         create_eviction("arc")
     with pytest.raises(ValueError, match="waves must be 1 or 2"):
         ExpertCacheOffloader(pool_experts=8, waves=3)
+
+
+def test_eviction_by_btype_config_string_parsing():
+    """`--expert-cache-eviction-by-btype "mixed=lfu,decode_only=lru"` --
+    parsed once in `ExpertCacheOffloader.__init__`, not per-step."""
+    off = ExpertCacheOffloader(
+        pool_experts=8, eviction_by_btype="mixed=lfu,decode_only=lru"
+    )
+    assert isinstance(off.eviction_by_btype["mixed"], LFUEviction)
+    assert isinstance(off.eviction_by_btype["decode_only"], LRUEviction)
+
+    off_empty = ExpertCacheOffloader(pool_experts=8)
+    assert off_empty.eviction_by_btype == {}
+
+    with pytest.raises(ValueError, match="must be 'btype=policy'"):
+        ExpertCacheOffloader(pool_experts=8, eviction_by_btype="mixed")
 
 
 def test_create_eviction_rejects_out_of_range_distance_weight():
@@ -523,6 +546,377 @@ def test_mru_rank_episode_start_tick_defaults_to_prior_behavior():
     policy = MRUEviction()
     ctx = EvictionContext(cur_layer_idx=0, num_layers=4, tick=10, max_freq=1)
     assert policy.rank(("l", 0), 0, 0, False, 0, ctx) == (False, 1.0)
+
+
+def _write_oracle_table(
+    tmp_path, occurrences: dict[int, list[int]], num_keys: int
+) -> str:
+    """Build a build_oracle_table.py-format .npz directly (CSR occ_start/
+    occ_flat over `num_keys = num_layers * num_experts`), bypassing the JSONL
+    trace pipeline for unit-testing `BeladyEviction`/`_OracleTable` in
+    isolation."""
+    occ_start = np.zeros(num_keys + 1, dtype=np.int64)
+    for kid, occs in occurrences.items():
+        occ_start[kid + 1] = len(occs)
+    occ_start = np.cumsum(occ_start)
+    occ_flat = np.zeros(int(occ_start[-1]), dtype=np.int64)
+    for kid, occs in occurrences.items():
+        s = occ_start[kid]
+        occ_flat[s : s + len(occs)] = occs
+    path = str(tmp_path / "table.npz")
+    np.savez(path, occ_flat=occ_flat, occ_start=occ_start)
+    return path
+
+
+def test_belady_rank_prefers_farthest_next_use(tmp_path):
+    """Bélády evicts whichever resident key's next use is farthest away --
+    the opposite direction from LRU/LFU/MRU, which all rank on the past."""
+    table_path = _write_oracle_table(tmp_path, {0: [5], 1: [100]}, num_keys=8)
+    policy = BeladyEviction(table_path)
+    policy.bind_num_experts(4)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=1, max_freq=1)
+    far = policy.rank(("l", 1), 0, 0, False, 0, ctx)  # key_id=1, next use t=100
+    near = policy.rank(("l", 0), 0, 0, False, 0, ctx)  # key_id=0, next use t=5
+    assert far < near
+
+
+def test_belady_rank_never_recurring_key_ranks_most_evictable(tmp_path):
+    """A key with no recorded future occurrence must outrank (be more
+    evictable than) any key that does recur, no matter how far away."""
+    table_path = _write_oracle_table(tmp_path, {0: [5]}, num_keys=8)  # key_id 1: none
+    policy = BeladyEviction(table_path)
+    policy.bind_num_experts(4)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=1, max_freq=1)
+    never_recurs = policy.rank(("l", 1), 0, 0, False, 0, ctx)
+    recurs_later = policy.rank(("l", 0), 0, 0, False, 0, ctx)
+    assert never_recurs < recurs_later
+
+
+def test_oracle_table_advance_is_monotonic_and_drift_tolerant(tmp_path):
+    """`advance()` moves a key's pointer past every recorded occurrence
+    `<= tick` in one call -- this is what makes replay drift (the live tick
+    running ahead of the recorded step index) self-correcting with no
+    separate resync path: jumping straight to tick=7 must skip the missed
+    occurrence at t=5 exactly as if it had been observed."""
+    table_path = _write_oracle_table(tmp_path, {0: [2, 5, 9]}, num_keys=4)
+    policy = BeladyEviction(table_path)
+    policy.bind_num_experts(4)
+    table = policy._table
+    assert table.next_use[0] == 2
+    table.advance(2, [0])
+    assert table.next_use[0] == 5
+    table.advance(7, [0])  # drift: t=5 never separately observed
+    assert table.next_use[0] == 9
+    table.advance(9, [0])
+    assert table.next_use[0] == _ORACLE_NEVER
+
+
+def test_oracle_table_advance_skips_stale_tick(tmp_path):
+    """Guards `_GlobalExpertCache.bump`'s call site: `eviction` and
+    `eviction_prefill` can both be `BeladyEviction` bound to the SAME table
+    (same `VLLM_EXPERT_CACHE_ORACLE_TABLE`), so `advance()` gets called
+    twice per layer-step with an identical tick. The second call must be a
+    no-op, not a double-advance."""
+    table_path = _write_oracle_table(tmp_path, {0: [3]}, num_keys=1)
+    policy = BeladyEviction(table_path)
+    policy.bind_num_experts(1)
+    table = policy._table
+    table.advance(5, [0])  # tick=5 >= occurrence at t=3 -> advances past it
+    assert table.next_use[0] == _ORACLE_NEVER
+    table.advance(5, [0])  # same tick again -- must be a no-op
+    assert table.next_use[0] == _ORACLE_NEVER
+
+
+def test_create_eviction_opt_requires_table_path(monkeypatch):
+    monkeypatch.delenv("VLLM_EXPERT_CACHE_ORACLE_TABLE", raising=False)
+    with pytest.raises(ValueError, match="VLLM_EXPERT_CACHE_ORACLE_TABLE"):
+        create_eviction("opt")
+
+
+def test_belady_fast_and_slow_paths_agree(tmp_path):
+    """The vectorized `_pick_victims_fast` gather for `is_opt` must select
+    the identical victim set as the `rank()`-per-candidate reference path --
+    a divergence here would silently corrupt every OPT latency measurement
+    (PLAN.md Phase 4) without changing correctness anywhere visible."""
+    num_layers, E = 2, 2
+    occurrences = {
+        0 * E + 0: [10],  # (layer.0, gid0): farthest -- evict first
+        0 * E + 1: [2],  # (layer.0, gid1): nearest -- evict last
+        1 * E + 0: [3],
+        1 * E + 1: [4],  # (layer.1, gid1): 2nd-farthest -- evict 2nd
+    }
+    table_path = _write_oracle_table(tmp_path, occurrences, num_keys=num_layers * E)
+    policy = BeladyEviction(table_path)
+    policy.bind_num_experts(E)
+
+    cache = _GlobalExpertCache(
+        param_names=["w13_weight"],
+        pool_experts=4,
+        global_num_experts=E,
+        device=torch.device("cpu"),
+        eviction=policy,
+        per_expert_bytes=4,
+    )
+    cache._layer_idx_of = {"layer.0": 0, "layer.1": 1}
+    keys = [("layer.0", 0), ("layer.0", 1), ("layer.1", 0), ("layer.1", 1)]
+    for slot, key in enumerate(keys):
+        cache.slot_to_key[slot] = key
+        cache.key_to_slot[key] = slot
+        cache._occupied_slots.add(slot)
+        cache._free_slots_set.discard(slot)
+    cache._tick = 5
+
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=num_layers, tick=5, max_freq=1)
+    fast = cache._pick_victims_fast(2, set(), ctx, policy)
+    slow = cache._pick_victims_slow(2, set(), ctx, policy)
+    assert fast is not None
+    assert set(fast) == set(slow) == {("layer.0", 0), ("layer.1", 1)}
+
+
+def _wire_flat_cache(
+    eviction: EvictionPolicy, num_layers: int = 2, E: int = 2, pool: int = 4
+) -> tuple[_GlobalExpertCache, list[tuple[str, int]]]:
+    """Minimal `_GlobalExpertCache` with `num_layers * E` keys all resident
+    (one per slot), bypassing `ExpertCacheOffloader`/model discovery --
+    Study 2's Stage 0 custom-policy dispatch tests only need `_pick_victims_
+    fast`/`_pick_victims_slow`, not a full forward pass. Mirrors the fixture
+    `test_belady_fast_and_slow_paths_agree` already builds inline."""
+    cache = _GlobalExpertCache(
+        param_names=["w13_weight"],
+        pool_experts=pool,
+        global_num_experts=E,
+        device=torch.device("cpu"),
+        eviction=eviction,
+        per_expert_bytes=4,
+    )
+    cache._layer_idx_of = {f"layer.{i}": i for i in range(num_layers)}
+    keys = [(f"layer.{i}", g) for i in range(num_layers) for g in range(E)]
+    for slot, key in enumerate(keys):
+        cache.slot_to_key[slot] = key
+        cache.key_to_slot[key] = slot
+        cache._occupied_slots.add(slot)
+        cache._free_slots_set.discard(slot)
+    return cache, keys
+
+
+def test_custom_vectorized_policy_gets_fast_path_with_zero_engine_edits():
+    """The whole point of `VectorizedEvictionPolicy`: a policy defined
+    OUTSIDE expert_cache.py, with no `isinstance` branch added anywhere in
+    the engine, still gets `_pick_victims_fast` -- proving a custom policy
+    costs one subclass, not an engine edit."""
+
+    class _EvictHighestGid(VectorizedEvictionPolicy):
+        """Toy policy unknown to the engine: evict the highest gid first."""
+
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return -np.array([k[1] for k in keys], dtype=np.float64)
+
+    policy = _EvictHighestGid()
+    cache, keys = _wire_flat_cache(policy, num_layers=2, E=2, pool=4)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=1, max_freq=1)
+
+    fast = cache._pick_victims_fast(2, set(), ctx, policy)
+    assert fast is not None, "custom policy must not fall to the slow path"
+    assert set(fast) == {("layer.0", 1), ("layer.1", 1)}  # both gid=1 keys
+
+
+def test_non_vectorized_custom_policy_falls_to_slow_path():
+    """A plain `EvictionPolicy` subclass (not `VectorizedEvictionPolicy`) --
+    e.g. a policy whose logic doesn't vectorize -- must still work via
+    `_pick_victims_slow`, and `_pick_victims_fast` must recognize it doesn't
+    qualify rather than silently mis-handling it."""
+
+    class _EvictLowestGidScalar(EvictionPolicy):
+        def rank(self, key, freq, last_used, in_horizon, layer_idx, ctx,
+                  episode_start_tick=0):
+            return (in_horizon, key[1])
+
+    policy = _EvictLowestGidScalar()
+    cache, keys = _wire_flat_cache(policy, num_layers=2, E=2, pool=4)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=1, max_freq=1)
+
+    assert cache._pick_victims_fast(2, set(), ctx, policy) is None
+    slow = cache._pick_victims_slow(2, set(), ctx, policy)
+    assert set(slow) == {("layer.0", 0), ("layer.1", 0)}  # both gid=0 keys
+
+
+def test_bump_and_load_wire_stateful_hooks():
+    """`on_reference`/`on_admit`/`on_evict` are declared on
+    `VectorizedEvictionPolicy` but, before this test existed, were never
+    called from anywhere -- dead code. This is the load-bearing wiring
+    stateful candidate policies (ARC/2Q/SLRU/LIRS/W-TinyLFU-style; see
+    ClusterMoE's `agents_isolation/PLAN_STUDY2_BTYPE.md`,
+    `custom_eviction_policies.py`) need to function at all in the live
+    engine, not just an offline simulator. Also exercises that `bump()`'s
+    hot path for the 4 BUILT-IN policies (none of which override any hook)
+    is unaffected: `_GlobalExpertCache._stateful_policies` must be empty for
+    them, computed once at construction, not per-step."""
+
+    calls: list[tuple[str, list[int], list[bool] | None]] = []
+
+    class _RecordingPolicy(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return np.array([k[1] for k in keys], dtype=np.float64)
+
+        def on_reference(self, key_ids, hit_mask, ctx):
+            calls.append(("reference", key_ids.tolist(), hit_mask.tolist()))
+
+        def on_admit(self, key_ids, ctx):
+            calls.append(("admit", key_ids.tolist(), None))
+
+        def on_evict(self, key_ids, ctx):
+            calls.append(("evict", key_ids.tolist(), None))
+
+    policy = _RecordingPolicy()
+    E = 2
+    cache = _GlobalExpertCache(
+        param_names=["w13_weight"],
+        pool_experts=2,
+        global_num_experts=E,
+        device=DEVICE,
+        eviction=policy,
+        per_expert_bytes=4 * 2 * 2,
+    )
+    for layer_idx, name in enumerate(["layer.0", "layer.1"]):
+        cache.register_layer(
+            name,
+            _FakeRoutedExperts(name, E),
+            {"w13_weight": _layer_cpu(layer_idx, E)},
+            layer_idx,
+        )
+    cache.build_pool()
+    assert cache._stateful_policies == [policy]
+
+    cache.bump("layer.0", [0])
+    assert calls[-1] == ("reference", [0], [False])  # compulsory miss
+    cache.load([("layer.0", 0)], horizon=set(), cur_layer_idx=0)
+    assert calls[-1] == ("admit", [0], None)
+
+    cache.bump("layer.0", [1])
+    assert calls[-1] == ("reference", [1], [False])
+    cache.load([("layer.0", 1)], horizon=set(), cur_layer_idx=0)
+    assert calls[-1] == ("admit", [1], None)  # pool now full: key_ids {0, 1}
+
+    cache.bump("layer.0", [0])
+    assert calls[-1] == ("reference", [0], [True])  # now resident: a hit
+
+    # A third, different key forces an eviction. `score() = gid`, ascending
+    # = evicted first, so key_id=0 (gid=0) is the most evictable of the two
+    # resident candidates -- deterministic, not incidental to test order.
+    cache.pin_step({("layer.1", 0)})
+    cache.bump("layer.1", [0])
+    assert calls[-1] == ("reference", [2], [False])  # 1*E(2) + gid(0)
+    cache.load([("layer.1", 0)], horizon=set(), cur_layer_idx=1)
+    evict_calls = [c for c in calls if c[0] == "evict"]
+    admit_calls = [c for c in calls if c[0] == "admit"]
+    assert evict_calls[-1] == ("evict", [0], None)
+    assert admit_calls[-1] == ("admit", [2], None)
+
+
+def test_builtin_policies_have_no_stateful_hooks():
+    """LRU/LFU/MRU/Bélády don't override any of `on_reference`/`on_admit`/
+    `on_evict` -- `_stateful_policies` must be empty for them, so the new
+    hook-notification code in `bump()`/`load()` costs nothing beyond an
+    `if` on an empty list for every existing user of this cache (P7-style
+    hot-path discipline -- see `_detailed_stats`'s own gating precedent for
+    why this matters)."""
+    cache, _ = _wire_flat_cache(LRUEviction(), num_layers=1, E=2, pool=2)
+    assert cache._stateful_policies == []
+
+
+def test_eviction_by_btype_overrides_bucket_selection():
+    """Stage 4 (agents_isolation/PLAN_STUDY2_BTYPE.md): `eviction_by_btype`
+    is checked BEFORE the existing bucket-based `eviction`/`eviction_prefill`
+    split in `_eviction_for`, and an unconfigured btype (e.g.
+    "unclassified", or any btype simply absent from the dict) falls back to
+    the bucket-based selection completely unchanged -- `eviction_by_btype`
+    empty (the default, every pre-Stage-4 caller) must reproduce prior
+    behavior exactly, which `test_bump_and_load_wire_stateful_hooks` and
+    every other pre-existing test already exercises without setting it."""
+
+    class _EvictHighest(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return -np.array([k[1] for k in keys], dtype=np.float64)
+
+    class _EvictLowest(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return np.array([k[1] for k in keys], dtype=np.float64)
+
+    default_policy = _EvictLowest()
+    mixed_policy = _EvictHighest()
+    cache = _GlobalExpertCache(
+        param_names=["w13_weight"],
+        pool_experts=4,
+        global_num_experts=2,
+        device=torch.device("cpu"),
+        eviction=default_policy,
+        per_expert_bytes=4,
+        eviction_by_btype={"mixed": mixed_policy},
+    )
+    cache._layer_idx_of = {"layer.0": 0, "layer.1": 1}
+    keys = [(f"layer.{i}", g) for i in range(2) for g in range(2)]
+    for slot, key in enumerate(keys):
+        cache.slot_to_key[slot] = key
+        cache.key_to_slot[key] = slot
+        cache._occupied_slots.add(slot)
+        cache._free_slots_set.discard(slot)
+
+    assert cache._eviction_for("decode", btype="mixed") is mixed_policy
+    assert cache._eviction_for("decode", btype="decode_only") is default_policy
+    assert cache._eviction_for("decode", btype="unclassified") is default_policy
+
+    # btype="mixed" -> _EvictHighest: both gid=1 keys are most evictable.
+    victims_mixed = cache._pick_victims(2, set(), 0, "decode", "mixed")
+    assert set(victims_mixed) == {("layer.0", 1), ("layer.1", 1)}
+    # btype="decode_only" (not in eviction_by_btype) -> falls back to
+    # default_policy (_EvictLowest): both gid=0 keys instead.
+    victims_decode = cache._pick_victims(2, set(), 0, "decode", "decode_only")
+    assert set(victims_decode) == {("layer.0", 0), ("layer.1", 0)}
+
+
+def test_create_eviction_loads_custom_module_class_spec():
+    """`--expert-cache-eviction-policy module.path:ClassName` -- the
+    zero-repo-edit custom-policy loading path `create_eviction` dispatches
+    to for any spec containing ':'."""
+    mod = types.ModuleType("_expert_cache_test_custom_policy_mod")
+
+    class _TestPolicy(VectorizedEvictionPolicy):
+        features = frozenset({"freq"})
+
+        def score(self, keys, f: VictimFeatures, ctx):
+            return f.freq
+
+    mod._TestPolicy = _TestPolicy
+    sys.modules[mod.__name__] = mod
+    try:
+        policy = create_eviction(f"{mod.__name__}:_TestPolicy")
+        assert isinstance(policy, _TestPolicy)
+    finally:
+        del sys.modules[mod.__name__]
+
+
+def test_create_eviction_custom_spec_rejects_missing_class_name():
+    with pytest.raises(ValueError, match="module.path:ClassName"):
+        create_eviction("some_module:")
+
+
+def test_create_eviction_custom_spec_rejects_non_eviction_policy_class():
+    mod = types.ModuleType("_expert_cache_test_not_a_policy_mod")
+    mod.NotAPolicy = object
+    sys.modules[mod.__name__] = mod
+    try:
+        with pytest.raises(ValueError, match="EvictionPolicy subclass"):
+            create_eviction(f"{mod.__name__}:NotAPolicy")
+    finally:
+        del sys.modules[mod.__name__]
 
 
 def test_lfu_distance_weight_zero_reproduces_plain_lfu():

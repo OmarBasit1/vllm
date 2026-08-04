@@ -548,6 +548,9 @@ class EngineArgs:
     expert_cache_eviction_distance_weight_prefill: float | None = (
         ExpertCacheOffloadConfig.eviction_distance_weight_prefill
     )
+    expert_cache_eviction_by_btype: str | None = (
+        ExpertCacheOffloadConfig.eviction_by_btype
+    )
     expert_cache_params: set[str] = get_field(
         ExpertCacheOffloadConfig, "offload_params"
     )
@@ -1318,6 +1321,10 @@ class EngineArgs:
         offload_group.add_argument(
             "--expert-cache-eviction-distance-weight-prefill",
             **expert_cache_kwargs["eviction_distance_weight_prefill"],
+        )
+        offload_group.add_argument(
+            "--expert-cache-eviction-by-btype",
+            **expert_cache_kwargs["eviction_by_btype"],
         )
         offload_group.add_argument(
             "--expert-cache-predictor",
@@ -2486,6 +2493,7 @@ class EngineArgs:
                 predictor_artifacts=self.expert_cache_predictor_artifacts,
                 budget_safety=self.expert_cache_budget_safety,
                 offload_params=self.expert_cache_params,
+                eviction_by_btype=self.expert_cache_eviction_by_btype,
             ),
         )
 

@@ -245,6 +245,7 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
                 expert_cache.eviction_distance_weight_prefill
             ),
             offload_params=expert_cache.offload_params,
+            eviction_by_btype=expert_cache.eviction_by_btype,
         )
     else:
         return NoopOffloader()

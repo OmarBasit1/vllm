@@ -33,6 +33,7 @@ is incompatible with CUDA graph capture. Reuses ``_CpuParamOffloader`` from
 
 import atexit
 import heapq
+import importlib
 import json
 import math
 import os
@@ -330,17 +331,6 @@ class EvictionContext:
     max_freq: int
 
 
-def _layer_staleness(layer_idx: int, ctx: EvictionContext) -> float:
-    """Normalized cyclic forward distance from ``ctx.cur_layer_idx`` to
-    ``layer_idx``, in ``[0, 1]``: ~0 = needed next (protect most), 1 = just
-    executed (evict first). ``layer_idx == cur_layer_idx`` (distance 0, same
-    layer as now) also lands near 0 -- a resident-but-not-currently-needed
-    expert of the executing layer is exactly one full pass from its next
-    possible use, the same as any other layer's "just wrapped around" case."""
-    d = (layer_idx - ctx.cur_layer_idx) % ctx.num_layers
-    return d / max(1, ctx.num_layers - 1)
-
-
 class EvictionPolicy(ABC):
     """Pluggable eviction ordering over resident keys."""
 
@@ -367,7 +357,123 @@ class EvictionPolicy(ABC):
         raise NotImplementedError
 
 
-class LFUEviction(EvictionPolicy):
+@dataclass
+class VictimFeatures:
+    """Batched per-candidate arrays for one `_pick_victims_fast` call, each
+    aligned index-for-index to that call's `keys` list. Covers only the
+    fields backed directly by `_GlobalExpertCache`'s own canonical dicts --
+    the cheap, shared raw materials every policy would otherwise redundantly
+    re-gather. A field is populated only if the policy's `features` declares
+    it; undeclared fields are `None` (skip the gather, not just skip the
+    use). Anything policy-specific (Bélády's oracle-table lookup, a stateful
+    policy's own ghost-list bookkeeping) is computed by that policy's own
+    `score()` from `keys` directly, against state the policy maintains
+    itself -- `VictimFeatures` intentionally does not try to anticipate it.
+    """
+
+    freq: np.ndarray | None = None
+    last_used: np.ndarray | None = None
+    episode_start: np.ndarray | None = None
+    layer_idx: np.ndarray | None = None
+
+
+class VectorizedEvictionPolicy(EvictionPolicy):
+    """Base for eviction policies with a vectorized `_pick_victims_fast`
+    path. Subclass this and a policy gets the fast path for free --
+    `_pick_victims_fast` dispatches to any `VectorizedEvictionPolicy`
+    generically (`isinstance` check only, no per-class branch), gathering
+    only the `VictimFeatures` fields the policy's `features` declares.
+    Only `EvictionPolicy` subclasses that do NOT inherit this still fall to
+    the O(resident candidates) Python `_pick_victims_slow`.
+
+    `rank()` (the scalar, per-candidate interface `_pick_victims_slow` and
+    tests use) is implemented here once, in terms of `score()` -- a
+    single-candidate `VictimFeatures` slice through the exact same scoring
+    function the vectorized path calls. There is exactly one scoring
+    implementation per policy; the scalar path is not a second one to keep
+    in sync by hand.
+    """
+
+    #: Subset of {"freq","last_used","episode_start","layer_idx"} this
+    #: policy's `score()` reads from `VictimFeatures`. A `@property` if the
+    #: set depends on instance state (e.g. LFU/LRU only need `layer_idx`
+    #: when `distance_weight != 0`).
+    features: frozenset[str] = frozenset()
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        """Per-candidate keep-score, aligned to `keys`; SMALLER is evicted
+        first (same convention as `rank()`'s second tuple element). Must be
+        pure numpy -- no torch or vLLM imports anywhere reachable from a
+        policy module -- so the identical class can run unmodified in both
+        the live engine and the offline replay simulator; a parallel
+        reimplementation for the simulator is exactly the drift risk this
+        design avoids.
+        """
+        raise NotImplementedError
+
+    def on_reference(
+        self, key_ids: np.ndarray, hit_mask: np.ndarray, ctx: EvictionContext
+    ) -> None:
+        """Optional hook for stateful policies (ARC/2Q/LIRS/...): called once
+        per layer-step with every key referenced this step (hit or miss) and
+        which of them hit. No-op by default; stateless policies (LFU/LRU/
+        MRU/Bélády) don't need it since `score()` reads straight from the
+        shared `freq`/`last_used` dicts `bump()` already maintains."""
+
+    def on_admit(self, key_ids: np.ndarray, ctx: EvictionContext) -> None:
+        """Optional hook: called with keys newly loaded into the pool
+        (misses just resolved). No-op by default."""
+
+    def on_evict(self, key_ids: np.ndarray, ctx: EvictionContext) -> None:
+        """Optional hook: called with keys just evicted. No-op by default."""
+
+    def rank(
+        self,
+        key: Key,
+        freq: int,
+        last_used: int,
+        in_horizon: bool,
+        layer_idx: int,
+        ctx: EvictionContext,
+        episode_start_tick: int = 0,
+    ) -> tuple:
+        feats = self.features
+        f = VictimFeatures(
+            freq=np.array([freq], dtype=np.float64) if "freq" in feats else None,
+            last_used=(
+                np.array([last_used], dtype=np.float64)
+                if "last_used" in feats
+                else None
+            ),
+            episode_start=(
+                np.array([episode_start_tick], dtype=np.float64)
+                if "episode_start" in feats
+                else None
+            ),
+            layer_idx=(
+                np.array([layer_idx], dtype=np.int64) if "layer_idx" in feats else None
+            ),
+        )
+        return (in_horizon, float(self.score([key], f, ctx)[0]))
+
+
+def _staleness_arr(layer_idx: np.ndarray, ctx: EvictionContext) -> np.ndarray:
+    """Normalized cyclic forward distance from ``ctx.cur_layer_idx`` to each
+    of ``layer_idx``'s entries, in ``[0, 1]``: ~0 = needed next (protect
+    most), 1 = just executed (evict first). ``layer_idx == cur_layer_idx``
+    (distance 0, same layer as now) also lands near 0 -- a resident-but-not-
+    currently-needed expert of the executing layer is exactly one full pass
+    from its next possible use, the same as any other layer's "just wrapped
+    around" case. Array-valued so `LFUEviction`/`LRUEviction`'s vectorized
+    `score()` and the scalar `rank()` fallback (a length-1 array) share the
+    identical formula."""
+    d = (layer_idx - ctx.cur_layer_idx) % ctx.num_layers
+    return d / max(1, ctx.num_layers - 1)
+
+
+class LFUEviction(VectorizedEvictionPolicy):
     """Graded least-frequently-used, optionally blended with layer-distance.
 
     Non-horizon experts are evicted before predicted-soon ("horizon") ones, and
@@ -377,7 +483,7 @@ class LFUEviction(EvictionPolicy):
     hits AND misses -- see ``_GlobalExpertCache.bump``), not a
     residency-scoped count. ``distance_weight>0`` additionally protects
     experts whose layer is about to execute and prioritizes evicting experts
-    whose layer just executed (see ``_layer_staleness``). Protecting horizon
+    whose layer just executed (see ``_staleness_arr``). Protecting horizon
     experts as a last resort keeps a prefetched expert from being thrown out by
     an intervening layer's miss-load before its own layer runs — unless that
     layer's demand is large enough to exhaust every non-horizon victim, in which
@@ -391,27 +497,25 @@ class LFUEviction(EvictionPolicy):
             )
         self.distance_weight = distance_weight
 
-    def rank(
-        self,
-        key: Key,
-        freq: int,
-        last_used: int,
-        in_horizon: bool,
-        layer_idx: int,
-        ctx: EvictionContext,
-        episode_start_tick: int = 0,
-    ) -> tuple:
-        base = freq / ctx.max_freq
-        w = self.distance_weight
-        keep = (
-            base
-            if w == 0.0
-            else (1 - w) * base + w * (1 - _layer_staleness(layer_idx, ctx))
+    @property
+    def features(self) -> frozenset[str]:
+        return (
+            frozenset({"freq", "layer_idx"})
+            if self.distance_weight
+            else frozenset({"freq"})
         )
-        return (in_horizon, keep)
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        base = f.freq / ctx.max_freq
+        w = self.distance_weight
+        if w == 0.0:
+            return base
+        return (1 - w) * base + w * (1 - _staleness_arr(f.layer_idx, ctx))
 
 
-class LRUEviction(EvictionPolicy):
+class LRUEviction(VectorizedEvictionPolicy):
     """Least-recently-used, optionally blended with layer-distance.
 
     Recency is measured in layer-steps (``_GlobalExpertCache._tick``, bumped
@@ -426,27 +530,25 @@ class LRUEviction(EvictionPolicy):
             )
         self.distance_weight = distance_weight
 
-    def rank(
-        self,
-        key: Key,
-        freq: int,
-        last_used: int,
-        in_horizon: bool,
-        layer_idx: int,
-        ctx: EvictionContext,
-        episode_start_tick: int = 0,
-    ) -> tuple:
-        base = last_used / ctx.tick
-        w = self.distance_weight
-        keep = (
-            base
-            if w == 0.0
-            else (1 - w) * base + w * (1 - _layer_staleness(layer_idx, ctx))
+    @property
+    def features(self) -> frozenset[str]:
+        return (
+            frozenset({"last_used", "layer_idx"})
+            if self.distance_weight
+            else frozenset({"last_used"})
         )
-        return (in_horizon, keep)
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        base = f.last_used / ctx.tick
+        w = self.distance_weight
+        if w == 0.0:
+            return base
+        return (1 - w) * base + w * (1 - _staleness_arr(f.layer_idx, ctx))
 
 
-class MRUEviction(EvictionPolicy):
+class MRUEviction(VectorizedEvictionPolicy):
     """Most-recently-used: the mirror image of LRU (evict the most recently
     used first), no distance term -- the deliberate control arm separating
     "recency direction" from "distance awareness" as independent axes.
@@ -462,37 +564,168 @@ class MRUEviction(EvictionPolicy):
     until the (possibly never-arriving) day it's actually used.
     """
 
-    def rank(
-        self,
-        key: Key,
-        freq: int,
-        last_used: int,
-        in_horizon: bool,
-        layer_idx: int,
-        ctx: EvictionContext,
-        episode_start_tick: int = 0,
-    ) -> tuple:
-        if last_used < episode_start_tick:
-            return (in_horizon, 0.0)
-        return (in_horizon, 1.0 - last_used / ctx.tick)
+    features = frozenset({"last_used", "episode_start"})
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        return np.where(
+            f.last_used < f.episode_start, 0.0, 1.0 - f.last_used / ctx.tick
+        )
+
+
+_ORACLE_NEVER = np.iinfo(np.int64).max
+
+
+class _OracleTable:
+    """CPU-resident next-use lookup for `BeladyEviction`, built once from a
+    `build_oracle_table.py` `.npz` (a `VLLM_EXPERT_CACHE_TRACE_ROUTING`
+    routing trace of a PRIOR run of the identical workload, flattened to
+    `key_id = layer_idx * num_experts + gid`).
+
+    `next_use[key_id]` is the step index this key is next referenced at (or
+    `_ORACLE_NEVER` if it never recurs after the current tick). `advance()`
+    is the only mutator: called once per layer-step (from
+    `_GlobalExpertCache.bump`, which already runs unconditionally every
+    step) with that step's `needed` key ids, it moves each referenced key's
+    per-key pointer past every recorded occurrence `<= tick` -- O(len(needed))
+    per call, since every other key's cached `next_use` is still in the
+    future and still correct. This also makes replay drift (the live tick
+    running a little ahead of or behind the recorded step index -- see
+    PLAN.md Phase 4C) self-correcting: advancing past every occurrence
+    `<= tick` is exactly a resync, with no separate resync path needed.
+    """
+
+    def __init__(self, table_path: str):
+        data = np.load(table_path)
+        self.occ_flat = data["occ_flat"].astype(np.int64)
+        self.occ_start = data["occ_start"].astype(np.int64)
+        num_keys = len(self.occ_start) - 1
+        self.ptr = np.zeros(num_keys, dtype=np.int64)
+        self.next_use = np.full(num_keys, _ORACLE_NEVER, dtype=np.int64)
+        has_occ = self.occ_start[:-1] < self.occ_start[1:]
+        self.next_use[has_occ] = self.occ_flat[self.occ_start[:-1][has_occ]]
+        self._last_tick = -1
+
+    def advance(self, tick: int, key_ids: list[int]) -> None:
+        if tick <= self._last_tick:
+            return  # already observed this tick (e.g. eviction + eviction_prefill
+            # both bound to this table -- see `_GlobalExpertCache.bump`)
+        self._last_tick = tick
+        for kid in key_ids:
+            if not (0 <= kid < len(self.ptr)):
+                continue
+            start, end = self.occ_start[kid], self.occ_start[kid + 1]
+            p = self.ptr[kid]
+            while p < end - start and self.occ_flat[start + p] <= tick:
+                p += 1
+            self.ptr[kid] = p
+            self.next_use[kid] = (
+                self.occ_flat[start + p] if p < end - start else _ORACLE_NEVER
+            )
+
+
+_ORACLE_TABLE_CACHE: dict[str, _OracleTable] = {}
+
+
+def _get_oracle_table(table_path: str) -> _OracleTable:
+    table = _ORACLE_TABLE_CACHE.get(table_path)
+    if table is None:
+        table = _OracleTable(table_path)
+        _ORACLE_TABLE_CACHE[table_path] = table
+    return table
+
+
+class BeladyEviction(VectorizedEvictionPolicy):
+    """Offline-optimal (Bélády) eviction: evicts whichever resident key's
+    next use -- per a pre-recorded oracle routing table -- is farthest in
+    the future, with never-recurring keys evicted first. This is the upper
+    bound any online eviction policy (LRU/LFU/MRU/...) is measured against,
+    not a deployable policy: it requires the FULL future routing sequence
+    recorded in advance (`VLLM_EXPERT_CACHE_ORACLE_TABLE`, built by
+    `build_oracle_table.py` from a prior identical-workload run's
+    `VLLM_EXPERT_CACHE_TRACE_ROUTING` trace).
+
+    `bind_num_experts` is called once by `_GlobalExpertCache.__init__`
+    (which is where `global_num_experts` first becomes known -- this policy
+    is constructed earlier, in `ExpertCacheOffloader.__init__`, before any
+    model layer has been discovered) to resolve `key_id = layer_idx *
+    num_experts + gid` the same way `build_oracle_table.py` did. `next_use`
+    itself comes from `self._table`, not `VictimFeatures` -- it's not a
+    shared/cheap dict-backed field any other policy would want -- so only
+    `layer_idx` is declared; `score()` combines it with each key's own gid
+    (read straight off `keys`, no dict lookup needed) to form `key_id`.
+    """
+
+    features = frozenset({"layer_idx"})
+
+    def __init__(self, table_path: str):
+        if not table_path:
+            raise ValueError(
+                "eviction_policy='opt' requires VLLM_EXPERT_CACHE_ORACLE_TABLE "
+                "to point at a table built by build_oracle_table.py"
+            )
+        self._table = _get_oracle_table(table_path)
+        self._num_experts: int | None = None
+
+    def bind_num_experts(self, num_experts: int) -> None:
+        self._num_experts = num_experts
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        gids = np.fromiter((k[1] for k in keys), dtype=np.int64, count=len(keys))
+        key_ids = f.layer_idx * self._num_experts + gids
+        return -self._table.next_use[key_ids].astype(np.float64)
 
 
 _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "lfu": LFUEviction,
     "lru": LRUEviction,
     "mru": MRUEviction,
+    "opt": BeladyEviction,
 }
 
 
 def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
+    if ":" in name:
+        return _load_custom_eviction(name)
     if name not in _EVICTION_REGISTRY:
         raise ValueError(
             f"Unknown expert-cache eviction policy {name!r}. "
-            f"Available: {sorted(_EVICTION_REGISTRY)}"
+            f"Available: {sorted(_EVICTION_REGISTRY)}, or 'module.path:ClassName' "
+            f"for a custom EvictionPolicy."
         )
     if name == "mru":
         return MRUEviction()
+    if name == "opt":
+        return BeladyEviction(os.environ.get("VLLM_EXPERT_CACHE_ORACLE_TABLE", ""))
     return _EVICTION_REGISTRY[name](distance_weight=distance_weight)
+
+
+def _load_custom_eviction(spec: str) -> EvictionPolicy:
+    """Load a custom eviction policy from `module.path:ClassName` -- the
+    "test custom policies with zero engine edits" path. `module.path` must
+    be importable (e.g. on `PYTHONPATH`) and `ClassName` must be a no-arg-
+    constructible `EvictionPolicy` subclass; a policy needing configuration
+    should read its own env var, the same pattern `BeladyEviction` already
+    uses for `VLLM_EXPERT_CACHE_ORACLE_TABLE`. Subclass
+    `VectorizedEvictionPolicy` (not bare `EvictionPolicy`) to also get the
+    vectorized `_pick_victims_fast` path instead of falling to
+    `_pick_victims_slow`."""
+    module_name, _, class_name = spec.partition(":")
+    if not module_name or not class_name:
+        raise ValueError(
+            f"Custom eviction policy spec must be 'module.path:ClassName', "
+            f"got {spec!r}"
+        )
+    module = importlib.import_module(module_name)
+    cls = getattr(module, class_name, None)
+    if not (isinstance(cls, type) and issubclass(cls, EvictionPolicy)):
+        raise ValueError(
+            f"{spec!r} must name an EvictionPolicy subclass, found {cls!r}"
+        )
+    return cls()
 
 
 def split_hits_misses(
@@ -657,6 +890,7 @@ class _GlobalExpertCache:
         per_expert_bytes: int,
         freq_decay: float = 1.0,
         eviction_prefill: EvictionPolicy | None = None,
+        eviction_by_btype: dict[str, EvictionPolicy] | None = None,
     ):
         self.param_names = param_names
         self.pool_experts = pool_experts
@@ -668,6 +902,49 @@ class _GlobalExpertCache:
         # existing configs/behavior are unchanged unless explicitly opted in.
         # See `_eviction_for`.
         self.eviction_prefill = eviction_prefill
+        # Stage 4 (agents_isolation/PLAN_STUDY2_BTYPE.md): {btype: policy},
+        # e.g. {"mixed": LFUEviction(), "decode_only": LRUEviction()} --
+        # checked FIRST in `_eviction_for`, ahead of the bucket-based
+        # `eviction`/`eviction_prefill` split, which remains the fallback
+        # for any btype not named here (including "prefill_only"/
+        # "unclassified"). Empty dict (default) reproduces every existing
+        # behavior exactly -- `_eviction_for` degenerates back to its
+        # original 2-way bucket check.
+        self.eviction_by_btype = eviction_by_btype or {}
+        # BeladyEviction resolves key_id = layer_idx * num_experts + gid the
+        # same way build_oracle_table.py did, but is constructed earlier (in
+        # ExpertCacheOffloader.__init__) before num_experts is known -- bind
+        # it here instead, the first point global_num_experts exists. Generic
+        # over `hasattr` (not `isinstance(ev, BeladyEviction)`) so a custom
+        # stateful policy needing the same binding (segment-quota policies
+        # like ARC/2Q/SLRU/LIRS/W-TinyLFU, see `custom_eviction_policies.py`)
+        # gets it too, with zero engine edits -- same pattern
+        # `replay_sim.ReplayCache.__init__` already uses.
+        all_policies = (eviction, eviction_prefill, *self.eviction_by_btype.values())
+        for ev in all_policies:
+            if hasattr(ev, "bind_num_experts"):
+                ev.bind_num_experts(global_num_experts)
+            if hasattr(ev, "bind_capacity"):
+                ev.bind_capacity(pool_experts)
+        # Computed ONCE here, not per-call in `bump()`/`load()` (both hot
+        # path, called every layer-step) -- checking whether a policy
+        # actually OVERRIDES a hook (not just `isinstance
+        # VectorizedEvictionPolicy`, which the 4 built-ins also are) means
+        # LRU/LFU/MRU/Bélády correctly produce an empty list here, so their
+        # hot-path cost is unchanged from before these hooks existed: an
+        # `if self._stateful_policies:` check against an empty list, not a
+        # per-step isinstance scan plus building unused key_id/hit_mask
+        # arrays for hooks that would only no-op anyway.
+        self._stateful_policies: list[VectorizedEvictionPolicy] = [
+            ev
+            for ev in all_policies
+            if isinstance(ev, VectorizedEvictionPolicy)
+            and (
+                type(ev).on_reference is not VectorizedEvictionPolicy.on_reference
+                or type(ev).on_admit is not VectorizedEvictionPolicy.on_admit
+                or type(ev).on_evict is not VectorizedEvictionPolicy.on_evict
+            )
+        ]
         self.per_expert_bytes = per_expert_bytes
         self.freq_decay = freq_decay
         self._cuda = device.type == "cuda"
@@ -695,7 +972,7 @@ class _GlobalExpertCache:
         # LoRA today, but that combination should be re-verified before
         # relying on it in production.
         self._expert_map_buf: dict[str, torch.Tensor] = {}
-        # layer_name -> ordinal, for the eviction distance term (`_layer_staleness`).
+        # layer_name -> ordinal, for the eviction distance term (`_staleness_arr`).
         self._layer_idx_of: dict[str, int] = {}
 
         self.slot_to_key: list[Key | None] = [None] * pool_experts
@@ -843,6 +1120,25 @@ class _GlobalExpertCache:
             for k in self.freq:
                 self.freq[k] *= self.freq_decay
             self._max_freq *= self.freq_decay
+        stateful = self._stateful_policies
+        if stateful:
+            layer_idx = self._layer_idx_of[layer]
+            key_ids = np.fromiter(
+                (layer_idx * self.global_num_experts + g for g in gids),
+                np.int64,
+                len(gids),
+            )
+            hit_mask = np.fromiter(
+                ((layer, g) in self.key_to_slot for g in gids), bool, len(gids)
+            )
+            ctx = EvictionContext(
+                cur_layer_idx=layer_idx,
+                num_layers=max(1, len(self._layer_idx_of)),
+                tick=max(1, self._tick),
+                max_freq=max(1, self._max_freq),
+            )
+            for ev in stateful:
+                ev.on_reference(key_ids, hit_mask, ctx)
         for g in gids:
             key = (layer, g)
             freq = self.freq.get(key, 0) + 1
@@ -850,6 +1146,18 @@ class _GlobalExpertCache:
             self.last_used[key] = self._tick
             if freq > self._max_freq:
                 self._max_freq = freq
+        self._advance_oracle(layer, gids)
+
+    def _advance_oracle(self, layer: str, gids: list[int]) -> None:
+        """No-op unless `eviction`/`eviction_prefill` is `BeladyEviction` --
+        called unconditionally every layer-step (unlike `rank()`, which only
+        runs on an actual eviction) so the oracle's next-use pointers stay
+        current regardless of whether this step evicts anything."""
+        for ev in (self.eviction, self.eviction_prefill):
+            if isinstance(ev, BeladyEviction):
+                layer_idx = self._layer_idx_of[layer]
+                key_ids = [layer_idx * ev._num_experts + g for g in gids]
+                ev._table.advance(self._tick, key_ids)
 
     def pin_step(self, keys: set[Key]) -> None:
         self._step_pinned = keys
@@ -864,15 +1172,28 @@ class _GlobalExpertCache:
             if self.slot_to_key[s] not in self._step_pinned
         ]
 
-    def _eviction_for(self, bucket: str) -> EvictionPolicy:
-        """Resolve the `EvictionPolicy` for `bucket` (P7.8): `eviction_prefill`
-        when set and `bucket == "prefill"`, else the default `eviction`."""
+    def _eviction_for(self, bucket: str, btype: str = "unclassified") -> EvictionPolicy:
+        """Resolve the `EvictionPolicy` for this step: `eviction_by_btype[btype]`
+        (Stage 4, agents_isolation/PLAN_STUDY2_BTYPE.md) FIRST if configured
+        and present, else the existing P7.8 bucket-based split
+        (`eviction_prefill` when set and `bucket == "prefill"`, else the
+        default `eviction`). `eviction_by_btype` empty (the default) makes
+        this identical to the pre-Stage-4 behavior -- the btype check is
+        always a no-op dict lookup on an empty dict."""
+        by_btype = self.eviction_by_btype.get(btype)
+        if by_btype is not None:
+            return by_btype
         if bucket == "prefill" and self.eviction_prefill is not None:
             return self.eviction_prefill
         return self.eviction
 
     def _pick_victims(
-        self, count: int, horizon: set[Key], cur_layer_idx: int, bucket: str = "decode"
+        self,
+        count: int,
+        horizon: set[Key],
+        cur_layer_idx: int,
+        bucket: str = "decode",
+        btype: str = "unclassified",
     ) -> list[Key]:
         """Return up to ``count`` resident keys to evict, most-evictable first."""
         if count <= 0:
@@ -883,7 +1204,7 @@ class _GlobalExpertCache:
             tick=max(1, self._tick),
             max_freq=max(1, self._max_freq),
         )
-        ev = self._eviction_for(bucket)
+        ev = self._eviction_for(bucket, btype)
         fast = self._pick_victims_fast(count, horizon, ctx, ev)
         if fast is not None:
             return fast
@@ -898,8 +1219,8 @@ class _GlobalExpertCache:
     ) -> list[Key]:
         """Reference path: per-candidate `EvictionPolicy.rank()` via
         `heapq.nsmallest`. Kept as the ground truth for any `EvictionPolicy`
-        the vectorized fast path below doesn't recognize (only the three
-        registered types are vectorized)."""
+        the vectorized fast path below doesn't recognize -- i.e. any
+        `EvictionPolicy` that isn't a `VectorizedEvictionPolicy`."""
         evictable = self._evictable_keys()
         return heapq.nsmallest(
             count,
@@ -922,25 +1243,29 @@ class _GlobalExpertCache:
         ctx: "EvictionContext",
         ev: EvictionPolicy,
     ) -> list[Key] | None:
-        """Vectorized victim selection (P7.7) for the three shipped policies,
-        replacing a per-candidate Python `rank()` virtual-dispatch (plus
-        `heapq.nsmallest` bookkeeping) with a single gather into numpy arrays
-        followed by vectorized arithmetic and `np.argpartition`.
+        """Vectorized victim selection (P7.7): a single gather into numpy
+        arrays followed by `ev.score()` (vectorized arithmetic) and
+        `np.argpartition`, replacing a per-candidate Python `rank()` virtual
+        dispatch (plus `heapq.nsmallest` bookkeeping).
 
-        `freq`/`last_used` are read fresh from the canonical dicts every call
-        rather than cached per-slot: either dict can be mutated directly (not
-        only via `bump()` -- e.g. tests do this deliberately), so caching
-        would risk silently ranking on stale values. The gather loop itself
-        (O(occupied slots)) is unavoidable for that reason, but it replaces
-        the far more expensive part: a virtual `rank()` call plus tuple
-        construction per candidate. Returns `None` (caller falls back to
-        `_pick_victims_slow`) for any `EvictionPolicy` not one of the three
-        registered types.
+        Generic over any `VectorizedEvictionPolicy` (built-in or custom) --
+        dispatch is a single `isinstance` check, not a per-policy branch, so
+        a new policy gets this path for free by subclassing it (see
+        `VectorizedEvictionPolicy`). Returns `None` (caller falls back to
+        `_pick_victims_slow`) for any other `EvictionPolicy`.
+
+        Only the `VictimFeatures` fields `ev.features` declares are
+        gathered -- e.g. `BeladyEviction` needs none of `freq`/`last_used`/
+        `episode_start`, so those gathers are skipped entirely for it.
+        `freq`/`last_used`/`episode_start` are read fresh from the canonical
+        dicts every call rather than cached per-slot: either dict can be
+        mutated directly (not only via `bump()` -- e.g. tests do this
+        deliberately), so caching would risk silently ranking on stale
+        values. The gather loop itself (O(occupied slots)) is unavoidable
+        for that reason, but it replaces the far more expensive part: a
+        virtual `rank()` call plus tuple construction per candidate.
         """
-        is_lfu = isinstance(ev, LFUEviction)
-        is_lru = isinstance(ev, LRUEviction)
-        is_mru = isinstance(ev, MRUEviction)
-        if not (is_lfu or is_lru or is_mru):
+        if not isinstance(ev, VectorizedEvictionPolicy):
             return None
 
         keys = [
@@ -952,44 +1277,40 @@ class _GlobalExpertCache:
         if n == 0:
             return []
 
-        last_used_arr = np.fromiter(
-            (self.last_used.get(k, 0) for k in keys), dtype=np.float64, count=n
+        feats = ev.features
+        f = VictimFeatures(
+            freq=(
+                np.fromiter((self.freq.get(k, 0) for k in keys), np.float64, n)
+                if "freq" in feats
+                else None
+            ),
+            last_used=(
+                np.fromiter((self.last_used.get(k, 0) for k in keys), np.float64, n)
+                if "last_used" in feats
+                else None
+            ),
+            episode_start=(
+                np.fromiter(
+                    (self.slot_load_tick.get(self.key_to_slot[k], 0) for k in keys),
+                    np.float64,
+                    n,
+                )
+                if "episode_start" in feats
+                else None
+            ),
+            layer_idx=(
+                np.fromiter(
+                    (self._layer_idx_of[k[0]] for k in keys), np.int64, n
+                )
+                if "layer_idx" in feats
+                else None
+            ),
         )
+        keep = ev.score(keys, f, ctx)
+
         in_horizon_arr = np.fromiter(
             (k in horizon for k in keys), dtype=bool, count=n
         )
-
-        if is_mru:
-            episode_start_arr = np.fromiter(
-                (self.slot_load_tick.get(self.key_to_slot[k], 0) for k in keys),
-                dtype=np.float64,
-                count=n,
-            )
-            keep = np.where(
-                last_used_arr < episode_start_arr,
-                0.0,
-                1.0 - last_used_arr / ctx.tick,
-            )
-        else:
-            if is_lfu:
-                freq_arr = np.fromiter(
-                    (self.freq.get(k, 0) for k in keys), dtype=np.float64, count=n
-                )
-                base = freq_arr / ctx.max_freq
-            else:
-                base = last_used_arr / ctx.tick
-            w = ev.distance_weight
-            if w == 0.0:
-                keep = base
-            else:
-                layer_idx_arr = np.fromiter(
-                    (self._layer_idx_of[k[0]] for k in keys), dtype=np.int64, count=n
-                )
-                staleness = (
-                    (layer_idx_arr - ctx.cur_layer_idx) % ctx.num_layers
-                ) / max(1, ctx.num_layers - 1)
-                keep = (1 - w) * base + w * (1 - staleness)
-
         non_horizon_idx = np.flatnonzero(~in_horizon_arr)
         horizon_idx = np.flatnonzero(in_horizon_arr)
         picks = self._smallest_indices(non_horizon_idx, keep, count)
@@ -1046,7 +1367,7 @@ class _GlobalExpertCache:
         cstats.free_slots_at_load_count += 1
         need_evict = max(0, len(to_load) - len(free))
         victims = (
-            self._pick_victims(need_evict, horizon, cur_layer_idx, bucket)
+            self._pick_victims(need_evict, horizon, cur_layer_idx, bucket, btype)
             if need_evict
             else []
         )
@@ -1084,6 +1405,25 @@ class _GlobalExpertCache:
                     cstats.pf_wasted += 1
                     cstats.evictions_of_prefetched_unused += 1
 
+        stateful = self._stateful_policies
+        if stateful and victims:
+            victim_ids = np.fromiter(
+                (
+                    self._layer_idx_of[k[0]] * self.global_num_experts + k[1]
+                    for k in victims
+                ),
+                np.int64,
+                len(victims),
+            )
+            ctx = EvictionContext(
+                cur_layer_idx=cur_layer_idx,
+                num_layers=max(1, len(self._layer_idx_of)),
+                tick=max(1, self._tick),
+                max_freq=max(1, self._max_freq),
+            )
+            for ev in stateful:
+                ev.on_evict(victim_ids, ctx)
+
         if self._cuda:
             # P7.12: reuse one persistent non-timing Event instead of
             # allocating a fresh one per `load()` call -- safe because it is
@@ -1101,12 +1441,39 @@ class _GlobalExpertCache:
             xfer_start.record(self._copy_stream)
             with torch.cuda.stream(self._copy_stream):
                 self._copy_into(to_load, free, source, btype, cstats)
+            self._notify_admit(stateful, to_load, cur_layer_idx)
             ev = torch.cuda.Event(enable_timing=True)
             ev.record(self._copy_stream)
             self._transfer_timing_pending.append((len(to_load), xfer_start, ev))
             return ev
         self._copy_into(to_load, free, source, btype, cstats)
+        self._notify_admit(stateful, to_load, cur_layer_idx)
         return None
+
+    def _notify_admit(
+        self,
+        stateful: list["VectorizedEvictionPolicy"],
+        to_load: list[Key],
+        cur_layer_idx: int,
+    ) -> None:
+        if not stateful or not to_load:
+            return
+        admit_ids = np.fromiter(
+            (
+                self._layer_idx_of[k[0]] * self.global_num_experts + k[1]
+                for k in to_load
+            ),
+            np.int64,
+            len(to_load),
+        )
+        ctx = EvictionContext(
+            cur_layer_idx=cur_layer_idx,
+            num_layers=max(1, len(self._layer_idx_of)),
+            tick=max(1, self._tick),
+            max_freq=max(1, self._max_freq),
+        )
+        for ev in stateful:
+            ev.on_admit(admit_ids, ctx)
 
     def drain_transfer_timing(self) -> None:
         """Accumulate real (live-measured) H2D transfer time for completed
@@ -1319,6 +1686,7 @@ class ExpertCacheOffloader(BaseOffloader):
         eviction_policy_prefill: str | None = None,
         eviction_distance_weight_prefill: float | None = None,
         offload_params: set[str] | None = None,
+        eviction_by_btype: str | None = None,
     ):
         if waves not in (1, 2):
             raise ValueError(f"expert-cache waves must be 1 or 2, got {waves}")
@@ -1355,6 +1723,22 @@ class ExpertCacheOffloader(BaseOffloader):
         )
         self._eviction_freq_decay = eviction_freq_decay
         self.offload_params = offload_params or set()
+        # Stage 4 (agents_isolation/PLAN_STUDY2_BTYPE.md): "mixed=X,decode_only=Y"
+        # -> {btype: EvictionPolicy}. Parsed here (once, not per-step) so
+        # `_GlobalExpertCache` only ever deals with already-constructed
+        # policy objects, same as `eviction`/`eviction_prefill` above.
+        self.eviction_by_btype: dict[str, EvictionPolicy] = {}
+        if eviction_by_btype:
+            for pair in eviction_by_btype.split(","):
+                btype, _, name = pair.partition("=")
+                btype = btype.strip()
+                name = name.strip()
+                if not btype or not name:
+                    raise ValueError(
+                        f"--expert-cache-eviction-by-btype entry {pair!r} must be "
+                        "'btype=policy'"
+                    )
+                self.eviction_by_btype[btype] = create_eviction(name)
 
         self._param_offloaders: dict[str, dict[str, _CpuParamOffloader]] = {}
         self._routed_experts: dict[str, nn.Module] = {}
@@ -1565,6 +1949,25 @@ class ExpertCacheOffloader(BaseOffloader):
         # default-path parity with pre-Phase-8 behavior; enabling it (e.g.
         # for the eviction-policy matrix, PLAN §5) accepts that cost in
         # exchange for the finer-grained stats.
+        # Stage 4's eviction_by_btype selects on `btype`, which is only ever
+        # anything other than "unclassified" when `_detailed_stats` is on
+        # (see `iter_expert_waves`: `self._compute_btype() if
+        # self._detailed_stats else "unclassified"`) -- warn rather than
+        # silently no-op, since a user enabling this flag almost certainly
+        # also wants it to actually take effect.
+        if self.eviction_by_btype and not (
+            os.environ.get("VLLM_EXPERT_CACHE_DETAILED_STATS")
+            or os.environ.get("VLLM_EXPERT_CACHE_STATS_JSON")
+            or os.environ.get("VLLM_EXPERT_CACHE_TRACE")
+        ):
+            logger.warning(
+                "[ExpertCacheOffloader] eviction_by_btype=%s configured but "
+                "detailed stats are off (btype will always be 'unclassified' "
+                "and this falls back to eviction_policy/eviction_policy_prefill "
+                "unchanged) -- set VLLM_EXPERT_CACHE_DETAILED_STATS=1 for it "
+                "to take effect.",
+                sorted(self.eviction_by_btype),
+            )
         self._detailed_stats = bool(
             os.environ.get("VLLM_EXPERT_CACHE_DETAILED_STATS")
             or self._stats_json_path
@@ -1678,6 +2081,7 @@ class ExpertCacheOffloader(BaseOffloader):
                     per_expert_bytes=per_expert_bytes,
                     freq_decay=self._eviction_freq_decay,
                     eviction_prefill=self.eviction_prefill,
+                    eviction_by_btype=self.eviction_by_btype,
                 )
             elif shapes != expert_shapes:
                 raise NotImplementedError(
