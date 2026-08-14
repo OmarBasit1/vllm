@@ -135,12 +135,17 @@ EXPERT_CACHE_COMMON="--offload-backend expert_cache --expert-cache-capacity 3072
   --enforce-eager ${EXPERT_CACHE_EXTRA_ARGS:-}"
 EXPERT_CACHE_W1="$EXPERT_CACHE_COMMON --expert-cache-waves 1"
 EXPERT_CACHE_W2="$EXPERT_CACHE_COMMON --expert-cache-waves 2"
+# Round 7: waves 0 = adaptive, chosen per (layer, step) from live cache
+# pressure (see ExpertCacheOffloader._use_two_waves). Sweep the split cost
+# with VLLM_EXPERT_CACHE_WAVE_SPLIT_MS rather than editing this line.
+EXPERT_CACHE_WA="$EXPERT_CACHE_COMMON --expert-cache-waves 0"
 
 declare -A BACKEND_ARGS=(
   [uva]="$UVA" [prefetch]="$PREFETCH"
   [expert_cache_w1]="$EXPERT_CACHE_W1" [expert_cache_w2]="$EXPERT_CACHE_W2"
+  [expert_cache_wa]="$EXPERT_CACHE_WA"
 )
-ALL_CFGS="uva prefetch expert_cache_w1 expert_cache_w2"
+ALL_CFGS="uva prefetch expert_cache_w1 expert_cache_w2 expert_cache_wa"
 
 SERVER_PID=""
 
@@ -238,13 +243,25 @@ run_bench() {  # $1=cfg $2=batch
   if [ "$DATASET_NAME" = "sharegpt" ] && [ -n "$SHAREGPT_OUTPUT_LEN" ]; then
     sharegpt_flags=(--sharegpt-output-len "$SHAREGPT_OUTPUT_LEN")
   fi
+  # Load shape. Default (REQUEST_RATE unset or "inf"): saturating closed loop
+  # at a pinned concurrency -- holds cache pressure CONSTANT by construction,
+  # which is exactly the regime a fixed `waves` setting is tuned for. Setting
+  # REQUEST_RATE to a finite value switches to open-loop Poisson arrivals with
+  # NO concurrency cap, so the running batch size -- and therefore cache
+  # pressure -- varies within a single run (round 7 phase 12c).
+  local load_flags=()
+  if [ "${REQUEST_RATE:-inf}" = "inf" ]; then
+    load_flags=(--request-rate inf --max-concurrency "$batch")
+  else
+    load_flags=(--request-rate "$REQUEST_RATE")
+  fi
   $NUMACTL $ENV_BIN/vllm bench serve \
     --backend openai --host 127.0.0.1 --port $PORT --model $MODEL \
     --dataset-name "$DATASET_NAME" "${dataset_path_flags[@]}" \
     --custom-output-len -1 --num-prompts "$NPROMPTS" --seed 0 --disable-shuffle \
     --ignore-eos --num-warmups 3 --burstiness 1.0 "${timed_trace_flags[@]}" \
     "${random_flags[@]}" "${sharegpt_flags[@]}" "${temperature_flags[@]}" \
-    --request-rate inf --max-concurrency "$batch" \
+    "${load_flags[@]}" \
     --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 \
     --save-result --save-detailed --result-dir "$EXP/results" \
     --result-filename "${cfg}_${tag}.json" \
