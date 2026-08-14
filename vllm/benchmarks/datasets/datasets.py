@@ -2593,12 +2593,19 @@ class CustomDataset(BenchmarkDataset):
                     )
 
                 prompt_len = len(tokenizer(prompt).input_ids)
+            # pandas fills rows missing the optional column with NaN
+            timestamp = item.get("timestamp")
+            if timestamp is not None:
+                timestamp = float(timestamp)
+                if math.isnan(timestamp):
+                    timestamp = None
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
                     prompt_len=prompt_len,
                     expected_output_len=new_output_len,
                     request_id=request_id_prefix + str(i),
+                    timestamp=timestamp,
                 )
             )
         self.maybe_oversample_requests(

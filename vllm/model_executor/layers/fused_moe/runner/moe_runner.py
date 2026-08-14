@@ -589,7 +589,7 @@ class MoERunner(MoERunnerInterface):
             fused_out = None
             for wave_idx, _ in enumerate(
                 offloader.iter_expert_waves(
-                    self.routed_experts, topk_ids, hidden_states
+                    self.routed_experts, topk_ids, hidden_states, router_logits
                 )
             ):
                 wave_out = self.routed_experts.forward_modular(

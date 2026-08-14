@@ -231,6 +231,8 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
         return ExpertCacheOffloader(
             pool_experts=expert_cache.cache_capacity,
             waves=expert_cache.waves,
+            wave_split_ms=expert_cache.wave_split_ms,
+            horizon_protect=expert_cache.horizon_protect,
             predict_k=expert_cache.predict_k,
             prefetch_horizon=expert_cache.prefetch_horizon,
             budget_gb=expert_cache.budget_gb,

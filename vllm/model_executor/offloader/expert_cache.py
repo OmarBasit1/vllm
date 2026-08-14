@@ -37,9 +37,10 @@ import importlib
 import json
 import math
 import os
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
-from collections.abc import Generator
+from collections.abc import Generator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,6 +55,27 @@ from vllm.model_executor.offloader.prefetch import _CpuParamOffloader
 
 logger = init_logger(__name__)
 
+# Round 7 (`waves=0`): modelled cost of splitting one MoE kernel into two.
+# Below this much hideable transfer, the split costs more than the overlap
+# buys. Backed out of round 6's four no-prefetch fixed-wave pairs by solving
+# `min(wave0, xfer) - split = (moe_w1 - moe_w2)/48` per layer: implied split is
+# 1.372 / 1.468 ms at cap1843 (lru / LearnedGap) and 0.998 / 0.862 ms at
+# cap3072. Note it is NOT constant across those cells -- the `min()` model
+# assumes 100% overlap efficiency and reality falls short, so the spread is
+# model error, not measurement noise. What matters operationally is that a
+# threshold here separates all four correctly: cap1843 has 1.33-1.51 ms of
+# hideable work (split), cap3072 only 0.67-0.84 ms (do not). Phase 12c sweeps
+# it live.
+_DEFAULT_WAVE_SPLIT_MS = 1.0
+
+# Wave count `waves=0` uses until `_layer_time_ema` has its first sample.
+_COLD_START_WAVES = 2
+
+# Round 7 (P12e): shared empty horizon, so disabling the protection tier
+# allocates nothing per (layer, step). Never mutated -- `load`/
+# `_pick_victims_fast` only ever test membership and truthiness.
+_NO_HORIZON: frozenset = frozenset()
+
 # (layer_name, global_expert_id) uniquely identifies a cached expert.
 Key = tuple[str, int]
 
@@ -65,6 +87,21 @@ class ExpertPredictor(ABC):
     def predict(self, layer_idx: int, k: int) -> list[int]:
         """Return up to k predicted global expert ids for the given layer."""
         raise NotImplementedError
+
+    def predict_enqueue(self, layer_idx: int, k: int) -> None:  # noqa: B027
+        """Start the prediction for ``(layer_idx, k)`` without waiting on it.
+
+        Round 7 (P12e). Optional: the default is a no-op and ``predict`` then
+        behaves exactly as before, so a predictor with no device work (e.g.
+        ``first_k``) needs no changes. For a GPU predictor this is the half
+        that enqueues device work; the matching ``predict`` call becomes the
+        cheap read. Enqueue as early as possible and read as late as possible
+        -- everything the caller does in between overlaps the device work.
+
+        A second ``predict_enqueue`` for a different ``(layer_idx, k)`` before
+        the pending one is read discards it; callers pair the two 1:1.
+        """
+        return None
 
     def observe(
         self,
@@ -135,6 +172,17 @@ class HybridExpertPredictor(ExpertPredictor):
 
     _MAX_GRAPH_BATCH = 64
     _MAX_GRAPHS = 512
+    # Round 7 (P12f): capture every graph at ONE generous k and slice the
+    # result, instead of keying a separate graph per requested k. `predict_k`
+    # is auto-sized from a drifting working-set EMA (`_effective_predict_k`),
+    # so a per-k key made the cache key `(layer, batch, k, dtype)` churn until
+    # `_MAX_GRAPHS` was exhausted -- after which EVERY novel shape fell back to
+    # the eager MLP forward. Measured: only 18306 of 56544 layer-steps reached
+    # the graph path, and the eager fallback cost 8.46 ms/pass, which is the
+    # bulk of the predictor's whole cost. Slicing is exact, not an
+    # approximation: `torch.topk` returns indices ordered by descending value,
+    # so `topk(g).indices[:k] == topk(k).indices` for any `k <= g`.
+    _GRAPH_K = 64
 
     def __init__(self, artifacts_dir: str) -> None:
         if not artifacts_dir:
@@ -180,6 +228,18 @@ class HybridExpertPredictor(ExpertPredictor):
         self._graphs: dict[tuple, tuple] = {}
         self._graph_pool = None
         self._cuda_graphs_ok = True
+        # Round 7 (P12e) async predict: one outstanding (layer_idx, k, host)
+        # enqueue, its completion event, and per-k pinned host staging buffers.
+        # Round 7 (P12e/P12f) CPU-time accounting, so "the predictor costs X"
+        # is measured rather than inferred from a cross-arm difference.
+        self.prof = {
+            "enqueue_ms": 0.0, "read_ms": 0.0, "sync_ms": 0.0,
+            "eager_ms": 0.0, "marginal_ms": 0.0,
+            "enqueues": 0, "reads_deferred": 0, "reads_sync": 0, "graphs": 0,
+        }
+        self._pending: tuple[int, int, torch.Tensor] | None = None
+        self._pending_event: "torch.cuda.Event | None" = None
+        self._pending_host: dict[int, torch.Tensor] = {}
 
     def _ensure_device(self, device: torch.device) -> None:
         if self._device == device:
@@ -258,29 +318,117 @@ class HybridExpertPredictor(ExpertPredictor):
             self._cuda_graphs_ok = False
             return None
 
+    def _graph_k(self, k: int) -> int:
+        """The k a captured graph uses for `k` (see `_GRAPH_K`). Requests above
+        the shared width keep their own graph rather than losing results."""
+        width = int(self._marginal.shape[1])
+        return min(self._GRAPH_K, width) if k <= min(self._GRAPH_K, width) else k
+
     def _predict_graphed(
         self, layer_idx: int, mlp: ExpertPredictorMLP, hidden: torch.Tensor, k: int
     ) -> list[int] | None:
-        key = (layer_idx, hidden.shape[0], k, hidden.dtype)
+        gk = self._graph_k(k)
+        key = (layer_idx, hidden.shape[0], gk, hidden.dtype)
         entry = self._graphs.get(key)
         if entry is None:
             if len(self._graphs) >= self._MAX_GRAPHS:
                 return None
-            entry = self._capture_graph(mlp, hidden, k)
+            entry = self._capture_graph(mlp, hidden, gk)
             if entry is None:
                 return None
             self._graphs[key] = entry
         graph, static_in, static_out = entry
         static_in.copy_(hidden)
         graph.replay()
-        return static_out.tolist()
+        return static_out[:k].tolist()
+
+    def _enqueue_graphed(
+        self, layer_idx: int, mlp: ExpertPredictorMLP, hidden: torch.Tensor, k: int
+    ) -> bool:
+        """Replay the graph and start an async D2H copy of its output, without
+        synchronizing. Returns False if the graphed path is unavailable (the
+        caller then falls back to a plain eager `predict`).
+
+        Round 7 (P12e). The whole point is the missing sync: `static_out
+        .tolist()` blocks the CPU until the device reaches this point, which
+        also destroys the CPU's run-ahead over kernel launches. Copying into
+        pinned host memory and recording an event lets the read happen after
+        the caller has enqueued a layer's worth of real work -- and because an
+        `Event.synchronize()` waits only until THAT event, not for whatever was
+        enqueued after it, the read never waits on the waves."""
+        gk = self._graph_k(k)
+        key = (layer_idx, hidden.shape[0], gk, hidden.dtype)
+        entry = self._graphs.get(key)
+        if entry is None:
+            if len(self._graphs) >= self._MAX_GRAPHS:
+                return False
+            entry = self._capture_graph(mlp, hidden, gk)
+            if entry is None:
+                return False
+            self._graphs[key] = entry
+        graph, static_in, static_out = entry
+        static_in.copy_(hidden)
+        graph.replay()
+        host = self._pending_host.get(gk)
+        if host is None:
+            host = torch.empty(
+                static_out.shape, dtype=static_out.dtype, device="cpu"
+            ).pin_memory()
+            self._pending_host[gk] = host
+        host.copy_(static_out, non_blocking=True)
+        if self._pending_event is None:
+            self._pending_event = torch.cuda.Event()
+        self._pending_event.record()
+        self._pending = (layer_idx, k, host)
+        return True
+
+    def predict_enqueue(self, layer_idx: int, k: int) -> None:
+        t0 = time.perf_counter()
+        self._pending = None
+        if layer_idx == 0:
+            return
+        mlp = self._mlps.get(layer_idx)
+        hidden = self._hidden.get(layer_idx - 1)
+        if mlp is None or hidden is None:
+            return
+        k = min(k, self._marginal.shape[1])
+        if (
+            self._cuda_graphs_ok
+            and hidden.is_cuda
+            and hidden.shape[0] <= self._MAX_GRAPH_BATCH
+        ):
+            if self._enqueue_graphed(layer_idx, mlp, hidden, k):
+                self.prof["enqueues"] += 1
+        self.prof["graphs"] = len(self._graphs)
+        self.prof["enqueue_ms"] += (time.perf_counter() - t0) * 1000.0
 
     def predict(self, layer_idx: int, k: int) -> list[int]:
+        # Round 7 (P12e): consume a matching `predict_enqueue` if one is
+        # outstanding. The device work is long since done by the time a caller
+        # that enqueued early reads here, so this is a near-free event wait
+        # plus a host-side `tolist`.
+        t0 = time.perf_counter()
+        pending = self._pending
+        if pending is not None:
+            p_layer, p_k, host = pending
+            if p_layer == layer_idx and p_k == min(k, self._marginal.shape[1]):
+                self._pending = None
+                if self._pending_event is not None:
+                    ts = time.perf_counter()
+                    self._pending_event.synchronize()
+                    self.prof["sync_ms"] += (time.perf_counter() - ts) * 1000.0
+                out = host[:k].tolist()
+                self.prof["reads_deferred"] += 1
+                self.prof["read_ms"] += (time.perf_counter() - t0) * 1000.0
+                return out
+            self._pending = None
         if layer_idx == 0:
+            self.prof["marginal_ms"] += (time.perf_counter() - t0) * 1000.0
             return self._marginal_topk(0, k)
         mlp = self._mlps.get(layer_idx)
         hidden = self._hidden.get(layer_idx - 1)
         if mlp is None or hidden is None:
+            self.prof["marginal_ms"] += (time.perf_counter() - t0) * 1000.0
             return self._marginal_topk(layer_idx, k)
         k = min(k, self._marginal.shape[1])
         if (
@@ -290,8 +438,12 @@ class HybridExpertPredictor(ExpertPredictor):
         ):
             out = self._predict_graphed(layer_idx, mlp, hidden, k)
             if out is not None:
+                self.prof["reads_sync"] += 1
+                self.prof["read_ms"] += (time.perf_counter() - t0) * 1000.0
                 return out
-        return self._predict_eager(mlp, hidden, k)
+        out = self._predict_eager(mlp, hidden, k)
+        self.prof["eager_ms"] += (time.perf_counter() - t0) * 1000.0
+        return out
 
 
 _PREDICTOR_REGISTRY: dict[str, type[ExpertPredictor]] = {
@@ -357,6 +509,94 @@ class EvictionPolicy(ABC):
         raise NotImplementedError
 
 
+class _SlotKeysView(Sequence):
+    """Round 4d: the `keys` argument to `EvictionPolicy.score()`, as a lazy
+    view over `slot_to_key` for a candidate slot array.
+
+    Materializing this list was 58% of `_pick_victims_fast` after round 4b/4c,
+    and post-4c nothing needs the tuples: policies take their ids from
+    `VictimFeatures.key_id` (see `key_ids_or_derive`) and use `keys` for at
+    most `len()`, while the caller maps only the few PICKED indices back to
+    keys. Indexing and iteration still work for any policy that wants them --
+    they just resolve one slot at a time instead of all `n` up front.
+    """
+
+    __slots__ = ("_s2k", "_sl")
+
+    def __init__(self, s2k: list, sl: np.ndarray):
+        self._s2k = s2k
+        self._sl = sl
+
+    def __len__(self) -> int:
+        return int(self._sl.size)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self._s2k[s] for s in self._sl[i]]
+        return self._s2k[self._sl[i]]
+
+    def __iter__(self):
+        s2k = self._s2k
+        return (s2k[s] for s in self._sl)
+
+
+class _SlotMirrorMap(MutableMapping):
+    """``dict[Key, float]`` that also write-through-mirrors each value into a
+    SLOT-indexed numpy array (agents_road_to_OPT round 4b).
+
+    Why: ``_pick_victims_fast`` used to materialize every ``VictimFeatures``
+    field with ``np.fromiter`` over a Python generator doing one dict lookup
+    per candidate -- ~196 us per field across a ~1.8k-candidate resident set,
+    and a policy declaring three fields paid it three times, ~46x per decode
+    pass. Measured live, that marshalling was ~85% of the eviction fast path
+    and ~29% of the whole TPOT gap to Bélády (see ``PROGRESS.md`` "ROUND 4b").
+    Mirroring into a slot-indexed array turns each gather into one vectorized
+    fancy-index.
+
+    The dict remains the source of truth and keeps exact ``dict`` semantics,
+    so the original contract still holds: values may be mutated directly from
+    outside (tests do this deliberately) and the mirror stays correct, because
+    every write goes through ``__setitem__``. The one case the mirror cannot
+    observe is a slot being populated WITHOUT going through ``_copy_into``
+    (only test/bench fixtures do that) -- those must call
+    ``_GlobalExpertCache._rebuild_slot_arrays()`` after populating.
+    """
+
+    __slots__ = ("_d", "_owner", "_arr")
+
+    def __init__(self, owner: "_GlobalExpertCache", arr: np.ndarray) -> None:
+        self._d: dict = {}
+        self._owner = owner
+        self._arr = arr
+
+    def __getitem__(self, k):
+        return self._d[k]
+
+    def __setitem__(self, k, v) -> None:
+        self._d[k] = v
+        slot = self._owner.key_to_slot.get(k)
+        if slot is not None:
+            self._arr[slot] = v
+
+    def __delitem__(self, k) -> None:
+        del self._d[k]
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    # `get`/`__contains__` are the hot reads (`bump()` calls them once per
+    # referenced expert per layer-step); delegate straight to the dict rather
+    # than inheriting MutableMapping's `__getitem__`-plus-try/except versions.
+    def get(self, k, default=None):
+        return self._d.get(k, default)
+
+    def __contains__(self, k) -> bool:
+        return k in self._d
+
+
 @dataclass
 class VictimFeatures:
     """Batched per-candidate arrays for one `_pick_victims_fast` call, each
@@ -375,6 +615,32 @@ class VictimFeatures:
     last_used: np.ndarray | None = None
     episode_start: np.ndarray | None = None
     layer_idx: np.ndarray | None = None
+    #: (round 4c) ``layer_idx * global_num_experts + gid`` per candidate --
+    #: the flat per-expert id every stateful policy here indexes its own
+    #: per-key state with. Provided because policies were otherwise
+    #: re-deriving it from the `keys` tuples with
+    #: ``np.fromiter((k[1] for k in keys), ...)``, a Python-level loop over
+    #: the whole ~1.8k candidate set that measured 80% of `score()`'s total
+    #: cost (see `PROGRESS.md` "ROUND 4c"). Same key-id convention as
+    #: `bind_num_experts`/`build_oracle_table.py`.
+    key_id: np.ndarray | None = None
+
+    def key_ids_or_derive(self, keys: list, num_experts: int) -> np.ndarray:
+        """``key_id`` if the caller supplied it, else derive it the old way.
+
+        Round 4c. The engine's `_pick_victims_fast` and `replay_sim`'s
+        `ReplayCache` both populate `key_id` from a maintained slot-indexed
+        array, which is the whole point of the field. This fallback keeps any
+        OTHER `VictimFeatures` producer working unchanged -- policy modules'
+        own `_self_test()` fixtures, and any external/custom caller -- rather
+        than silently indexing with `None` (numpy reads that as `np.newaxis`
+        and yields a confusing broadcast error, not a clean failure).
+        """
+        if self.key_id is not None:
+            return self.key_id
+        return self.layer_idx * num_experts + np.fromiter(
+            (k[1] for k in keys), np.int64, len(keys)
+        )
 
 
 class VectorizedEvictionPolicy(EvictionPolicy):
@@ -429,6 +695,19 @@ class VectorizedEvictionPolicy(EvictionPolicy):
     def on_evict(self, key_ids: np.ndarray, ctx: EvictionContext) -> None:
         """Optional hook: called with keys just evicted. No-op by default."""
 
+    def on_live_prediction(
+        self, ahead_top_k: np.ndarray, behind_top_k: np.ndarray, pass_idx: int
+    ) -> None:
+        """Optional hook (round 4, `_LiveFateSignal`): called once per pass,
+        at ``cur_layer_idx == 0``, with this pass's live-computed
+        rank-ordered top-k prediction arrays -- ``ahead_top_k``/
+        ``behind_top_k`` shape ``(num_layers, k)``, row ``L'`` holding the
+        predicted expert ids for layer ``L'`` ordered highest-confidence
+        first (index 0 = rank 0). Mirrors ``build_piece_ab_trace.py``'s
+        offline ``ahead``/``behind`` arrays, computed live from data already
+        flowing through ``iter_expert_waves`` instead of read from a stored
+        capture file. No-op by default."""
+
     def rank(
         self,
         key: Key,
@@ -454,6 +733,19 @@ class VectorizedEvictionPolicy(EvictionPolicy):
             ),
             layer_idx=(
                 np.array([layer_idx], dtype=np.int64) if "layer_idx" in feats else None
+            ),
+            # Round 4c: keep the scalar path's `key_id` byte-identical to the
+            # vectorized one (`_slot_key_id`), or fast/slow would silently
+            # disagree for any policy declaring it. `_num_experts` is bound by
+            # `bind_num_experts` with the same `global_num_experts` the engine
+            # builds `_slot_key_id` from.
+            key_id=(
+                np.array(
+                    [layer_idx * getattr(self, "_num_experts", 0) + key[1]],
+                    dtype=np.int64,
+                )
+                if "key_id" in feats
+                else None
             ),
         )
         return (in_horizon, float(self.score([key], f, ctx)[0]))
@@ -657,7 +949,7 @@ class BeladyEviction(VectorizedEvictionPolicy):
     (read straight off `keys`, no dict lookup needed) to form `key_id`.
     """
 
-    features = frozenset({"layer_idx"})
+    features = frozenset({"key_id"})
 
     def __init__(self, table_path: str):
         if not table_path:
@@ -674,9 +966,7 @@ class BeladyEviction(VectorizedEvictionPolicy):
     def score(
         self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
     ) -> np.ndarray:
-        gids = np.fromiter((k[1] for k in keys), dtype=np.int64, count=len(keys))
-        key_ids = f.layer_idx * self._num_experts + gids
-        return -self._table.next_use[key_ids].astype(np.float64)
+        return -self._table.next_use[f.key_id].astype(np.float64)
 
 
 _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
@@ -945,6 +1235,17 @@ class _GlobalExpertCache:
                 or type(ev).on_evict is not VectorizedEvictionPolicy.on_evict
             )
         ]
+        # Round 4: same generic hasattr/override-style filtering, precomputed
+        # once, for the live Fate-probe prediction hook -- see
+        # `_LiveFateSignal` and `on_live_prediction`. Empty unless a policy
+        # actually overrides the hook, so this costs nothing for every
+        # existing policy.
+        self._live_pred_policies: list[VectorizedEvictionPolicy] = [
+            ev
+            for ev in all_policies
+            if isinstance(ev, VectorizedEvictionPolicy)
+            and type(ev).on_live_prediction is not VectorizedEvictionPolicy.on_live_prediction
+        ]
         self.per_expert_bytes = per_expert_bytes
         self.freq_decay = freq_decay
         self._cuda = device.type == "cuda"
@@ -986,8 +1287,38 @@ class _GlobalExpertCache:
         # Global (all-layer, hit+miss) usage stats feeding eviction ranking --
         # NOT residency-scoped, and never reset/deleted on eviction, so LFU/LRU
         # answer "globally hot/recent" even for currently-non-resident experts.
-        self.freq: dict[Key, float] = {}
-        self.last_used: dict[Key, int] = {}
+        # Round 4b: slot-indexed mirrors of the per-key ranking inputs, so
+        # `_pick_victims_fast` gathers each `VictimFeatures` field with one
+        # vectorized fancy-index instead of a Python generator doing a dict
+        # lookup per candidate. `freq`/`last_used` keep exact dict semantics
+        # via `_SlotMirrorMap` (see its docstring); `_slot_layer_idx` and
+        # `_slot_load_tick` are pure slot-keyed state maintained in
+        # `_copy_into`. All are sized to the pool and indexed by slot, so an
+        # evicted slot's stale entry is unreachable (it is not in
+        # `_occupied_slots`) and is overwritten on the next `_copy_into`.
+        self._slot_freq = np.zeros(pool_experts, dtype=np.float64)
+        self._slot_last_used = np.zeros(pool_experts, dtype=np.float64)
+        self._slot_layer_idx = np.zeros(pool_experts, dtype=np.int64)
+        self._slot_load_tick = np.zeros(pool_experts, dtype=np.float64)
+        self._slot_key_id = np.zeros(pool_experts, dtype=np.int64)
+        # Round 4d: bool mirrors of `_occupied_slots` and `_step_pinned`, so
+        # `_pick_victims_fast` derives its candidate slot array with one
+        # `np.flatnonzero` instead of a Python loop over the occupied set plus
+        # an `np.fromiter`. Both are maintained O(1) at the same sites that
+        # mutate the canonical structures; `_assert_masks_consistent()` (used
+        # by the tests) checks they never drift.
+        self._occ_mask = np.zeros(pool_experts, dtype=bool)
+        self._pinned_mask = np.zeros(pool_experts, dtype=bool)
+        self._pinned_slots: list[int] = []  # what to clear in `_pinned_mask`
+        # Round 7 (P12d): scratch for the horizon tier split. Always all-False
+        # between calls -- `_pick_victims_fast` sets only the resident horizon
+        # slots and clears exactly those before returning.
+        self._horizon_mask = np.zeros(pool_experts, dtype=bool)
+        # P12g: how often the horizon tier changed the eviction choice.
+        self.horizon_saves = 0
+        self.horizon_save_calls = 0
+        self.freq: MutableMapping = _SlotMirrorMap(self, self._slot_freq)
+        self.last_used: MutableMapping = _SlotMirrorMap(self, self._slot_last_used)
         self._tick = 0  # monotonic, bumped once per `bump()` call; "now" for LRU/MRU
         self._max_freq = 0.0  # running max, for normalizing freq into [0, 1]
         self._step_pinned: set[Key] = set()  # current step's working set --
@@ -1159,11 +1490,73 @@ class _GlobalExpertCache:
                 key_ids = [layer_idx * ev._num_experts + g for g in gids]
                 ev._table.advance(self._tick, key_ids)
 
+    def _rebuild_slot_arrays(self) -> None:
+        """Resync every slot-indexed mirror from the canonical dicts.
+
+        Round 4b. Not needed on any engine path -- ``_copy_into`` is the only
+        way a slot becomes occupied in real use, and it seeds the mirrors
+        itself. Provided for test/bench fixtures that populate
+        ``slot_to_key``/``key_to_slot``/``_occupied_slots`` by hand and would
+        otherwise leave the mirrors zeroed."""
+        # Round 4d: the occupancy/pinned bool mirrors are rebuilt wholesale
+        # here for the same reason -- a fixture that filled `_occupied_slots`
+        # directly never went through `_copy_into`.
+        self._occ_mask[:] = False
+        self._occ_mask[list(self._occupied_slots)] = True
+        self._clear_pinned_mask()
+        # `_horizon_mask` is scratch, not a mirror: its canonical state is
+        # "all False". Reset defensively so a fixture that poked at it, or a
+        # `_pick_victims_fast` that raised mid-call, cannot leak bits.
+        self._horizon_mask[:] = False
+        for k in self._step_pinned:
+            slot = self.key_to_slot.get(k)
+            if slot is not None:
+                self._pinned_mask[slot] = True
+                self._pinned_slots.append(slot)
+        for slot in self._occupied_slots:
+            key = self.slot_to_key[slot]
+            if key is None:
+                continue
+            self._slot_freq[slot] = self.freq.get(key, 0)
+            self._slot_last_used[slot] = self.last_used.get(key, 0)
+            layer_ord = self._layer_idx_of.get(key[0], 0)
+            self._slot_layer_idx[slot] = layer_ord
+            self._slot_load_tick[slot] = self.slot_load_tick.get(slot, 0)
+            self._slot_key_id[slot] = layer_ord * self.global_num_experts + key[1]
+
     def pin_step(self, keys: set[Key]) -> None:
         self._step_pinned = keys
+        self._clear_pinned_mask()
+        k2s = self.key_to_slot
+        for k in keys:
+            slot = k2s.get(k)
+            if slot is not None:
+                self._pinned_mask[slot] = True
+                self._pinned_slots.append(slot)
 
     def unpin_step(self) -> None:
         self._step_pinned = set()
+        self._clear_pinned_mask()
+
+    def _clear_pinned_mask(self) -> None:
+        """Reset only the slots actually set (the current step's working set,
+        ~25 entries) rather than the whole pool-sized mask."""
+        if self._pinned_slots:
+            self._pinned_mask[self._pinned_slots] = False
+            self._pinned_slots.clear()
+
+    def _assert_masks_consistent(self) -> None:
+        """Round 4d test hook: the bool mirrors must agree exactly with the
+        canonical `set`s they shadow. Not called on any engine path."""
+        occ = np.flatnonzero(self._occ_mask).tolist()
+        assert occ == sorted(self._occupied_slots), (
+            f"_occ_mask drifted: mask={occ} set={sorted(self._occupied_slots)}"
+        )
+        pin = set(np.flatnonzero(self._pinned_mask).tolist())
+        expect = {
+            s for k in self._step_pinned if (s := self.key_to_slot.get(k)) is not None
+        }
+        assert pin == expect, f"_pinned_mask drifted: mask={pin} expected={expect}"
 
     def _evictable_keys(self) -> list[Key]:
         return [
@@ -1268,62 +1661,118 @@ class _GlobalExpertCache:
         if not isinstance(ev, VectorizedEvictionPolicy):
             return None
 
-        keys = [
-            self.slot_to_key[s]  # type: ignore[misc]
-            for s in self._occupied_slots
-            if self.slot_to_key[s] not in self._step_pinned
-        ]
-        n = len(keys)
+        # Round 4d: the candidate slot array comes straight off the bool
+        # mirrors -- `occupied AND NOT pinned` -- so this is two vectorized
+        # passes over a pool-sized bool array instead of a Python loop over
+        # `_occupied_slots` doing a `slot_to_key` index and a tuple-hash set
+        # membership test per candidate, followed by an `np.fromiter`. Those
+        # two steps were 85% of this function's cost after round 4b/4c.
+        if self._pinned_slots:
+            sl = np.flatnonzero(self._occ_mask & ~self._pinned_mask)
+        else:
+            sl = np.flatnonzero(self._occ_mask)
+        n = int(sl.size)
         if n == 0:
             return []
+        # Round 4d: no policy reads the key TUPLES (every `score()` in this
+        # study takes ids from `f.key_id` via `key_ids_or_derive`, and at most
+        # `len(keys)` besides), and only the handful of PICKED indices are
+        # mapped back to keys. So this is a lazy view rather than a
+        # materialized list -- O(1) to build, still a real `Sequence` for any
+        # policy that does index or iterate it.
+        keys = _SlotKeysView(self.slot_to_key, sl)
 
         feats = ev.features
         f = VictimFeatures(
-            freq=(
-                np.fromiter((self.freq.get(k, 0) for k in keys), np.float64, n)
-                if "freq" in feats
-                else None
-            ),
-            last_used=(
-                np.fromiter((self.last_used.get(k, 0) for k in keys), np.float64, n)
-                if "last_used" in feats
-                else None
-            ),
-            episode_start=(
-                np.fromiter(
-                    (self.slot_load_tick.get(self.key_to_slot[k], 0) for k in keys),
-                    np.float64,
-                    n,
-                )
-                if "episode_start" in feats
-                else None
-            ),
-            layer_idx=(
-                np.fromiter(
-                    (self._layer_idx_of[k[0]] for k in keys), np.int64, n
-                )
-                if "layer_idx" in feats
-                else None
-            ),
+            freq=self._slot_freq[sl] if "freq" in feats else None,
+            last_used=self._slot_last_used[sl] if "last_used" in feats else None,
+            episode_start=self._slot_load_tick[sl] if "episode_start" in feats else None,
+            layer_idx=self._slot_layer_idx[sl] if "layer_idx" in feats else None,
+            key_id=self._slot_key_id[sl] if "key_id" in feats else None,
         )
         keep = ev.score(keys, f, ctx)
 
-        in_horizon_arr = np.fromiter(
-            (k in horizon for k in keys), dtype=bool, count=n
-        )
+        # Round 4b: with prefetch disabled (`--expert-cache-predict-k 0`), or
+        # any step whose predictor proposed nothing, `horizon` is empty and
+        # every membership test is a guaranteed miss -- skip the O(n) scan and
+        # the two `flatnonzero` passes entirely rather than building an
+        # all-False mask. Same result, and it is the common case for every
+        # decode-only configuration this study measures.
+        if not horizon:
+            # Round 4d: with every index a candidate, `_smallest_indices`'
+            # `keep[idx]` / `idx[...]` round trip through an explicit
+            # `np.arange` is pure overhead -- select over `keep` directly.
+            # Identical result: for `idx == arange(n)`, `keep[idx] is keep`
+            # elementwise and `idx[x] == x`.
+            picks = self._smallest_indices(None, keep, count)
+            return [keys[i] for i in picks]
+
+        # Round 7 (P12d): INVERT the membership test. The old form ran a
+        # Python generator over every candidate -- `np.fromiter((k in horizon
+        # for k in keys), ...)` -- costing one `slot_to_key` index, one tuple
+        # hash and one set lookup per RESIDENT expert, i.e. O(capacity) Python
+        # work on every eviction. `horizon` is tiny (~24 predicted keys) while
+        # candidates number in the thousands, so looking the horizon up in
+        # `key_to_slot` instead is O(|horizon|) dict hits plus one vectorized
+        # gather. Measured at cap3072's shape (2900 candidates, 24-key
+        # horizon, 48 calls/pass): 25.0 -> 0.35 ms per pass, a 72x cut.
+        #
+        # This is why round 7's phase-12a isolation arm cost +34.5 ms/pass
+        # while moving ZERO bytes: prefetch-off leaves `horizon` empty and
+        # takes the round-4b fast path above, so this scan was the single
+        # largest thing prefetch switched on.
+        mask = self._horizon_mask
+        touched = []
+        k2s = self.key_to_slot
+        for k in horizon:
+            s = k2s.get(k)
+            if s is not None:
+                mask[s] = True
+                touched.append(s)
+        in_horizon_arr = mask[sl]
+        for s in touched:
+            mask[s] = False  # leave the scratch clean for the next call
         non_horizon_idx = np.flatnonzero(~in_horizon_arr)
         horizon_idx = np.flatnonzero(in_horizon_arr)
         picks = self._smallest_indices(non_horizon_idx, keep, count)
         if len(picks) < count:
             picks += self._smallest_indices(horizon_idx, keep, count - len(picks))
+        # Round 7 (P12g): does the tier actually CHANGE the decision?
+        # `evictions_of_horizon` cannot answer that -- it counts evictions OF
+        # horizon keys, which protection drives to 0 by construction whenever
+        # the non-horizon tier can cover `count` (always here: 2-3 victims out
+        # of ~2900 candidates). A 0 there is what a WORKING tier looks like,
+        # not a dead one. The honest question is how many horizon experts
+        # scored MORE evictable than the worst non-horizon key we evicted
+        # instead -- those are the ones protection genuinely saved.
+        if horizon_idx.size and picks:
+            worst_picked = keep[picks].max()
+            self.horizon_saves += int((keep[horizon_idx] < worst_picked).sum())
+            self.horizon_save_calls += 1
         return [keys[i] for i in picks]
 
     @staticmethod
-    def _smallest_indices(idx: np.ndarray, keep: np.ndarray, count: int) -> list[int]:
+    def _smallest_indices(
+        idx: np.ndarray | None, keep: np.ndarray, count: int
+    ) -> list[int]:
         """Indices (into `keep`) of the `count` smallest values among `idx`,
         ascending. Uses `argpartition` (O(n)) instead of a full sort when a
-        strict subset is requested."""
-        if idx.size == 0 or count <= 0:
+        strict subset is requested.
+
+        `idx=None` means "every index" and skips the `keep[idx]` gather and
+        `idx[...]` remap that an explicit `np.arange(len(keep))` would force
+        (round 4d) -- same result, two fewer O(n) passes.
+        """
+        if count <= 0:
+            return []
+        if idx is None:
+            if keep.size == 0:
+                return []
+            if count >= keep.size:
+                return np.argsort(keep, kind="stable").tolist()
+            top = np.argpartition(keep, count - 1)[:count]
+            return top[np.argsort(keep[top], kind="stable")].tolist()
+        if idx.size == 0:
             return []
         if count >= idx.size:
             ordered = idx[np.argsort(keep[idx], kind="stable")]
@@ -1389,6 +1838,7 @@ class _GlobalExpertCache:
             vfirst_hit = self.slot_first_hit_tick.pop(vslot, None)
             self.slot_to_key[vslot] = None
             self._occupied_slots.discard(vslot)
+            self._occ_mask[vslot] = False
             self._free_slots_set.add(vslot)
             free.append(vslot)
             self._evicted_tick[vkey] = self._tick
@@ -1557,6 +2007,15 @@ class _GlobalExpertCache:
             self.key_to_slot[key] = slot
             self._free_slots_set.discard(slot)
             self._occupied_slots.add(slot)
+            self._occ_mask[slot] = True
+            # Round 4d: a key in the CURRENT step's working set is pinned, but
+            # at `pin_step()` time it had no slot yet if it was one of the
+            # misses this `load()` is admitting. Marking it here is what keeps
+            # a later `_pick_victims_fast` inside the SAME `load()` from
+            # evicting an expert this step still needs.
+            if key in self._step_pinned:
+                self._pinned_mask[slot] = True
+                self._pinned_slots.append(slot)
             # Phase 8 (stats-only): record provenance for hit attribution
             # (see `load()`'s eviction loop) and detect capacity misses /
             # thrash. Never affects residency or eviction.
@@ -1564,6 +2023,16 @@ class _GlobalExpertCache:
             self.slot_episode_hit[slot] = False
             self.slot_load_tick[slot] = self._tick
             self.slot_first_hit_tick[slot] = None
+            # Round 4b: (re)seed this slot's mirrors. `freq`/`last_used` are
+            # read from the dicts because a key carries its global stats
+            # across residency episodes (they are never reset on eviction),
+            # so a re-admitted key must recover its existing values, not 0.
+            self._slot_freq[slot] = self.freq.get(key, 0)
+            self._slot_last_used[slot] = self.last_used.get(key, 0)
+            layer_ord = self._layer_idx_of.get(layer, 0)
+            self._slot_layer_idx[slot] = layer_ord
+            self._slot_load_tick[slot] = self._tick
+            self._slot_key_id[slot] = layer_ord * self.global_num_experts + gid
             if cstats is not None:
                 evicted_at = self._evicted_tick.get(key)
                 if evicted_at is not None and self._tick - evicted_at < max(
@@ -1624,14 +2093,130 @@ class _GlobalExpertCache:
         return self.pool_experts * self.per_expert_bytes
 
 
+class _LiveFateSignal:
+    """Live analytic Fate probe (agents_road_to_OPT ROUND 4): computes, once
+    per pass, the same two rank-ordered top-k prediction sets
+    `additional_stuff/road_to_opt/build_piece_ab_trace.py` captured OFFLINE
+    from real routing logs -- "ahead" (layer 0's gate input pushed through
+    every layer's own gate weights) and "behind" (each layer's own top-k
+    router output, carried forward to that layer's next visit) -- computed
+    from data already flowing through `iter_expert_waves` (`hidden_states`
+    at `cur_idx == 0`, `router_logits` every step), so no offline capture or
+    stored file is needed for a live run.
+
+    Gate weights are a separate, tiny (a few tens of MB) artifact loaded
+    once from the model's own checkpoint -- exactly like
+    `HybridExpertPredictor` loads its MLP checkpoints as an artifact
+    distinct from the served model's own weight loading -- never touches
+    `routed_experts` or the offload pool, so it cannot be paged out.
+
+    Entirely additive and off by default: constructed only when
+    `VLLM_EXPERT_CACHE_FATE_MODEL` is set, and consumed only by eviction
+    policies that implement `on_live_prediction` (see
+    `_GlobalExpertCache._live_pred_policies`).
+    """
+
+    def __init__(
+        self,
+        model: str,
+        num_layers: int,
+        num_experts: int,
+        k: int,
+        device: torch.device,
+    ) -> None:
+        self.k = min(k, num_experts)
+        self.num_layers = num_layers
+        self.W = self._load_gate_weights(model, num_layers, device)  # (L, E, H) fp32
+        self._behind_next = torch.zeros(
+            (num_layers, self.k), dtype=torch.long, device=device
+        )
+        self._ahead_np = np.zeros((num_layers, self.k), dtype=np.int64)
+        self._behind_np = np.zeros((num_layers, self.k), dtype=np.int64)
+        self._pass_idx = -1
+
+    @staticmethod
+    def _load_gate_weights(
+        model: str, num_layers: int, device: torch.device
+    ) -> torch.Tensor:
+        from safetensors import safe_open
+
+        snap = Path(model)
+        if not (snap / "config.json").exists():
+            safe = "models--" + model.replace("/", "--")
+            hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+            base = Path(hf_home) / "hub" / safe
+            snaps = sorted((base / "snapshots").glob("*"))
+            if not snaps:
+                raise FileNotFoundError(
+                    f"expert-cache live Fate probe: no cached HF snapshot or "
+                    f"local directory for VLLM_EXPERT_CACHE_FATE_MODEL={model!r}"
+                )
+            snap = snaps[-1]
+        index = json.loads((snap / "model.safetensors.index.json").read_text())
+        weight_map = index["weight_map"]
+        weights: list[torch.Tensor | None] = [None] * num_layers
+        by_shard: dict[str, list[int]] = {}
+        for i in range(num_layers):
+            name = f"model.layers.{i}.mlp.gate.weight"
+            if name not in weight_map:
+                raise KeyError(
+                    f"expert-cache live Fate probe: {name!r} not found in "
+                    f"{snap}/model.safetensors.index.json"
+                )
+            by_shard.setdefault(weight_map[name], []).append(i)
+        for shard, layers in by_shard.items():
+            with safe_open(str(snap / shard), framework="pt") as f:
+                for i in layers:
+                    weights[i] = f.get_tensor(f"model.layers.{i}.mlp.gate.weight")
+        return torch.stack(weights, dim=0).to(device=device, dtype=torch.float32)
+
+    def record_behind(self, layer_idx: int, router_logits: torch.Tensor) -> None:
+        """Called every layer-step with that layer's full router logits
+        (pre-topk, `(num_tokens, num_experts)`). Stays GPU-resident; no
+        host sync -- contributes to what becomes "behind" for the NEXT
+        pass's visit of this layer."""
+        if layer_idx >= self.num_layers:
+            return
+        k = min(self.k, router_logits.shape[-1])
+        top = router_logits.sum(dim=0).topk(k, dim=-1).indices
+        self._behind_next[layer_idx, :k] = top
+
+    def new_pass(self, hidden_states: torch.Tensor) -> None:
+        """Called once per pass at `cur_idx == 0`, with layer 0's gate-input
+        hidden state. Computes "ahead" for every layer with one GEMM against
+        the stored gate weights, swaps in the JUST-COMPLETED pass's "behind"
+        accumulator (causal: only data from pass p-1 and earlier), and syncs
+        both to numpy in ONE combined host transfer."""
+        self._pass_idx += 1
+        logits = torch.einsum(
+            "bh,leh->ble", hidden_states.to(torch.float32), self.W
+        )
+        ahead = logits.sum(dim=0).topk(self.k, dim=-1).indices  # (L, k)
+        combined = torch.cat([ahead, self._behind_next], dim=0).cpu().numpy()
+        self._ahead_np = combined[: self.num_layers]
+        self._behind_np = combined[self.num_layers :]
+        self._behind_next.zero_()
+
+    def predictions(self) -> tuple[np.ndarray, np.ndarray, int]:
+        return self._ahead_np, self._behind_np, self._pass_idx
+
+
 class ExpertCacheOffloader(BaseOffloader):
     """Global cross-layer expert cache offloader.
 
     Args:
         pool_experts: Total experts the shared GPU pool holds (across all layers).
             Must be ``>= global_num_experts`` so any single layer fits.
-        waves: 1 (stall: load all misses then one kernel) or 2 (compute hits while
-            fetching misses, then compute misses).
+        waves: 1 (stall: load all misses then one kernel), 2 (compute hits while
+            fetching misses, then compute misses), or 0 (adaptive: decide per
+            (layer, step) from live cache pressure, see ``_use_two_waves``).
+            1 and 2 pin the choice for the whole run; 0 lets it move with
+            batch size, which is what varies cache pressure in a real serving
+            run (round 7). Default 2 is unchanged.
+        wave_split_ms: Modelled cost of splitting one MoE kernel into two
+            (extra launch, extra ``publish``, extra event pair, lost
+            occupancy). Only read when ``waves == 0``. Env override:
+            ``VLLM_EXPERT_CACHE_WAVE_SPLIT_MS``.
         predict_k: Experts the predictor proposes per upcoming layer for prefetch.
             ``-1`` (default): auto-size to the observed per-bucket working-set
             EMA once warmed (else ``num_tokens * top_k``), capped at
@@ -1674,6 +2259,8 @@ class ExpertCacheOffloader(BaseOffloader):
         self,
         pool_experts: int,
         waves: int = 2,
+        wave_split_ms: float = _DEFAULT_WAVE_SPLIT_MS,
+        horizon_protect: bool = True,
         predict_k: int = -1,
         prefetch_horizon: int = 1,
         budget_gb: float = 0.0,
@@ -1688,8 +2275,19 @@ class ExpertCacheOffloader(BaseOffloader):
         offload_params: set[str] | None = None,
         eviction_by_btype: str | None = None,
     ):
-        if waves not in (1, 2):
-            raise ValueError(f"expert-cache waves must be 1 or 2, got {waves}")
+        if waves not in (0, 1, 2):
+            raise ValueError(
+                f"expert-cache waves must be 0 (adaptive), 1 or 2, got {waves}"
+            )
+        # Round 7: `split_cost` is the adaptive rule's only free parameter, so
+        # it is env-overridable to be swept without a rebuild. 0.0 is a
+        # meaningful value (always split when both sets are non-empty), so the
+        # env var is read by presence, never by truthiness.
+        self._wave_split_ms = float(
+            os.environ.get("VLLM_EXPERT_CACHE_WAVE_SPLIT_MS", wave_split_ms)
+        )
+        self._adaptive_waves_count = {"prefill": 0, "decode": 0}
+        self._adaptive_single_count = {"prefill": 0, "decode": 0}
         # Fraction of the estimated copy-free window (last-wave compute + the
         # inter-layer gap, see `_transfer_budget`) actually trusted for
         # prefetch; `1 - budget_safety` is held back as an unused buffer
@@ -1700,6 +2298,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._budget_safety = budget_safety
         self.pool_experts = pool_experts
         self.waves = waves
+        self.horizon_protect = horizon_protect
         self.predict_k = predict_k
         self.prefetch_horizon = max(0, prefetch_horizon)
         self.budget_gb = budget_gb
@@ -1746,6 +2345,15 @@ class ExpertCacheOffloader(BaseOffloader):
         self._layer_order: list[str] = []
         self._layer_index: dict[str, int] = {}
         self._cache: _GlobalExpertCache | None = None
+
+        # Round 4 (agents_road_to_OPT): live Fate-probe signal for
+        # `FusedLiveEviction`. Off unless `VLLM_EXPERT_CACHE_FATE_MODEL` is
+        # set; costs nothing otherwise. Deferred construction (`post_init`)
+        # since `num_layers`/`global_num_experts`/`device` aren't known yet
+        # here -- see `_LiveFateSignal`.
+        self._fate_model = os.environ.get("VLLM_EXPERT_CACHE_FATE_MODEL", "")
+        self._fate_k = int(os.environ.get("VLLM_EXPERT_CACHE_FATE_K", "32"))
+        self._fate: _LiveFateSignal | None = None
 
         # Transfer scheduling state.
         self._t_per_expert_ms = 0.0  # from startup PCIe calibration
@@ -2102,6 +2710,19 @@ class ExpertCacheOffloader(BaseOffloader):
         self._resident_bytes = cache.resident_bytes()
         self._calibrate_pcie(per_expert_bytes)
         self._log_and_check_budget(global_num_experts, per_expert_bytes)
+        if self._fate_model:
+            self._fate = _LiveFateSignal(
+                self._fate_model,
+                num_layers=len(self._layer_order),
+                num_experts=global_num_experts,
+                k=self._fate_k,
+                device=cache.device,
+            )
+            logger.info(
+                "expert-cache: live Fate probe enabled (model=%s, k=%d)",
+                self._fate_model,
+                self._fate_k,
+            )
         atexit.register(self._log_final_stats)
 
     def _warm_always_on(self) -> None:
@@ -2312,6 +2933,33 @@ class ExpertCacheOffloader(BaseOffloader):
         cap = self._cache.global_num_experts if self._cache is not None else None
         return min(cap, want) if cap is not None else want
 
+    def _enqueue_prediction(self, cur_idx: int, k: int, bucket: str) -> None:
+        """Round 7 (P12e): kick off the predictor's device work early.
+
+        Only for the single-upcoming-layer case (`prefetch_horizon == 1`, the
+        shipped default): the predictor holds exactly one outstanding enqueue,
+        and a deeper horizon would need a queue for no measured benefit. Skips
+        prefill, which bypasses the predictor entirely (P7.3), and `k == 0`,
+        which disables prediction. A no-op for predictors that do not override
+        `predict_enqueue`, so `first_k` is unaffected."""
+        if k <= 0 or bucket == "prefill" or self._layered_subpass:
+            return
+        upcoming = self._upcoming_layers(cur_idx)
+        if len(upcoming) == 1:
+            self.predictor.predict_enqueue(upcoming[0], k)
+
+    def _stash_prediction(self, predicted: list[Key]) -> None:
+        """Phase 8 (gated by `_detailed_stats`): stash this step's prediction
+        for each of ITS upcoming layers, so that when each of THOSE layers
+        actually executes we can score `predict()` against the truth -- see
+        `pred_recall`/`pred_precision` and `_BTypePrefetchStats`."""
+        if not self._detailed_stats or not predicted:
+            return
+        by_layer: dict[str, list[int]] = {}
+        for lname, gid in predicted:
+            by_layer.setdefault(lname, []).append(gid)
+        self._last_prediction_for.update(by_layer)
+
     def _predict_upcoming(
         self, cur_idx: int, k: int, bucket: str = "decode"
     ) -> list[Key]:
@@ -2415,6 +3063,41 @@ class ExpertCacheOffloader(BaseOffloader):
         if cache is not None and cache.real_ms_per_expert_ema is not None:
             return cache.real_ms_per_expert_ema
         return self._t_per_expert_ms
+
+    def _use_two_waves(
+        self, bucket: str, num_tokens: int, n_hits: int, n_misses: int
+    ) -> bool:
+        """Round 7: should this (layer, step) split into two waves?
+
+        `waves=2` buys overlap -- wave 0's compute over the resident hits runs
+        while this step's misses stream in -- and pays a fixed split cost. The
+        gain is bounded by BOTH sides of the overlap, so it is
+        `min(wave0_compute, miss_transfer)`, not the transfer alone: round 5's
+        "perfect overlap would cut MoE time ~45%" ceiling was wrong precisely
+        because it ignored that wave 0 only covers the resident-hit fraction of
+        compute. At high capacity there are few misses and the gain collapses
+        while the split cost does not, which is why round 6 measured `waves=2`
+        winning at cap1843 and losing at cap3072 -- a static knob is wrong at
+        one end of any run whose batch size moves.
+
+        Both inputs are already maintained per bucket, so this adds no
+        measurement plumbing. Until `_layer_time_ema` has a sample there is
+        nothing to reason from, and the caller falls back to static `waves`.
+        """
+        if n_hits <= 0 or n_misses <= 0:
+            return False  # a wave over an empty set publishes nothing
+        per_tok = self._layer_time_ema[bucket]
+        if per_tok is None:
+            # Cold: no compute sample to reason from yet. Fall back to the
+            # shipped fixed default (2) rather than to `self.waves`, which is
+            # 0 here and would read as "never split" -- the same gate
+            # `_transfer_budget` uses, but it can return 0; this cannot.
+            return _COLD_START_WAVES == 2
+        # Compute is linear in (token, expert) assignments; `n_hits/needed` is
+        # the cheap proxy for wave 0's share of it available at this call site.
+        wave0_ms = per_tok * num_tokens * n_hits / (n_hits + n_misses)
+        miss_ms = n_misses * self._effective_t_per_expert_ms()
+        return min(wave0_ms, miss_ms) > self._wave_split_ms
 
     def _transfer_budget(self, bucket: str, num_tokens: int, num_misses: int) -> int:
         """Size speculative prefetch to the copy-engine-free window.
@@ -2573,6 +3256,7 @@ class ExpertCacheOffloader(BaseOffloader):
         routed_experts: nn.Module,
         topk_ids: torch.Tensor,
         hidden_states: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
     ) -> Generator[None, None, None]:
         cache = self._cache
         layer = routed_experts.layer_name
@@ -2647,23 +3331,46 @@ class ExpertCacheOffloader(BaseOffloader):
         # (one-step-stale, as any EMA read inherently is) since this step's
         # `len(needed)` isn't known yet at this point.
         self.predictor.observe(cur_idx, topk_ids, hidden_states)
+        # Round 4: live Fate-probe signal, entirely opt-in (`self._fate` is
+        # `None` unless `VLLM_EXPERT_CACHE_FATE_MODEL` is set -- zero cost
+        # for every existing deployment). `record_behind` stays GPU-resident
+        # (no sync); `new_pass` syncs once per pass, not once per step, and
+        # only fires `on_live_prediction` for policies that declared it.
+        if self._fate is not None:
+            if cur_idx == 0 and hidden_states is not None:
+                self._fate.new_pass(hidden_states)
+                ahead_np, behind_np, live_pass_idx = self._fate.predictions()
+                for ev in cache._live_pred_policies:
+                    ev.on_live_prediction(ahead_np, behind_np, live_pass_idx)
+            if router_logits is not None:
+                self._fate.record_behind(cur_idx, router_logits)
         predict_k = self._effective_predict_k(num_tokens, top_k, bucket)
         needed_gpu = torch.unique(topk_ids)
-        predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
-        horizon = set(predicted)
-
-        # Phase 8 (gated by `_detailed_stats`): stash this step's prediction
-        # for each of ITS upcoming layers, so that when each of THOSE layers
-        # actually executes we can score `predict()` against the truth --
-        # see `pred_recall`/`pred_precision` below and `_BTypePrefetchStats`.
-        if self._detailed_stats and predicted:
-            by_layer: dict[str, list[int]] = {}
-            for lname, gid in predicted:
-                by_layer.setdefault(lname, []).append(gid)
-            self._last_prediction_for.update(by_layer)
-
         needed = needed_gpu.tolist()
         self._update_working_set_ema(bucket, len(needed))
+
+        # Round 7 (P12e): start the predictor's device work HERE -- straight
+        # after the `tolist()` above, which is a sync this layer-step already
+        # had to pay, so the device is caught up and the replay starts at once.
+        # No-op unless the predictor implements `predict_enqueue`.
+        self._enqueue_prediction(cur_idx, predict_k, bucket)
+
+        # `horizon` is the eviction-protection tier. It is the ONLY reason the
+        # prediction has to be resolved before `load()` rather than after the
+        # waves -- and it is measured DEAD on this workload: 0 horizon-tier
+        # evictions across 8.1M evictions at both 30% and 50% capacity, every
+        # policy, every btype. A load needs 2-3 victims out of ~2900 unpinned
+        # candidates, so the non-horizon tier is never exhausted and the second
+        # tier is unreachable. With `horizon_protect=False` the tier is dropped
+        # (an empty horizon also takes `_pick_victims_fast`'s round-4b fast
+        # path) and the prediction is deferred past both waves, where its
+        # remaining latency hides behind real compute.
+        predicted: list[Key] | None = None
+        horizon: set[Key] = _NO_HORIZON
+        if self.horizon_protect:
+            predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
+            horizon = set(predicted)
+            self._stash_prediction(predicted)
 
         # Phase 8: score the prediction a PRIOR layer-step made for THIS
         # layer, now that its true `needed` set is known. Independent of
@@ -2756,15 +3463,28 @@ class ExpertCacheOffloader(BaseOffloader):
                 return None, None
             return (self._get_pooled_event(), self._get_pooled_event())  # P7.12
 
-        if self.waves == 1 or not hits or not misses:
-            # Single-wave path: waves=1 (stall), no hits (everything must be
-            # fetched, a wave-0-over-hits would be empty), or no misses
-            # (everything already resident, a wave-1-over-misses would
-            # publish nothing and compute a redundant all-zero contribution)
-            # -- all three run one kernel over `needed` (== hits when
-            # misses is empty). `miss_event` is always None when misses is
-            # empty (`_GlobalExpertCache.load` short-circuits on no keys to
-            # load), so the wait below is already a no-op in that case.
+        if self.waves == 0:
+            two_waves = self._use_two_waves(
+                bucket, num_tokens, len(hits), len(misses)
+            )
+            counter = (
+                self._adaptive_waves_count if two_waves
+                else self._adaptive_single_count
+            )
+            counter[bucket] += 1
+        else:
+            two_waves = self.waves == 2 and bool(hits) and bool(misses)
+
+        if not two_waves:
+            # Single-wave path: waves=1 (stall), the adaptive rule declining
+            # the split, no hits (everything must be fetched, a
+            # wave-0-over-hits would be empty), or no misses (everything
+            # already resident, a wave-1-over-misses would publish nothing and
+            # compute a redundant all-zero contribution) -- all run one kernel
+            # over `needed` (== hits when misses is empty). `miss_event` is
+            # always None when misses is empty (`_GlobalExpertCache.load`
+            # short-circuits on no keys to load), so the wait below is already
+            # a no-op in that case.
             if cuda and miss_event is not None:
                 torch.cuda.current_stream().wait_event(miss_event)
             start_ev, end_ev = _wave_events()
@@ -2821,6 +3541,14 @@ class ExpertCacheOffloader(BaseOffloader):
                 self._timing_would_have_discarded_count[bucket] += 1
             pending.append((bucket, num_tokens, compute_events))
 
+        # Round 7 (P12e): the deferred read. Both waves' kernels are already
+        # enqueued, so the predictor's replay -- issued before them and
+        # therefore reached first in stream order -- has long completed; the
+        # `Event.synchronize()` inside `predict()` waits only for that event,
+        # never for the waves recorded after it.
+        if predicted is None:
+            predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
+            self._stash_prediction(predicted)
         pf_result = self._issue_prefetch(
             bucket, btype, num_tokens, len(misses), predicted, cur_idx
         )
@@ -3149,6 +3877,18 @@ class ExpertCacheOffloader(BaseOffloader):
             "cold_streamed": self.cold_streamed,
             "prefetch_loaded": self.prefetch_loaded,
             "waves": self.wave_count,
+            "predictor_prof": dict(getattr(self.predictor, "prof", {})),
+            "horizon_protect": {
+                "enabled": self.horizon_protect,
+                "saves": getattr(self._cache, "horizon_saves", 0),
+                "calls": getattr(self._cache, "horizon_save_calls", 0),
+            },
+            "adaptive_waves": {
+                "mode": self.waves,
+                "split_ms": self._wave_split_ms,
+                "chose_two": dict(self._adaptive_waves_count),
+                "chose_one": dict(self._adaptive_single_count),
+            },
             "bytes_streamed": self.bytes_streamed,
             "hit_rate": (
                 self.hot_hits / (self.hot_hits + self.cold_streamed)

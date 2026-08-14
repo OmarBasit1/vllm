@@ -2025,6 +2025,13 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         args.ignore_eos = True
         if args.self_timed is None:
             args.self_timed = True
+    elif args.dataset_name == "custom":
+        # custom datasets may carry an optional per-request "timestamp"
+        # column; --self-timed replays those timestamps without touching
+        # ignore_eos (unlike timed_trace, prompts are real text and natural
+        # EOS is meaningful).
+        if args.self_timed is None:
+            args.self_timed = False
     else:
         # if this is set for anything else, it is an error
         if args.self_timed is not None:

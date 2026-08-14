@@ -39,6 +39,8 @@ from vllm.model_executor.offloader.expert_cache import (
     VectorizedEvictionPolicy,
     VictimFeatures,
     _GlobalExpertCache,
+    _NO_HORIZON,
+    _SlotKeysView,
     create_eviction,
     create_predictor,
     split_hits_misses,
@@ -195,7 +197,7 @@ def test_eviction_registry_and_rejects_unknown_policy():
     assert isinstance(create_eviction("mru"), MRUEviction)
     with pytest.raises(ValueError, match="Unknown expert-cache eviction policy"):
         create_eviction("arc")
-    with pytest.raises(ValueError, match="waves must be 1 or 2"):
+    with pytest.raises(ValueError, match=r"waves must be 0 \(adaptive\), 1 or 2"):
         ExpertCacheOffloader(pool_experts=8, waves=3)
 
 
@@ -665,6 +667,9 @@ def test_belady_fast_and_slow_paths_agree(tmp_path):
         cache._occupied_slots.add(slot)
         cache._free_slots_set.discard(slot)
     cache._tick = 5
+    # Round 4b: slots occupied by hand rather than via `_copy_into`, so the
+    # slot-indexed mirrors must be resynced before the fast path reads them.
+    cache._rebuild_slot_arrays()
 
     ctx = EvictionContext(cur_layer_idx=0, num_layers=num_layers, tick=5, max_freq=1)
     fast = cache._pick_victims_fast(2, set(), ctx, policy)
@@ -696,6 +701,10 @@ def _wire_flat_cache(
         cache.key_to_slot[key] = slot
         cache._occupied_slots.add(slot)
         cache._free_slots_set.discard(slot)
+    # Round 4b: this fixture occupies slots by hand rather than via
+    # `_copy_into`, so the slot-indexed mirrors `_pick_victims_fast` reads
+    # must be resynced explicitly (see `_GlobalExpertCache._rebuild_slot_arrays`).
+    cache._rebuild_slot_arrays()
     return cache, keys
 
 
@@ -828,6 +837,264 @@ def test_builtin_policies_have_no_stateful_hooks():
     assert cache._stateful_policies == []
 
 
+# ---------------------------------------------------------------------------
+# Round 4 (agents_road_to_OPT): live Fate-probe signal / `on_live_prediction`
+# ---------------------------------------------------------------------------
+
+
+def test_live_prediction_policies_dispatch_list():
+    """`_live_pred_policies` (mirrors `_stateful_policies`'s existing
+    hasattr/override filtering) must contain exactly the policies that
+    override `on_live_prediction`, computed once at `_GlobalExpertCache`
+    construction -- and must be EMPTY for the 4 built-ins, so `iter_expert_
+    waves`'s new dispatch loop costs nothing beyond an empty-list `for` for
+    every existing deployment that doesn't use it."""
+
+    class _RecordingLivePredPolicy(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return np.zeros(len(keys))
+
+        def on_live_prediction(self, ahead_top_k, behind_top_k, pass_idx):
+            pass
+
+    policy = _RecordingLivePredPolicy()
+    cache, _ = _wire_flat_cache(policy, num_layers=1, E=2, pool=2)
+    assert cache._live_pred_policies == [policy]
+
+    builtin_cache, _ = _wire_flat_cache(LRUEviction(), num_layers=1, E=2, pool=2)
+    assert builtin_cache._live_pred_policies == []
+
+
+def test_iter_expert_waves_dispatches_live_prediction_once_per_pass():
+    """`ExpertCacheOffloader.iter_expert_waves` must: call `_fate.record_behind`
+    every layer-step it has `router_logits` for, call `_fate.new_pass` only
+    at `cur_idx == 0`, and dispatch `on_live_prediction` to every policy in
+    `cache._live_pred_policies` -- exactly once per pass, with the fate
+    signal's own `predictions()` tuple, not per layer-step. `off._fate` is
+    injected directly (bypassing `_LiveFateSignal`'s real gate-weight-file
+    load, which needs a checkpoint on disk) since this test is about the
+    DISPATCH wiring, not the probe's own math (covered separately in
+    `additional_stuff/road_to_opt/policies_fused.py`'s `_self_test_live`)."""
+
+    calls: list[tuple] = []
+
+    class _FakeFate:
+        def new_pass(self, hidden_states):
+            calls.append(("new_pass", hidden_states.shape))
+
+        def record_behind(self, layer_idx, router_logits):
+            calls.append(("record_behind", layer_idx, router_logits.shape))
+
+        def predictions(self):
+            ahead = np.arange(2 * 3).reshape(2, 3)
+            behind = np.arange(2 * 3).reshape(2, 3) + 100
+            return ahead, behind, 7
+
+    class _RecordingLivePredPolicy(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return np.zeros(len(keys))
+
+        def on_live_prediction(self, ahead_top_k, behind_top_k, pass_idx):
+            calls.append(("on_live_prediction", ahead_top_k.tolist(),
+                          behind_top_k.tolist(), pass_idx))
+
+    off, cache, mods = _wire(num_layers=2, E=8, pool_experts=8, waves=1)
+    off._fate = _FakeFate()
+    policy = _RecordingLivePredPolicy()
+    cache._live_pred_policies = [policy]
+
+    hidden0 = torch.randn(2, 4, device=DEVICE)
+    router_logits0 = torch.randn(2, 8, device=DEVICE)
+    list(off.iter_expert_waves(
+        mods[0], torch.tensor([[0, 1]], device=DEVICE), hidden0, router_logits0
+    ))
+    hidden1 = torch.randn(2, 4, device=DEVICE)
+    router_logits1 = torch.randn(2, 8, device=DEVICE)
+    list(off.iter_expert_waves(
+        mods[1], torch.tensor([[0, 1]], device=DEVICE), hidden1, router_logits1
+    ))
+
+    kinds = [c[0] for c in calls]
+    assert kinds.count("new_pass") == 1, "new_pass must fire only at cur_idx==0"
+    assert kinds.count("on_live_prediction") == 1, (
+        "on_live_prediction must fire once per pass, not once per layer-step"
+    )
+    assert kinds.count("record_behind") == 2, (
+        "record_behind must fire every layer-step router_logits is available"
+    )
+    assert calls[0] == ("new_pass", (2, 4))
+    live_pred_call = next(c for c in calls if c[0] == "on_live_prediction")
+    assert live_pred_call[1] == np.arange(6).reshape(2, 3).tolist()
+    assert live_pred_call[3] == 7  # pass_idx passed through unchanged
+    record_calls = [c for c in calls if c[0] == "record_behind"]
+    assert record_calls[0][1] == 0 and record_calls[1][1] == 1  # cur_idx 0 then 1
+
+
+def test_iter_expert_waves_no_fate_costs_nothing_extra():
+    """The common case (`VLLM_EXPERT_CACHE_FATE_MODEL` unset -> `off._fate is
+    None`): `iter_expert_waves` must run exactly as before, with no
+    `on_live_prediction` dispatch at all, even when a policy declares it."""
+
+    calls: list[str] = []
+
+    class _RecordingLivePredPolicy(VectorizedEvictionPolicy):
+        features = frozenset()
+
+        def score(self, keys, f, ctx):
+            return np.zeros(len(keys))
+
+        def on_live_prediction(self, ahead_top_k, behind_top_k, pass_idx):
+            calls.append("on_live_prediction")
+
+    off, cache, mods = _wire(num_layers=1, E=8, pool_experts=8, waves=1)
+    assert off._fate is None
+    cache._live_pred_policies = [_RecordingLivePredPolicy()]
+    hidden = torch.randn(2, 4, device=DEVICE)
+    list(off.iter_expert_waves(mods[0], torch.tensor([[0, 1]], device=DEVICE), hidden))
+    assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Round 4b: slot-indexed mirrors behind `_pick_victims_fast`'s gathers
+# ---------------------------------------------------------------------------
+
+
+def _fast_freq_view(cache, policy, ctx):
+    """The `freq` array `_pick_victims_fast` would actually score with,
+    keyed back to each candidate key."""
+    s2k = cache.slot_to_key
+    slots = [s for s in cache._occupied_slots if s2k[s] not in cache._step_pinned]
+    return {s2k[s]: cache._slot_freq[s] for s in slots}
+
+
+def test_slot_mirror_tracks_direct_dict_mutation():
+    """`_SlotMirrorMap` must keep `freq`/`last_used` write-through-correct:
+    the original contract explicitly allowed mutating these dicts directly
+    (tests do it, e.g. `test_graded_eviction_protects_horizon_as_last_resort`),
+    and the round-4b mirror must not turn that into a silently stale ranking."""
+    off, cache, _ = _wire(num_layers=2, E=8, pool_experts=8, waves=1)
+    cache.load([("layer.0", 0), ("layer.0", 1)], horizon=set(), cur_layer_idx=0)
+
+    cache.freq[("layer.0", 0)] = 42
+    cache.last_used[("layer.0", 0)] = 77
+    slot = cache.key_to_slot[("layer.0", 0)]
+    assert cache._slot_freq[slot] == 42
+    assert cache._slot_last_used[slot] == 77
+    # dict semantics preserved for readers
+    assert cache.freq[("layer.0", 0)] == 42
+    assert cache.freq.get(("layer.0", 99), 0) == 0
+    assert ("layer.0", 0) in cache.freq
+
+
+def test_slot_mirror_recovers_carried_over_stats_on_readmit():
+    """`freq`/`last_used` deliberately survive eviction (global, not
+    residency-scoped -- see `_GlobalExpertCache.freq`'s docstring). A
+    re-admitted key must therefore come back with its accumulated values in
+    the mirror, not a zeroed slot."""
+    off, cache, _ = _wire(num_layers=2, E=8, pool_experts=2, waves=1)
+    cache.bump("layer.0", [0])
+    cache.bump("layer.0", [0])
+    cache.load([("layer.0", 0)], horizon=set(), cur_layer_idx=0)
+    assert cache.freq[("layer.0", 0)] == 2
+
+    # Force it out, then back in.
+    cache.pin_step(set())
+    cache.load([("layer.1", 5), ("layer.1", 6)], horizon=set(), cur_layer_idx=1)
+    assert not cache.is_resident("layer.0", 0)
+    cache.load([("layer.0", 0)], horizon=set(), cur_layer_idx=0)
+
+    slot = cache.key_to_slot[("layer.0", 0)]
+    assert cache.freq[("layer.0", 0)] == 2, "global freq must survive eviction"
+    assert cache._slot_freq[slot] == 2, (
+        "re-admitted slot must recover the key's carried-over freq, not 0"
+    )
+
+
+def test_fast_and_slow_paths_agree_after_bumps_with_mirror():
+    """End-to-end guard on the round-4b gather rewrite: after real `bump()`
+    traffic, the vectorized path (reading slot mirrors) must pick the same
+    victims as the per-candidate `rank()` reference path (reading the dicts).
+    Divergence would mean a mirror went stale on an engine path."""
+    for policy in (LRUEviction(), LFUEviction()):
+        off, cache, _ = _wire(num_layers=2, E=8, pool_experts=6, waves=1)
+        cache.eviction = policy
+        cache.load(
+            [("layer.0", g) for g in range(3)] + [("layer.1", g) for g in range(3)],
+            horizon=set(),
+            cur_layer_idx=0,
+        )
+        for _ in range(3):
+            cache.bump("layer.0", [0, 1])
+            cache.bump("layer.1", [2])
+        cache.pin_step(set())
+        ctx = EvictionContext(
+            cur_layer_idx=0, num_layers=2, tick=cache._tick,
+            max_freq=max(1, cache._max_freq),
+        )
+        fast = cache._pick_victims_fast(2, set(), ctx, policy)
+        slow = cache._pick_victims_slow(2, set(), ctx, policy)
+        assert fast is not None
+        assert set(fast) == set(slow), f"{type(policy).__name__} fast/slow diverged"
+
+
+def test_empty_horizon_shortcut_matches_explicit_horizon_path():
+    """The round-4b `if not horizon:` fast exit must be behavior-identical to
+    the general path it skips (which builds an all-False membership mask when
+    the horizon is empty) -- not just faster."""
+    policy = LRUEviction()
+    cache, keys = _wire_flat_cache(policy, num_layers=2, E=4, pool=8)
+    for i, k in enumerate(keys):
+        cache.last_used[k] = i
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=100, max_freq=1)
+
+    got = cache._pick_victims_fast(3, set(), ctx, policy)
+    # Reference: same selection computed the long way, with a real (but
+    # disjoint) horizon set so the shortcut does not trigger.
+    ref = cache._pick_victims_fast(3, {("layer.9", 999)}, ctx, policy)
+    assert got == ref
+    assert got == cache._pick_victims_slow(3, set(), ctx, policy)
+
+
+def test_slot_key_id_matches_layer_times_experts_plus_gid():
+    """Round 4c: `VictimFeatures.key_id` replaced a per-candidate Python
+    re-derivation of `layer_idx * global_num_experts + gid` inside every
+    policy's `score()`. The engine-side mirror must reproduce that formula
+    exactly -- a wrong `key_id` would silently index the wrong per-key state
+    (and `BeladyEviction` would read the wrong next-use), changing eviction
+    decisions without any error."""
+    E = 8
+    off, cache, _ = _wire(num_layers=2, E=E, pool_experts=8, waves=1)
+    cache.load(
+        [("layer.0", 3), ("layer.1", 5)], horizon=set(), cur_layer_idx=0
+    )
+    for layer_name, gid in (("layer.0", 3), ("layer.1", 5)):
+        slot = cache.key_to_slot[(layer_name, gid)]
+        expected = cache._layer_idx_of[layer_name] * E + gid
+        assert cache._slot_key_id[slot] == expected
+
+    # And it must reach `score()` intact for a policy that declares it.
+    seen = {}
+
+    class _CapturesKeyId(VectorizedEvictionPolicy):
+        features = frozenset({"key_id"})
+
+        def score(self, keys, f, ctx):
+            seen["key_id"] = f.key_id.copy()
+            seen["keys"] = list(keys)
+            return np.zeros(len(keys))
+
+    policy = _CapturesKeyId()
+    cache.pin_step(set())
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=5, max_freq=1)
+    cache._pick_victims_fast(1, set(), ctx, policy)
+    for kid, key in zip(seen["key_id"], seen["keys"]):
+        assert kid == cache._layer_idx_of[key[0]] * E + key[1]
+
+
 def test_eviction_by_btype_overrides_bucket_selection():
     """Stage 4 (agents_isolation/PLAN_STUDY2_BTYPE.md): `eviction_by_btype`
     is checked BEFORE the existing bucket-based `eviction`/`eviction_prefill`
@@ -868,6 +1135,7 @@ def test_eviction_by_btype_overrides_bucket_selection():
         cache.key_to_slot[key] = slot
         cache._occupied_slots.add(slot)
         cache._free_slots_set.discard(slot)
+    cache._rebuild_slot_arrays()
 
     assert cache._eviction_for("decode", btype="mixed") is mixed_policy
     assert cache._eviction_for("decode", btype="decode_only") is default_policy
@@ -2481,3 +2749,404 @@ def test_trace_routing_adds_needed_only_when_enabled(tmp_path, monkeypatch):
     off._flush_trace()
     record2 = json.loads(out2.read_text().strip().splitlines()[0])
     assert "needed" not in record2
+
+
+def test_occ_mask_tracks_occupied_slots_through_evict_and_admit():
+    """Round 4d: `_pick_victims_fast` derives its candidate set from
+    `_occ_mask`, so that mask drifting from the canonical `_occupied_slots`
+    set would silently change WHICH experts are eviction candidates. Drive a
+    real evict+admit cycle and assert they never disagree."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=2, pool=4)
+    cache._assert_masks_consistent()
+
+    # Free two slots the way `load()`'s eviction loop does.
+    for vkey in (keys[0], keys[1]):
+        vslot = cache.key_to_slot.pop(vkey)
+        cache.slot_to_key[vslot] = None
+        cache._occupied_slots.discard(vslot)
+        cache._occ_mask[vslot] = False
+        cache._free_slots_set.add(vslot)
+    cache._assert_masks_consistent()
+    assert int(cache._occ_mask.sum()) == 2
+
+    # Re-admit through the real path.
+    cache.layer_cpu = {
+        "layer.0": {"w13_weight": torch.zeros(2, 1)},
+        "layer.1": {"w13_weight": torch.zeros(2, 1)},
+    }
+    cache.pool = {"w13_weight": torch.zeros(4, 1)}
+    cache._copy_into([keys[0], keys[1]], [0, 1])
+    cache._assert_masks_consistent()
+    assert int(cache._occ_mask.sum()) == 4
+
+
+def test_pinned_mask_covers_keys_admitted_after_pin_step():
+    """Round 4d's load-bearing hazard: `pin_step()` runs BEFORE `load()`, so a
+    key that is part of the current step's working set but still MISSING has
+    no slot to mark yet. `_copy_into` must pin it on admission, or a second
+    `_pick_victims_fast` inside the same `load()` could evict the expert this
+    very step is about to compute with."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=2, pool=4)
+    victim, incoming = keys[0], ("layer.1", 7)
+
+    # The step needs `incoming`, which is not resident yet.
+    cache.pin_step({incoming})
+    assert not cache._pinned_mask.any(), "not resident -> nothing to pin yet"
+
+    vslot = cache.key_to_slot.pop(victim)
+    cache.slot_to_key[vslot] = None
+    cache._occupied_slots.discard(vslot)
+    cache._occ_mask[vslot] = False
+    cache._free_slots_set.add(vslot)
+
+    cache.layer_cpu = {"layer.1": {"w13_weight": torch.zeros(8, 1)}}
+    cache.pool = {"w13_weight": torch.zeros(4, 1)}
+    cache._copy_into([incoming], [vslot])
+
+    assert cache._pinned_mask[vslot], "just-admitted current-step key must be pinned"
+    cache._assert_masks_consistent()
+    # ...and it must not be offered as a victim.
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=cache._tick or 1,
+                          max_freq=max(1.0, cache._max_freq))
+    victims = cache._pick_victims_fast(4, set(), ctx, cache.eviction)
+    assert incoming not in victims
+
+    cache.unpin_step()
+    assert not cache._pinned_mask.any()
+    cache._assert_masks_consistent()
+
+
+def test_slot_keys_view_matches_a_materialized_list():
+    """Round 4d replaced the materialized `keys` list with a lazy view. Any
+    policy that indexes, iterates, slices or takes `len()` of it must see
+    exactly what the old list held."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=2, pool=4)
+    sl = np.flatnonzero(cache._occ_mask)
+    view = _SlotKeysView(cache.slot_to_key, sl)
+    expected = [cache.slot_to_key[s] for s in sl]
+
+    assert len(view) == len(expected)
+    assert list(view) == expected
+    assert [view[i] for i in range(len(view))] == expected
+    assert view[1:3] == expected[1:3]
+    assert view[-1] == expected[-1]
+
+
+def test_pick_victims_fast_matches_prior_materialized_implementation():
+    """Round 4d changed HOW candidates are collected (bool masks + lazy view)
+    but must not change WHICH victims come out -- including under a partially
+    occupied pool with some slots pinned."""
+    for pinned_keys in ([], [("layer.0", 0)], [("layer.0", 1), ("layer.1", 0)]):
+        cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=2, pool=4)
+        for i, k in enumerate(keys):
+            cache.last_used[k] = float(10 - i)
+        cache.pin_step(set(pinned_keys))
+        ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=100,
+                              max_freq=1.0)
+
+        # Reference: the pre-4d collection, scored by the same policy.
+        ref_keys = [
+            cache.slot_to_key[s]
+            for s in sorted(cache._occupied_slots)
+            if cache.slot_to_key[s] not in cache._step_pinned
+        ]
+        ref = sorted(ref_keys, key=lambda k: cache.last_used[k])[:2]
+
+        got = cache._pick_victims_fast(2, set(), ctx, cache.eviction)
+        assert got == ref, f"pinned={pinned_keys}: {got} != {ref}"
+
+
+def test_horizon_tier_split_evicts_non_horizon_first_with_lazy_keys_view():
+    """Round 4d replaced the materialized `keys` list with `_SlotKeysView`,
+    and the non-empty-horizon branch iterates it for the `k in horizon`
+    membership mask. Every cell in the road_to_OPT study runs `horizon=set()`
+    so that branch is never exercised there -- but a waves=2/prefetch-enabled
+    configuration hits it on every eviction. Pin the tier ordering: predicted
+    ("horizon") experts must survive while non-horizon ones are evicted, even
+    when the horizon OVERLAPS the resident candidate set (the pre-existing
+    test only used a disjoint horizon, so the split never actually split)."""
+    policy = LRUEviction()
+    cache, keys = _wire_flat_cache(policy, num_layers=2, E=4, pool=8)
+    # Make the horizon members the MOST evictable by pure LRU, so anything
+    # other than correct tier handling would evict them first.
+    for i, k in enumerate(keys):
+        cache.last_used[k] = 100 + i
+    horizon = {keys[0], keys[1]}
+    for k in horizon:
+        cache.last_used[k] = 0
+    cache._rebuild_slot_arrays()
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=200, max_freq=1)
+
+    victims = cache._pick_victims_fast(3, horizon, ctx, policy)
+    assert len(victims) == 3
+    assert not (set(victims) & horizon), (
+        f"horizon experts must be protected while non-horizon victims exist: "
+        f"{victims} intersects {horizon}"
+    )
+    # Draining past the non-horizon tier must then fall back to horizon keys
+    # rather than returning short.
+    all_victims = cache._pick_victims_fast(8, horizon, ctx, policy)
+    assert len(all_victims) == len(keys) - 0
+    assert set(all_victims) == set(keys)
+    # ...and the horizon ones come LAST.
+    assert set(all_victims[-2:]) == horizon, all_victims
+
+
+def test_horizon_path_matches_slow_path_with_overlapping_horizon():
+    """Same overlapping-horizon condition, cross-checked against the scalar
+    reference implementation rather than a hand-written expectation."""
+    policy = LRUEviction()
+    cache, keys = _wire_flat_cache(policy, num_layers=2, E=4, pool=8)
+    for i, k in enumerate(keys):
+        cache.last_used[k] = i
+    cache._rebuild_slot_arrays()
+    horizon = {keys[0], keys[2], keys[5]}
+    ctx = EvictionContext(cur_layer_idx=1, num_layers=2, tick=100, max_freq=1)
+    for count in (1, 3, 6):
+        fast = cache._pick_victims_fast(count, horizon, ctx, policy)
+        slow = cache._pick_victims_slow(count, horizon, ctx, policy)
+        assert fast == slow, f"count={count}: fast={fast} slow={slow}"
+
+
+# --------------------------------------------------------------------------
+# ROUND 7 phase 12b: adaptive wave selection (`waves=0`).
+#
+# The rule is `min(wave0_compute, miss_transfer) > split_ms`. These tests pin
+# the two properties the live sweep depends on: that the threshold's extremes
+# reproduce the fixed-wave behaviour exactly (so `waves=0` is a strict
+# generalization, not a third behaviour), and that between the extremes the
+# choice moves with cache pressure rather than with anything else.
+# --------------------------------------------------------------------------
+
+
+# Round-6 measured decode values at batch 4: ~1.9 ms of MoE compute per layer
+# over 4 tokens, and 0.373 ms per expert transferred.
+_PER_TOK_MS = 1.9 / 4
+_MS_PER_EXPERT = 0.373
+
+
+def _adaptive_offloader(split_ms, per_tok=_PER_TOK_MS, t_per_expert=_MS_PER_EXPERT):
+    off = ExpertCacheOffloader(pool_experts=8, waves=0, wave_split_ms=split_ms)
+    off._layer_time_ema["decode"] = per_tok
+    off._t_per_expert_ms = t_per_expert
+    return off
+
+
+def test_adaptive_waves_extremes_reproduce_the_fixed_wave_arms():
+    """split_ms=inf must never split; split_ms=0 must always split when both
+    sets are non-empty. Without this, `waves=0` could not be reported as a
+    superset of the round-6 fixed arms."""
+    never = _adaptive_offloader(float("inf"))
+    always = _adaptive_offloader(0.0)
+    for n_hits, n_misses in [(1, 1), (100, 5), (5, 100), (64, 64)]:
+        assert not never._use_two_waves("decode", 32, n_hits, n_misses)
+        assert always._use_two_waves("decode", 32, n_hits, n_misses)
+
+
+def test_adaptive_waves_declines_split_on_degenerate_sets():
+    """A wave over an empty set publishes nothing -- the single-wave path is a
+    correctness requirement here, not an optimization, so it must hold even at
+    split_ms=0 where the rule otherwise always splits."""
+    off = _adaptive_offloader(0.0)
+    assert not off._use_two_waves("decode", 32, 0, 10)  # no hits: wave 0 empty
+    assert not off._use_two_waves("decode", 32, 10, 0)  # no misses: wave 1 empty
+
+
+def test_adaptive_waves_gain_is_bounded_by_both_sides_of_the_overlap():
+    """The gain is `min(wave0_compute, miss_transfer)`. Round 5's overlap
+    ceiling was wrong because it used the transfer alone; a case with plenty of
+    transfer but almost no resident compute to hide it behind must NOT split."""
+    off = _adaptive_offloader(1.0)
+    # 200 misses = 74.6 ms of transfer, but only 1 resident hit to compute
+    # over: wave0 = 1.9 * 1/201 = 0.009 ms, far below the split cost.
+    assert not off._use_two_waves("decode", 4, 1, 200)
+    # Same transfer, now with enough residency to hide behind (wave0 = 0.95 ms
+    # at a 50% hit fraction is still under 1.0; 128 hits per 8 misses is the
+    # realistic pressured shape and clears it).
+    assert off._use_two_waves("decode", 4, 128, 8)
+
+
+def test_adaptive_waves_tracks_cache_pressure_not_batch_size_alone():
+    """The round-7 premise: at high capacity (few misses) the split stops
+    paying even though compute is unchanged. Same tokens, same EMAs -- only the
+    hit/miss composition moves."""
+    off = _adaptive_offloader(1.0)
+    # Per-layer shapes measured in round 6 at batch 4 with LearnedGapEviction:
+    # cap1843 ran ~26 experts/layer at a 0.766 hit rate, cap3072 ~27 at 0.928.
+    # The rule must reproduce round 6's measured flip between them.
+    assert off._use_two_waves("decode", 4, 20, 6)  # cap1843: 1.46 ms hideable
+    assert not off._use_two_waves("decode", 4, 25, 2)  # cap3072: 0.75 ms
+
+
+def test_adaptive_waves_falls_back_to_static_setting_while_ema_is_cold():
+    """Before `_layer_time_ema` has a sample there is nothing to reason from.
+    `waves=0` is constructed with the same default the fixed arms use, so the
+    cold-start fallback must be the 2-wave path, matching the shipped default."""
+    off = ExpertCacheOffloader(pool_experts=8, waves=0)
+    assert off._layer_time_ema["decode"] is None
+    assert off._use_two_waves("decode", 32, 10, 10)
+
+
+def test_adaptive_waves_split_ms_env_override_reads_zero_by_presence():
+    """0.0 is a meaningful split cost (always split), so the env var must be
+    read by presence rather than truthiness -- a `or default` fallback would
+    silently discard it."""
+    import os
+
+    prev = os.environ.get("VLLM_EXPERT_CACHE_WAVE_SPLIT_MS")
+    os.environ["VLLM_EXPERT_CACHE_WAVE_SPLIT_MS"] = "0.0"
+    try:
+        off = ExpertCacheOffloader(pool_experts=8, waves=0, wave_split_ms=9.0)
+        assert off._wave_split_ms == 0.0
+    finally:
+        if prev is None:
+            del os.environ["VLLM_EXPERT_CACHE_WAVE_SPLIT_MS"]
+        else:
+            os.environ["VLLM_EXPERT_CACHE_WAVE_SPLIT_MS"] = prev
+
+
+def test_wave_split_ms_config_default_matches_module_default():
+    """`ExpertCacheOffloadConfig` cannot import the constant without a circular
+    import, so the two defaults are duplicated. A silent drift would mean the
+    live CLI path and the direct-construction path calibrate differently --
+    which is precisely how this was caught the first time."""
+    from vllm.config.offload import ExpertCacheOffloadConfig
+    from vllm.model_executor.offloader.expert_cache import _DEFAULT_WAVE_SPLIT_MS
+
+    assert ExpertCacheOffloadConfig.wave_split_ms == _DEFAULT_WAVE_SPLIT_MS
+
+
+def test_horizon_tier_split_matches_the_prior_fromiter_implementation():
+    """ROUND 7 P12d: the horizon membership test was inverted from
+    O(candidates) tuple hashing to O(|horizon|) `key_to_slot` lookups. It must
+    produce a bit-identical mask, including for horizon keys that are NOT
+    resident (the common case -- the horizon is mostly predicted FUTURE
+    experts) and horizon keys whose slot is pinned out of the candidate set."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=4, E=4, pool=16)
+    cache.pin_step({keys[0], keys[1]})  # pinned slots leave the candidate set
+    horizon = {
+        keys[2],
+        keys[5],
+        keys[0],          # resident but PINNED -- must not corrupt the mask
+        ("layer.0", 999),  # predicted, never resident -- the common case
+        ("layer.9", 3),    # unknown layer entirely
+    }
+    sl = np.flatnonzero(cache._occ_mask & ~cache._pinned_mask)
+    expected = np.fromiter(
+        (cache.slot_to_key[s] in horizon for s in sl), dtype=bool, count=sl.size
+    )
+
+    mask = cache._horizon_mask
+    touched = []
+    for k in horizon:
+        s = cache.key_to_slot.get(k)
+        if s is not None:
+            mask[s] = True
+            touched.append(s)
+    got = mask[sl]
+    for s in touched:
+        mask[s] = False
+
+    assert np.array_equal(got, expected)
+    assert not cache._horizon_mask.any(), "scratch must be clean after use"
+
+
+def test_pick_victims_fast_with_horizon_leaves_scratch_clean():
+    """The scratch is reused across calls, so a leaked bit would silently
+    protect an unrelated expert on every later eviction."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=4, pool=8)
+    for i, k in enumerate(keys):
+        cache.last_used[k] = float(i)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=100, max_freq=1.0)
+    for horizon in ({keys[0], keys[1]}, set(), {("layer.0", 77)}):
+        cache._pick_victims_fast(2, horizon, ctx, cache.eviction)
+        assert not cache._horizon_mask.any(), f"leaked after horizon={horizon}"
+
+
+# --------------------------------------------------------------------------
+# ROUND 7 P12e: horizon protection off + deferred prediction.
+#
+# Measured motivation: `evictions_of_horizon` is 0 across 8.1M evictions at
+# both capacities, so the protection tier never fires. Dropping it removes the
+# only consumer that forces the prediction to resolve BEFORE `load()`, which
+# lets the predictor's device work be enqueued early and read after the waves.
+# --------------------------------------------------------------------------
+
+
+def test_horizon_protect_off_still_pins_the_current_working_set():
+    """The two 'pins' are different things and only one is droppable. Dropping
+    the predicted-experts tier must NOT weaken the current step's working-set
+    pin, which is a correctness invariant: a load may never evict an expert the
+    running kernel is about to read."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=4, pool=8)
+    for i, k in enumerate(keys):
+        cache.last_used[k] = float(i)  # keys[0] is the LRU victim
+    cache.pin_step({keys[0], keys[1]})
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=100, max_freq=1.0)
+    victims = cache._pick_victims_fast(3, _NO_HORIZON, ctx, cache.eviction)
+    assert keys[0] not in victims and keys[1] not in victims
+    assert len(victims) == 3
+
+
+def test_empty_horizon_takes_the_fast_path_and_matches_the_tiered_result():
+    """`horizon_protect=False` passes a shared empty frozenset, which routes
+    into `_pick_victims_fast`'s round-4b no-horizon branch. Since the horizon
+    tier is measured never to fire, that branch must return exactly what the
+    tiered branch would with a horizon that does not intersect the candidates."""
+    cache, keys = _wire_flat_cache(LRUEviction(), num_layers=2, E=4, pool=8)
+    for i, k in enumerate(keys):
+        cache.last_used[k] = float(i)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=2, tick=100, max_freq=1.0)
+    fast = cache._pick_victims_fast(3, _NO_HORIZON, ctx, cache.eviction)
+    # A horizon of never-resident keys exercises the tiered branch but cannot
+    # protect anything -- the measured real-world case.
+    tiered = cache._pick_victims_fast(
+        3, {("layer.9", 1), ("layer.9", 2)}, ctx, cache.eviction
+    )
+    assert fast == tiered
+
+
+def test_predict_enqueue_default_is_a_noop_and_predict_is_unchanged():
+    """`predict_enqueue` is optional: a predictor that does not override it
+    (e.g. `first_k`) must behave exactly as before, so the deferral is safe to
+    enable for any predictor."""
+    p = DummyFirstKPredictor()
+    assert p.predict_enqueue(3, 4) is None
+    assert p.predict(3, 4) == [0, 1, 2, 3]
+    p.predict_enqueue(3, 4)
+    assert p.predict(3, 4) == [0, 1, 2, 3]
+
+
+def test_offloader_defaults_keep_horizon_protection_on():
+    """The optimization is opt-in: an existing command line must not silently
+    change eviction behaviour."""
+    off = ExpertCacheOffloader(pool_experts=8)
+    assert off.horizon_protect is True
+    assert ExpertCacheOffloader(pool_experts=8, horizon_protect=False).horizon_protect is False
+
+
+def test_topk_slice_equivalence_underpins_the_shared_graph_capture():
+    """ROUND 7 P12f: graphs are captured at one shared `_GRAPH_K` and the
+    result sliced, instead of one graph per requested k. That is only valid
+    because `torch.topk` returns indices ordered by descending value, so
+    slicing a wider top-k reproduces the narrower one EXACTLY. If this ever
+    stopped holding, predictions would silently change."""
+    torch.manual_seed(0)
+    scores = torch.randn(128)
+    wide = torch.topk(scores, 64).indices
+    for k in (1, 8, 24, 31, 64):
+        assert torch.equal(wide[:k], torch.topk(scores, k).indices), f"k={k}"
+
+
+def test_graph_k_shares_one_capture_across_drifting_predict_k():
+    """`predict_k` is auto-sized from a drifting EMA, so a per-k graph key
+    exhausted `_MAX_GRAPHS` and dumped every novel shape onto the eager path
+    (measured: 8.46 ms/pass). All k at or below the shared width must now map
+    to a single capture."""
+    p = HybridExpertPredictor.__new__(HybridExpertPredictor)
+    p._marginal = np.zeros((48, 128), dtype=np.float32)
+    shared = {p._graph_k(k) for k in (16, 20, 24, 25, 31, 48, 64)}
+    assert shared == {64}, shared
+    # Above the shared width a request keeps its own graph rather than
+    # silently returning too few experts.
+    assert p._graph_k(96) == 96

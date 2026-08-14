@@ -105,9 +105,27 @@ class ExpertCacheOffloadConfig:
     any single layer's working set fits. Default 0 means disabled."""
 
     waves: int = Field(default=2)
-    """Fixed wave count per layer-step. 1 = stall (load all misses, then one
-    kernel over hits+misses). 2 = overlap (compute resident hits while misses
-    stream in, then compute misses; the runner sums the two)."""
+    """Wave count per layer-step. 1 = stall (load all misses, then one kernel
+    over hits+misses). 2 = overlap (compute resident hits while misses stream
+    in, then compute misses; the runner sums the two). 0 = adaptive: choose per
+    layer-step by comparing the modelled overlap gain against `wave_split_ms`,
+    so the choice tracks cache pressure as batch size moves."""
+
+    horizon_protect: bool = Field(default=True)
+    """Hold predicted upcoming-layer experts back as a last-resort eviction
+    tier. Measured DEAD on this workload (round 7: 0 horizon-tier evictions out
+    of 8.1M, at both 30% and 50% capacity) -- a load needs 2-3 victims out of
+    ~2900 unpinned candidates, so the tier is never reached. Turning it off
+    also lets the prediction be deferred past both waves, hiding its latency
+    behind compute. Unrelated to the current step's working-set pin, which is a
+    correctness invariant and is always enforced."""
+
+    wave_split_ms: float = Field(default=1.0, ge=0.0)
+    """Modelled cost of splitting one MoE kernel into two, in ms. Only read
+    when `waves=0`. Env override: `VLLM_EXPERT_CACHE_WAVE_SPLIT_MS`. Must stay
+    equal to `expert_cache._DEFAULT_WAVE_SPLIT_MS`, which carries the
+    derivation; importing it here would be circular, so the two are pinned
+    together by `test_wave_split_ms_config_default_matches_module_default`."""
 
     max_transient_experts: int = Field(default=0, ge=0)
     """Deprecated no-op, retained only so existing command lines / scripts do not
@@ -286,9 +304,10 @@ class OffloadConfig:
             self.offload_backend == "expert_cache"
             or self.expert_cache.cache_capacity > 0
         ):
-            if self.expert_cache.waves not in (1, 2):
+            if self.expert_cache.waves not in (0, 1, 2):
                 raise ValueError(
-                    f"expert_cache.waves ({self.expert_cache.waves}) must be 1 or 2"
+                    f"expert_cache.waves ({self.expert_cache.waves}) must be "
+                    "0 (adaptive), 1 or 2"
                 )
 
         # Warn if multiple backends have non-default values

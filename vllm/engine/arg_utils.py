@@ -526,6 +526,8 @@ class EngineArgs:
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
     expert_cache_capacity: int = ExpertCacheOffloadConfig.cache_capacity
     expert_cache_waves: int = ExpertCacheOffloadConfig.waves
+    expert_cache_wave_split_ms: float = ExpertCacheOffloadConfig.wave_split_ms
+    expert_cache_horizon_protect: bool = ExpertCacheOffloadConfig.horizon_protect
     expert_cache_max_transient_experts: int = (
         ExpertCacheOffloadConfig.max_transient_experts
     )
@@ -1285,6 +1287,14 @@ class EngineArgs:
         offload_group.add_argument(
             "--expert-cache-waves",
             **expert_cache_kwargs["waves"],
+        )
+        offload_group.add_argument(
+            "--expert-cache-wave-split-ms",
+            **expert_cache_kwargs["wave_split_ms"],
+        )
+        offload_group.add_argument(
+            "--expert-cache-horizon-protect",
+            **expert_cache_kwargs["horizon_protect"],
         )
         offload_group.add_argument(
             "--expert-cache-max-transient-experts",
@@ -2478,6 +2488,8 @@ class EngineArgs:
             expert_cache=ExpertCacheOffloadConfig(
                 cache_capacity=self.expert_cache_capacity,
                 waves=self.expert_cache_waves,
+                wave_split_ms=self.expert_cache_wave_split_ms,
+                horizon_protect=self.expert_cache_horizon_protect,
                 max_transient_experts=self.expert_cache_max_transient_experts,
                 predict_k=self.expert_cache_predict_k,
                 prefetch_horizon=self.expert_cache_prefetch_horizon,
