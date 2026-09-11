@@ -220,6 +220,17 @@ class Worker(WorkerBase):
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+            # MTP expert-prediction study debugging aid: on this host,
+            # NCCL_SOCKET_IFNAME/NCCL_DEBUG exported before `vllm serve` do
+            # not reach this Worker process (confirmed via /proc/<pid>/environ
+            # -- present in the top-level APIServer process, absent here;
+            # root cause in vLLM's multiproc spawn path not yet isolated).
+            # Set them directly in this process so NCCL's bootstrap doesn't
+            # pick a routable-but-unreachable interface (eno33/docker0/
+            # virbr0 are all present alongside lo on this host) and so
+            # NCCL's own diagnostics are visible in the server log.
+            os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+            os.environ.setdefault("NCCL_DEBUG", "INFO")
             parallel_config = self.parallel_config
             if (
                 parallel_config.distributed_executor_backend
@@ -543,6 +554,9 @@ class Worker(WorkerBase):
 
         if self.vllm_config.observability_config.enable_temporal_expert_logging:
             self.model_runner.init_moe_profiler()
+
+        if self.vllm_config.observability_config.enable_mtp_expert_trace:
+            self.model_runner.init_mtp_trace_capturer()
 
         if (
             self.vllm_config.observability_config.enable_moe_profiling

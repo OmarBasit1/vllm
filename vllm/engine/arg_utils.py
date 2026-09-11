@@ -574,6 +574,15 @@ class EngineArgs:
         ObservabilityConfig.enable_temporal_expert_logging
     )
     temporal_expert_log_dir: str = ObservabilityConfig.temporal_expert_log_dir
+    enable_mtp_expert_trace: bool = ObservabilityConfig.enable_mtp_expert_trace
+    mtp_expert_trace_dir: str = ObservabilityConfig.mtp_expert_trace_dir
+    mtp_trace_gate_input_mode: str = ObservabilityConfig.mtp_trace_gate_input_mode
+    mtp_trace_gate_input_every_n: int = (
+        ObservabilityConfig.mtp_trace_gate_input_every_n
+    )
+    mtp_trace_prob_mode: str = ObservabilityConfig.mtp_trace_prob_mode
+    mtp_trace_prob_top_m: int = ObservabilityConfig.mtp_trace_prob_top_m
+    mtp_trace_max_bytes: int = ObservabilityConfig.mtp_trace_max_bytes
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
@@ -1241,6 +1250,34 @@ class EngineArgs:
         observability_group.add_argument(
             "--temporal-expert-log-dir",
             **observability_kwargs["temporal_expert_log_dir"],
+        )
+        observability_group.add_argument(
+            "--enable-mtp-expert-trace",
+            **observability_kwargs["enable_mtp_expert_trace"],
+        )
+        observability_group.add_argument(
+            "--mtp-expert-trace-dir",
+            **observability_kwargs["mtp_expert_trace_dir"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-gate-input-mode",
+            **observability_kwargs["mtp_trace_gate_input_mode"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-gate-input-every-n",
+            **observability_kwargs["mtp_trace_gate_input_every_n"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-prob-mode",
+            **observability_kwargs["mtp_trace_prob_mode"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-prob-top-m",
+            **observability_kwargs["mtp_trace_prob_top_m"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-max-bytes",
+            **observability_kwargs["mtp_trace_max_bytes"],
         )
 
         # Scheduler arguments
@@ -1995,6 +2032,13 @@ class EngineArgs:
             moe_profiling_log_dir=self.moe_profiling_log_dir,
             enable_temporal_expert_logging=self.enable_temporal_expert_logging,
             temporal_expert_log_dir=self.temporal_expert_log_dir,
+            enable_mtp_expert_trace=self.enable_mtp_expert_trace,
+            mtp_expert_trace_dir=self.mtp_expert_trace_dir,
+            mtp_trace_gate_input_mode=self.mtp_trace_gate_input_mode,
+            mtp_trace_gate_input_every_n=self.mtp_trace_gate_input_every_n,
+            mtp_trace_prob_mode=self.mtp_trace_prob_mode,
+            mtp_trace_prob_top_m=self.mtp_trace_prob_top_m,
+            mtp_trace_max_bytes=self.mtp_trace_max_bytes,
         )
 
         # Compilation config overrides

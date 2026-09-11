@@ -54,6 +54,11 @@ from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.moe_profiler import MoEProfiler
+from vllm.model_executor.layers.fused_moe.mtp_trace_logger import (
+    MTPTraceCapturer,
+    MTPTraceConfig,
+    build_iteration_meta,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
@@ -437,6 +442,20 @@ class GPUModelRunner(
         # Set to True after init_moe_profiler() completes.
         self.moe_profiling_initialized = False
         self.moe_profiler: MoEProfiler | None = None
+
+        # Set to True after init_mtp_trace_capturer() completes.
+        self.mtp_trace_initialized = False
+        self.mtp_trace_capturer: MTPTraceCapturer | None = None
+        self._mtp_trace_iter_no = 0
+        # Snapshot of num_computed_tokens_cpu taken right after _prepare_inputs(),
+        # before the EAGLE/MTP drafter's proposal runs. See the comment where
+        # this is populated (execute_model) and _finish_mtp_trace_iteration.
+        self._mtp_trace_computed_before: dict[str, int] = {}
+        # Populated by init_mtp_trace_capturer(); referenced by
+        # _bind_moe_capture_hooks() even when called earlier (from
+        # init_routed_experts_capturer()/init_moe_profiler()), before
+        # init_mtp_trace_capturer() has run.
+        self._mtp_drafter_module_ids: set[int] = set()
         self.max_model_len = model_config.max_model_len
 
         # Always set to false after the first forward pass
@@ -3462,6 +3481,16 @@ class GPUModelRunner(
             scheduler_output.num_scheduled_tokens,
         )
 
+        if self.mtp_trace_initialized and self.mtp_trace_capturer is not None:
+            self._finish_mtp_trace_iteration(
+                scheduler_output=scheduler_output,
+                req_ids_output_copy=req_ids_output_copy,
+                req_id_to_index_output_copy=req_id_to_index_output_copy,
+                valid_sampled_token_ids=(
+                    valid_sampled_token_ids if not self.use_async_scheduling else None
+                ),
+            )
+
         return (
             num_nans_in_logits,
             logprobs_lists,
@@ -3471,6 +3500,126 @@ class GPUModelRunner(
             req_id_to_index_output_copy,
             invalid_req_indices,
         )
+
+    def _finish_mtp_trace_iteration(
+        self,
+        scheduler_output: "SchedulerOutput",
+        req_ids_output_copy: list[str],
+        req_id_to_index_output_copy: dict[str, int],
+        valid_sampled_token_ids: list[list[int]] | None,
+    ) -> None:
+        """Assemble per-iteration metadata and hand the iteration off to the
+        MTP trace capturer.
+
+        REQUIRES `--no-async-scheduling`. This is not just a best-effort
+        degradation (missing `valid_sampled_token_ids`): confirmed via a live
+        crash, async scheduling pipelines `execute_model()` for iteration N+1
+        ahead of `_bookkeeping_sync()` for iteration N, so
+        `MTPTraceCapturer.begin_iteration()` for N+1 can run while the
+        target-model forward for N is still calling `capture_target()` for
+        later layers. Since `begin_iteration()` replaces the single shared
+        `self._state`, this silently mixes tokens from two different
+        iterations/batch sizes into what looks like one iteration's target
+        block, which then fails in `_build_record()`'s `torch.stack` with a
+        per-layer token-count mismatch. `serve.sh` passes
+        `--no-async-scheduling` whenever tracing is enabled for exactly this
+        reason.
+
+        A SEPARATE overlap source (session 4, not async-scheduling-related):
+        `execute_model()` has two early-return paths (`ec_transfer` and
+        `total_num_scheduled_tokens == 0`) that skip `sample_tokens()`/
+        `_bookkeeping_sync()`/`end_iteration()` entirely. `begin_iteration()`
+        used to be called unconditionally at the very top of
+        `execute_model()`, before those returns -- so a genuinely empty
+        scheduling tick (confirmed live: `total_num_scheduled_tokens=0`,
+        which happens routinely at request boundaries, e.g. right after one
+        request finishes and before the next is admitted) would open a
+        `_state` that never got closed, tripping this exact guard on the
+        *next* real iteration. Fixed by moving the `begin_iteration()` call
+        in `execute_model()` to after both early-return paths, so begin/end
+        calls are 1:1 again regardless of async scheduling.
+
+        `self.input_batch.num_computed_tokens_cpu[req_index]` holds the token
+        count computed *before* this iteration's forward (the starting
+        position for its newly scheduled tokens) -- confirmed empirically via
+        a live trace: the opposite assumption (computed *through* this
+        iteration) produced negative positions and, because a negative start
+        index in a numpy slice wraps instead of erroring, silently empty
+        token_ids/positions arrays for iteration 0. `computed_after` is
+        therefore derived as `computed_before + count`, not read directly.
+
+        RESOLVED ISSUE (was "known remaining issue"): with
+        `num_speculative_tokens=K > 1`, reading
+        `num_computed_tokens_cpu[row]` live at this point (after
+        `_bookkeeping_sync` has started) used to read `K - 1` instead of the
+        true value for a request's first-ever captured iteration -- e.g.
+        `computed_before=3` for an 18-token prompt at K=4, `computed_before=0`
+        at K=1. Root-caused via bisection with temporary debug logging at
+        four points (scheduler admission, post-add_request, post-
+        `_prepare_inputs`, end of `execute_model`): `sample_tokens()` calls
+        the EAGLE/MTP drafter's `propose_draft_token_ids()` (its padded-batch
+        proposal path, used because `use_eagle()` is true for `mtp`/
+        `qwen3_5_mtp`) *before* `_bookkeeping_sync()`. That proposal loop runs
+        the drafter's forward K times (chained, since one MTP layer is reused
+        K times per the "will run multiple times of forward on same MTP
+        layer" warning), and for K > 1 it transiently advances the *shared*
+        `input_batch.num_computed_tokens_cpu` row by K - 1 as part of its own
+        internal position bookkeeping (the drafter and target share this
+        state -- the same sharing that caused the drafter/target MoE-layer
+        collision, Bug A above). For a request's first-ever iteration this
+        stray advance is never corrected before we read it; for later
+        iterations it's invisible because `_update_states()` unconditionally
+        overwrites `num_computed_tokens_cpu[row]` from the scheduler's
+        authoritative value for continuing requests, silently self-healing it
+        before the *next* iteration's read. Fixed by snapshotting
+        `num_computed_tokens_cpu` into `self._mtp_trace_computed_before` right
+        after `_prepare_inputs()` returns in `execute_model()` -- confirmed by
+        debug logging to always be correct (0 for new admits, the correct
+        cumulative value for continuing requests) -- and reading from that
+        snapshot here instead of re-reading the live (possibly-corrupted-by-
+        drafter) array.
+        """
+        req_ids = [r for r in req_ids_output_copy if r]
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
+
+        num_computed_before: dict[str, int] = {}
+        token_ids_parts: list[np.ndarray] = []
+        positions_parts: list[np.ndarray] = []
+        req_index_parts: list[np.ndarray] = []
+        for req_idx, req_id in enumerate(req_ids):
+            count = num_scheduled_tokens.get(req_id, 0)
+            if count == 0:
+                continue
+            row = req_id_to_index_output_copy[req_id]
+            computed_before = self._mtp_trace_computed_before.get(req_id)
+            if computed_before is None:
+                # Should not happen (every scheduled req_id gets a snapshot
+                # entry in execute_model), but fall back rather than crash.
+                computed_before = int(self.input_batch.num_computed_tokens_cpu[row])
+            computed_after = computed_before + count
+            num_computed_before[req_id] = computed_before
+            token_ids_parts.append(
+                self.input_batch.token_ids_cpu[row, computed_before:computed_after]
+            )
+            positions_parts.append(np.arange(computed_before, computed_after))
+            req_index_parts.append(np.full(count, req_idx, dtype=np.int32))
+
+        if not token_ids_parts:
+            self.mtp_trace_capturer.end_iteration(meta={})
+            return
+
+        meta = build_iteration_meta(
+            req_ids=req_ids,
+            num_scheduled_tokens=num_scheduled_tokens,
+            num_computed_before=num_computed_before,
+            spec_decode_tokens=spec_decode_tokens,
+            sampled_token_ids=valid_sampled_token_ids,
+            token_ids=np.concatenate(token_ids_parts),
+            token_positions=np.concatenate(positions_parts),
+            token_req_index=np.concatenate(req_index_parts),
+        )
+        self.mtp_trace_capturer.end_iteration(meta)
 
     @contextmanager
     def synchronize_input_prep(self):
@@ -3842,6 +3991,29 @@ class GPUModelRunner(
                     return EMPTY_MODEL_RUNNER_OUTPUT
                 return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
 
+            if self.mtp_trace_initialized and self.mtp_trace_capturer is not None:
+                # Placed here (after both early-return paths above -- the
+                # ec_transfer encoder-only return and the zero-scheduled-
+                # tokens return) rather than at the top of execute_model().
+                # Both of those returns skip sample_tokens()/
+                # _bookkeeping_sync() entirely, so calling begin_iteration()
+                # before them left a dangling open _state whenever the
+                # engine issued a no-work tick -- which happens routinely at
+                # request boundaries (confirmed live: a genuinely empty
+                # scheduler_output, total_num_scheduled_tokens=0, between one
+                # request finishing and the next one being admitted). The
+                # next real iteration's begin_iteration() would then find
+                # that stale state still open and drop it (the "iterations
+                # are overlapping" guard log). This was mistaken for an
+                # async-scheduling-only race in session 3; it isn't -- it
+                # reproduces under --no-async-scheduling too, and is really
+                # just begin_iteration() being called for iterations that
+                # were never going to reach end_iteration(). Moving the call
+                # to here, past both no-op returns, makes begin/end
+                # iteration calls 1:1 again.
+                self.mtp_trace_capturer.begin_iteration(self._mtp_trace_iter_no)
+                self._mtp_trace_iter_no += 1
+
             if self.cache_config.kv_sharing_fast_prefill:
                 assert not self.num_prompt_logprobs, (
                     "--kv-sharing-fast-prefill produces incorrect "
@@ -3869,6 +4041,30 @@ class GPUModelRunner(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+
+            if self.mtp_trace_initialized and self.mtp_trace_capturer is not None:
+                # Snapshot num_computed_tokens_cpu here, before the EAGLE/MTP
+                # drafter's padded-batch proposal runs (sample_tokens() calls
+                # propose_draft_token_ids() before _bookkeeping_sync() for
+                # this path -- see _finish_mtp_trace_iteration's docstring).
+                # That proposal loop, for num_speculative_tokens=K > 1,
+                # transiently advances the *shared* num_computed_tokens_cpu
+                # row by K-1 as part of its own chained-forward bookkeeping.
+                # For a request's first-ever iteration this stray advance is
+                # never corrected (continuing iterations get an unconditional
+                # authoritative overwrite from the scheduler in
+                # _update_states(), which self-heals it), so reading the
+                # value post-hoc at bookkeeping time is unsafe. Reading it
+                # here instead is always correct.
+                self._mtp_trace_computed_before = {
+                    req_id: int(
+                        self.input_batch.num_computed_tokens_cpu[
+                            self.input_batch.req_id_to_index[req_id]
+                        ]
+                    )
+                    for req_id in self.input_batch.req_ids
+                    if req_id
+                }
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)
@@ -4417,6 +4613,8 @@ class GPUModelRunner(
     def shutdown(self) -> None:
         if self.moe_profiler is not None:
             self.moe_profiler.close()
+        if self.mtp_trace_capturer is not None:
+            self.mtp_trace_capturer.close()
 
     def _pp_broadcast_prev_sampled_token_ids(
         self, sampled_token_ids: torch.Tensor
@@ -6989,6 +7187,81 @@ class GPUModelRunner(
             self.observability_config.temporal_expert_log_dir,
         )
 
+    def init_mtp_trace_capturer(self) -> None:
+        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+        from vllm.model_executor.layers.fused_moe.router.base_router import (
+            BaseRouter,
+        )
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        self.mtp_trace_capturer = None
+        self.mtp_trace_initialized = False
+        # Modules belonging to the MTP drafter that must be excluded from
+        # target-layer discovery below. The drafter's own FusedMoE modules
+        # live in the SAME static_forward_context dict as the target model's
+        # (confirmed live: EagleProposer does not get a fully independent
+        # compilation_config for MTP methods here), so a naive walk over
+        # that dict cannot tell target and drafter layers apart by presence
+        # alone -- only object identity is reliable.
+        self._mtp_drafter_module_ids: set[int] = set()
+
+        if not self.observability_config.enable_mtp_expert_trace:
+            return
+        if not self.model_config.is_moe:
+            return
+
+        obs = self.observability_config
+        cfg = MTPTraceConfig(
+            out_dir=obs.mtp_expert_trace_dir,
+            gate_input_mode=obs.mtp_trace_gate_input_mode,
+            gate_input_every_n=obs.mtp_trace_gate_input_every_n,
+            prob_mode=obs.mtp_trace_prob_mode,
+            prob_top_m=obs.mtp_trace_prob_top_m,
+            max_bytes=obs.mtp_trace_max_bytes,
+        )
+        capturer = MTPTraceCapturer(
+            cfg=cfg,
+            num_experts=int(self.model_config.get_num_experts()),
+            hidden_size=int(self.model_config.get_hidden_size()),
+            tp_rank=get_tp_group().rank_in_group,
+        )
+
+        drafter_model: torch.nn.Module | None = None
+        if self.speculative_config is not None and hasattr(self, "drafter"):
+            candidate = getattr(self.drafter, "model", None)
+            if isinstance(candidate, torch.nn.Module):
+                drafter_model = candidate
+                for _name, module in drafter_model.named_modules():
+                    if isinstance(module, FusedMoE) and isinstance(
+                        module.router, BaseRouter
+                    ):
+                        self._mtp_drafter_module_ids.add(id(module))
+
+        target_moes: list[tuple[int, str]] = []
+        for module in self.compilation_config.static_forward_context.values():
+            if not (
+                isinstance(module, FusedMoE) and isinstance(module.router, BaseRouter)
+            ):
+                continue
+            if id(module) in self._mtp_drafter_module_ids:
+                continue
+            target_moes.append(
+                (extract_layer_index(module.layer_name), module.layer_name)
+            )
+        target_moes.sort(key=lambda item: item[0])
+        capturer.configure_target_layers([name for _, name in target_moes])
+
+        if drafter_model is not None:
+            capturer.bind_drafter(drafter_model)
+
+        self.mtp_trace_capturer = capturer
+        self.mtp_trace_initialized = True
+        self._bind_moe_capture_hooks()
+        logger.info(
+            "MTP expert trace enabled; writing chunked traces to %s",
+            obs.mtp_expert_trace_dir,
+        )
+
     def _bind_moe_capture_hooks(self) -> None:
         from vllm.model_executor.layers.fused_moe.layer import FusedMoE
         from vllm.model_executor.layers.fused_moe.router.base_router import (
@@ -6997,12 +7270,22 @@ class GPUModelRunner(
 
         capturer = self.routed_experts_capturer
         profiler = self.moe_profiler
+        mtp_capturer = self.mtp_trace_capturer
 
         for module in self.compilation_config.static_forward_context.values():
             if isinstance(module, FusedMoE) and isinstance(module.router, BaseRouter):
-                layer_id = module.layer_id
+                if id(module) in self._mtp_drafter_module_ids:
+                    # This module belongs to the MTP drafter, not the target
+                    # model, even though it lives in the same
+                    # static_forward_context dict. Its router capture_fn is
+                    # owned by MTPTraceCapturer.bind_drafter() -- touching it
+                    # here (even to clear it) would clobber that binding.
+                    continue
 
-                if capturer is None and profiler is None:
+                layer_id = module.layer_id
+                layer_name = module.layer_name
+
+                if capturer is None and profiler is None and mtp_capturer is None:
                     module.router.set_capture_fn(None)
                     continue
 
@@ -7012,13 +7295,23 @@ class GPUModelRunner(
                     hidden_states: torch.Tensor,
                     expert_probabilities: torch.Tensor | None,
                     _layer_id=layer_id,
+                    _layer_name=layer_name,
                     _module=module,
                     _capturer=capturer,
                     _profiler=profiler,
+                    _mtp_capturer=mtp_capturer,
                 ):
                     if _capturer is not None:
                         _capturer.capture(
                             _layer_id,
+                            topk_ids,
+                            topk_weights,
+                            hidden_states,
+                            expert_probabilities,
+                        )
+                    if _mtp_capturer is not None:
+                        _mtp_capturer.capture_target(
+                            _layer_name,
                             topk_ids,
                             topk_weights,
                             hidden_states,

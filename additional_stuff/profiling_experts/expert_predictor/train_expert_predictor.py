@@ -67,12 +67,13 @@ def make_loaders(
     data_dir: str,
     batch_size: int,
     num_workers: int = 2,
-) -> tuple[DataLoader, DataLoader, DataLoader, int]:
-    """Return (train_dl, val_dl, test_dl, input_dim)."""
+) -> tuple[DataLoader, DataLoader, DataLoader, int, int]:
+    """Return (train_dl, val_dl, test_dl, input_dim, num_experts)."""
     train_ds = ExpertProbDataset(layer, combo, "train", data_dir)
     val_ds = ExpertProbDataset(layer, combo, "val", data_dir, missing_ok=True)
     test_ds = ExpertProbDataset(layer, combo, "test", data_dir, missing_ok=True)
     input_dim = train_ds.input_dim
+    num_experts = train_ds.num_experts
 
     def _dl(ds, shuffle):
         return DataLoader(
@@ -84,10 +85,12 @@ def make_loaders(
             drop_last=False,
         )
 
-    return _dl(train_ds, True), _dl(val_ds, False), _dl(test_ds, False), input_dim
+    return _dl(train_ds, True), _dl(val_ds, False), _dl(test_ds, False), input_dim, num_experts
 
 
-def evaluate(model: ExpertPredictorMLP, loader: DataLoader, device: torch.device) -> dict:
+def evaluate(
+    model: ExpertPredictorMLP, loader: DataLoader, device: torch.device, topk: int = 4
+) -> dict:
     model.eval()
     total_kl = 0.0
     total_ov = 0.0
@@ -99,8 +102,8 @@ def evaluate(model: ExpertPredictorMLP, loader: DataLoader, device: torch.device
             logits = model(x)
             total_kl += kl_loss(logits, y).item()
             probs = F.softmax(logits, dim=-1)
-            total_ov += topk_overlap(probs, y).item()
-            total_iou += topk_iou(probs, y).item()
+            total_ov += topk_overlap(probs, y, k=topk).item()
+            total_iou += topk_iou(probs, y, k=topk).item()
             n_batches += 1
     if n_batches == 0:
         return {"kl": float("nan"), "overlap": float("nan"), "iou": float("nan")}
@@ -125,11 +128,14 @@ def train_model(
     patience: int = EARLY_STOP_PATIENCE,
     ckpt_path: Path | None = None,
     verbose: bool = True,
+    topk: int = 4,
 ) -> dict[str, Any]:
     """Train and return best val metrics + epoch log."""
-    train_dl, val_dl, _, input_dim = make_loaders(layer, combo, data_dir, batch_size)
+    train_dl, val_dl, _, input_dim, num_experts = make_loaders(
+        layer, combo, data_dir, batch_size
+    )
 
-    model = ExpertPredictorMLP(input_dim, h1, h2, NUM_EXPERTS, dropout).to(device)
+    model = ExpertPredictorMLP(input_dim, h1, h2, num_experts, dropout).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scheduler = CosineAnnealingLR(optimizer, T_max=max_epochs)
 
@@ -153,7 +159,7 @@ def train_model(
 
         train_kl = epoch_loss / max(len(train_dl), 1)
         if len(val_dl.dataset) > 0:
-            val_metrics = evaluate(model, val_dl, device)
+            val_metrics = evaluate(model, val_dl, device, topk=topk)
             val_kl = val_metrics["kl"]
         else:
             val_metrics = {"kl": train_kl, "overlap": float("nan"), "iou": float("nan")}
@@ -190,7 +196,7 @@ def train_model(
                 "h1": h1,
                 "h2": h2,
                 "dropout": dropout,
-                "num_experts": NUM_EXPERTS,
+                "num_experts": num_experts,
                 "layer": layer,
                 "combo": combo,
                 "best_epoch": best_epoch,
@@ -363,6 +369,7 @@ def run_one(args: argparse.Namespace, layer: int, combo: tuple[int, ...]) -> Non
         patience=EARLY_STOP_PATIENCE,
         ckpt_path=ckpt_path,
         verbose=True,
+        topk=args.topk,
     )
     elapsed = time.time() - t0
 
@@ -401,6 +408,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--topk", type=int, default=4, help="k for the overlap/IoU progress metrics")
     return ap.parse_args()
 
 

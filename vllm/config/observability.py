@@ -98,6 +98,45 @@ class ObservabilityConfig:
     temporal_expert_log_dir: str = "./vllm_temporal_expert_logs"
     """Directory used by workers to store temporal expert logs."""
 
+    enable_mtp_expert_trace: bool = False
+    """Enable speculative-decoding-aware MoE expert tracing for the MTP
+    future-expert-prediction study.
+
+    Unlike `enable_temporal_expert_logging`, this records one entry per
+    engine iteration for every request in the batch, distinguishes prefill,
+    bonus, and MTP draft tokens (including rejected drafts), and separately
+    captures the MTP drafter's own routing and hidden states. Only rank 0
+    writes. Requires `--enforce-eager`.
+    """
+
+    mtp_expert_trace_dir: str = "./vllm_mtp_expert_traces"
+    """Directory used by rank 0 to store MTP expert trace chunks."""
+
+    mtp_trace_gate_input_mode: Literal["none", "all", "every_n", "first_last"] = (
+        "every_n"
+    )
+    """Which target-layer MoE gate inputs (post-norm hidden states) to keep
+    in the MTP expert trace. `every_n` keeps every
+    `mtp_trace_gate_input_every_n`-th layer; `first_last` keeps only layer 0
+    and the last layer."""
+
+    mtp_trace_gate_input_every_n: int = 4
+    """Layer stride used when `mtp_trace_gate_input_mode=every_n`."""
+
+    mtp_trace_prob_mode: Literal["none", "topm", "full"] = "topm"
+    """How much of the per-layer expert probability map to keep in the MTP
+    expert trace. `topm` keeps only the `mtp_trace_prob_top_m` largest
+    probabilities per token/layer (values only); `full` keeps the entire
+    probability vector."""
+
+    mtp_trace_prob_top_m: int = 32
+    """Number of top probabilities kept per token/layer when
+    `mtp_trace_prob_mode=topm`."""
+
+    mtp_trace_max_bytes: int = 0
+    """Hard cap on bytes written by the MTP expert trace writer; tracing
+    self-disables once reached. 0 disables the cap."""
+
     @cached_property
     def collect_model_forward_time(self) -> bool:
         """Whether to collect model forward time for the request."""
