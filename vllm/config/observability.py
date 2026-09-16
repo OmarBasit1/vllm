@@ -123,10 +123,13 @@ class ObservabilityConfig:
     mtp_trace_gate_input_every_n: int = 4
     """Layer stride used when `mtp_trace_gate_input_mode=every_n`."""
 
-    mtp_trace_prob_mode: Literal["none", "topm", "full"] = "topm"
+    mtp_trace_prob_mode: Literal["none", "topm", "topm_ids", "full"] = "topm"
     """How much of the per-layer expert probability map to keep in the MTP
     expert trace. `topm` keeps only the `mtp_trace_prob_top_m` largest
-    probabilities per token/layer (values only); `full` keeps the entire
+    probabilities per token/layer (values only); `topm_ids` additionally
+    keeps the expert id each of those probabilities belongs to (as `uint8`,
+    since there are <=256 experts), so ranks beyond the top-8 (which
+    `topk_ids` already identifies) are placeable; `full` keeps the entire
     probability vector."""
 
     mtp_trace_prob_top_m: int = 32

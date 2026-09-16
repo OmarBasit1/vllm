@@ -3451,6 +3451,35 @@ class GPUModelRunner(
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
+
+        # MTP tracing: snapshot each scheduled request's token-id window
+        # BEFORE the loop below writes the rejection sampler's output over it.
+        # `token_ids_cpu[row, computed_before:computed_after]` spans the whole
+        # verified chunk (previous bonus token + the K drafts), but the write
+        # below puts accepted-tokens+bonus at `num_tokens_no_spec` onward,
+        # which overlaps the draft positions. Reading the window afterwards
+        # (as _finish_mtp_trace_iteration used to) therefore reports the
+        # *committed* tokens on rejected draft rows instead of what was
+        # actually drafted -- measured wrong on 51-73% of chunks. The drafts
+        # themselves are still recoverable from `req_draft_token_ids`; this
+        # only fixes the per-row `token_ids` array.
+        mtp_trace_token_ids: dict[str, np.ndarray] | None = None
+        if self.mtp_trace_initialized and self.mtp_trace_capturer is not None:
+            mtp_trace_token_ids = {}
+            for req_id in req_ids_output_copy:
+                if not req_id:
+                    continue
+                count = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                if count == 0:
+                    continue
+                row = req_id_to_index_output_copy[req_id]
+                computed_before = self._mtp_trace_computed_before.get(req_id)
+                if computed_before is None:
+                    computed_before = int(self.input_batch.num_computed_tokens_cpu[row])
+                mtp_trace_token_ids[req_id] = self.input_batch.token_ids_cpu[
+                    row, computed_before : computed_before + count
+                ].copy()
+
         for req_idx in range(num_sampled_tokens):
             if self.use_async_scheduling:
                 sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
@@ -3492,6 +3521,7 @@ class GPUModelRunner(
                 valid_sampled_token_ids=(
                     valid_sampled_token_ids if not self.use_async_scheduling else None
                 ),
+                pre_sample_token_ids=mtp_trace_token_ids,
             )
 
         return (
@@ -3510,6 +3540,7 @@ class GPUModelRunner(
         req_ids_output_copy: list[str],
         req_id_to_index_output_copy: dict[str, int],
         valid_sampled_token_ids: list[list[int]] | None,
+        pre_sample_token_ids: dict[str, np.ndarray] | None = None,
     ) -> None:
         """Assemble per-iteration metadata and hand the iteration off to the
         MTP trace capturer.
@@ -3602,9 +3633,15 @@ class GPUModelRunner(
                 computed_before = int(self.input_batch.num_computed_tokens_cpu[row])
             computed_after = computed_before + count
             num_computed_before[req_id] = computed_before
-            token_ids_parts.append(
-                self.input_batch.token_ids_cpu[row, computed_before:computed_after]
-            )
+            # Prefer the pre-rejection-sampling snapshot; the live array has
+            # the committed tokens written over the draft rows by now.
+            snap = pre_sample_token_ids.get(req_id) if pre_sample_token_ids else None
+            if snap is not None and len(snap) == count:
+                token_ids_parts.append(snap)
+            else:
+                token_ids_parts.append(
+                    self.input_batch.token_ids_cpu[row, computed_before:computed_after]
+                )
             positions_parts.append(np.arange(computed_before, computed_after))
             req_index_parts.append(np.full(count, req_idx, dtype=np.int32))
 

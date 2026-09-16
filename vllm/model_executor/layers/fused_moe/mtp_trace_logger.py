@@ -47,7 +47,7 @@ ROLE_DECODE = 1  # the always-correct token carried into this iteration
 ROLE_DRAFT_BASE = 2  # ROLE_DRAFT_BASE + j == j-th MTP draft token
 
 GATE_INPUT_MODES = ("none", "all", "every_n", "first_last")
-PROB_MODES = ("none", "topm", "full")
+PROB_MODES = ("none", "topm", "topm_ids", "full")
 
 TRACE_FORMAT_VERSION = 1
 
@@ -240,6 +240,7 @@ class _DraftStep:
     topk_ids: torch.Tensor | None = None
     topk_weights: torch.Tensor | None = None
     probs: torch.Tensor | None = None
+    prob_ids: torch.Tensor | None = None
     gate_input: torch.Tensor | None = None
 
 
@@ -328,10 +329,12 @@ class MTPTraceCapturer:
         gate_input = None
         if layer_index in self._gate_input_layers:
             gate_input = hidden_states.detach().to(torch.float16)
+        probs, prob_ids = self._reduce_probs(expert_probabilities)
         state.target[layer_name] = (
             topk_ids.detach(),
             topk_weights.detach() if topk_weights is not None else None,
-            self._reduce_probs(expert_probabilities),
+            probs,
+            prob_ids,
             gate_input,
         )
 
@@ -406,7 +409,7 @@ class MTPTraceCapturer:
             step.topk_weights = (
                 topk_weights.detach() if topk_weights is not None else None
             )
-            step.probs = self._reduce_probs(expert_probabilities)
+            step.probs, step.prob_ids = self._reduce_probs(expert_probabilities)
             if self.cfg.gate_input_mode != "none":
                 step.gate_input = hidden_states.detach().to(torch.float16)
 
@@ -415,18 +418,30 @@ class MTPTraceCapturer:
     def _target_layer_index(self, layer_name: str) -> int:
         return self._target_layer_names.index(layer_name)
 
-    def _reduce_probs(self, probs: torch.Tensor | None) -> torch.Tensor | None:
-        """Apply the configured probability-retention mode."""
+    def _reduce_probs(
+        self, probs: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Apply the configured probability-retention mode.
+
+        Returns ``(values, ids)``. ``ids`` is only populated for
+        ``prob_mode="topm_ids"`` -- every other mode returns ``None`` there,
+        matching the pre-existing on-disk shape for old readers.
+        """
         if probs is None or self.cfg.prob_mode == "none":
-            return None
+            return None, None
         detached = probs.detach()
         if self.cfg.prob_mode == "full":
-            return detached.to(torch.float16)
-        # "topm": keep the m largest probabilities (values only -- the IDs are
-        # recoverable from topk_ids for the first k, and the tail mass is what
-        # matters for near-miss analysis).
+            return detached.to(torch.float16), None
+        # "topm"/"topm_ids": keep the m largest probabilities. Plain "topm"
+        # keeps values only -- the IDs are recoverable from topk_ids for the
+        # first k, and the tail mass is what matters for near-miss analysis.
+        # "topm_ids" additionally keeps which expert each rank belongs to,
+        # since ranks 9..m are otherwise anonymous. Expert ids are <256, so
+        # uint8 is exactly wide enough (32 bytes/layer/token for m=32).
         m = min(self.cfg.prob_top_m, detached.shape[-1])
-        return detached.topk(m, dim=-1).values.to(torch.float16)
+        top = detached.topk(m, dim=-1)
+        ids = top.indices.to(torch.uint8) if self.cfg.prob_mode == "topm_ids" else None
+        return top.values.to(torch.float16), ids
 
     # ------------------------------------------------------------------
     # drafter hooks
@@ -526,16 +541,17 @@ class MTPTraceCapturer:
         topk_ids = _stack(0)
         topk_weights = _stack(1)
         probs = _stack(2)
+        prob_ids = _stack(3)
 
         # Gate inputs are only kept for a subset of layers, so they are stacked
         # separately along with the layer indices they belong to.
         gate_layers = [
-            i for i, name in enumerate(layer_names) if state.target[name][3] is not None
+            i for i, name in enumerate(layer_names) if state.target[name][4] is not None
         ]
         gate_input = None
         if gate_layers:
             gate_input = torch.stack(
-                [state.target[layer_names[i]][3] for i in gate_layers], dim=1
+                [state.target[layer_names[i]][4] for i in gate_layers], dim=1
             )
 
         def _np(tensor: torch.Tensor | None, dtype=None) -> np.ndarray | None:
@@ -551,6 +567,7 @@ class MTPTraceCapturer:
             "topk_ids": _pack(_np(topk_ids, torch.int16)),
             "topk_weights": _pack(_np(topk_weights, torch.float16)),
             "probs": _pack(_np(probs)),
+            "prob_ids": _pack(_np(prob_ids, torch.uint8)),
             "gate_input_layers": _pack(np.asarray(gate_layers, dtype=np.int32)),
             "gate_input": _pack(_np(gate_input)),
         }
@@ -566,6 +583,7 @@ class MTPTraceCapturer:
                     "topk_ids": _pack(_np(step.topk_ids, torch.int16)),
                     "topk_weights": _pack(_np(step.topk_weights, torch.float16)),
                     "probs": _pack(_np(step.probs)),
+                    "prob_ids": _pack(_np(step.prob_ids, torch.uint8)),
                     "gate_input": _pack(_np(step.gate_input)),
                 }
             )
