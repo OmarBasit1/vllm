@@ -194,6 +194,15 @@ class SpeculativeConfig:
     positions equals this value. Only used when rejection_sample_method
     is 'synthetic'. Must be in [0, 1]."""
 
+    force_zero_accept: bool = False
+    """If True, force the rejection sampler to reject every drafted token
+    unconditionally, so exactly one token (the target model's own greedy
+    argmax from the real committed prefix) is emitted per iteration. The
+    drafter still runs its full num_speculative_tokens-step chain every
+    iteration -- only what gets accepted downstream changes. Produces
+    output byte-identical to plain K=0 greedy decoding. Only supported
+    for greedy (temperature=0.0) sampling."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,

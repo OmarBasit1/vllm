@@ -50,9 +50,10 @@ class RejectionSampler(nn.Module):
         output tokens = accepted tokens + recovered tokens + bonus tokens
     """
 
-    def __init__(self, sampler: Sampler):
+    def __init__(self, sampler: Sampler, force_zero_accept: bool = False):
         super().__init__()
         self.sampler = sampler
+        self.force_zero_accept = force_zero_accept
         logprobs_mode = self.sampler.logprobs_mode
         self.is_processed_logprobs_mode = logprobs_mode.startswith("processed")
         self.is_logits_logprobs_mode = logprobs_mode.endswith("logits")
@@ -138,6 +139,12 @@ class RejectionSampler(nn.Module):
             sampling_metadata,
         )
 
+        # force_zero_accept is only applied by the greedy kernel, gated
+        # per-request on is_greedy (see rejection_greedy_sample_kernel);
+        # non-greedy requests fall through to the untouched random-sampling
+        # kernel unaffected. No batch-level assertion here -- vLLM's own
+        # startup memory-profiling pass constructs dummy batches that are
+        # not all_greedy, and this path must tolerate that.
         output_token_ids = rejection_sample(
             metadata.draft_token_ids,
             metadata.num_draft_tokens,
@@ -147,6 +154,7 @@ class RejectionSampler(nn.Module):
             target_logits,
             bonus_token_ids,
             sampling_metadata,
+            force_reject=self.force_zero_accept,
         )
 
         logprobs_tensors = None
@@ -362,6 +370,7 @@ def rejection_sample(
     # [batch_size, 1]
     bonus_token_ids: torch.Tensor,
     sampling_metadata: SamplingMetadata,
+    force_reject: bool = False,
 ) -> torch.Tensor:
     assert draft_token_ids.ndim == 1
     assert draft_probs is None or draft_probs.ndim == 2
@@ -400,6 +409,7 @@ def rejection_sample(
             bonus_token_ids,
             is_greedy,
             max_spec_len,
+            force_reject,
         )
         if sampling_metadata.all_greedy:
             return output_token_ids
@@ -658,6 +668,7 @@ def rejection_greedy_sample_kernel(
     bonus_token_ids_ptr,  # [batch_size]
     is_greedy_ptr,  # [batch_size] or None
     max_spec_len,
+    force_reject: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     # FIXME(woosuk): Because is_greedy_ptr is not None at profiling run,
@@ -680,8 +691,11 @@ def rejection_greedy_sample_kernel(
                 output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
                 target_argmax_id,
             )
-            if draft_token_id != target_argmax_id:
-                # Reject.
+            if force_reject or draft_token_id != target_argmax_id:
+                # Reject. `force_reject` always stops here after position 0's
+                # target_argmax_id (the real, prefix-only-conditioned token)
+                # is stored, so the bonus token below -- valid only if every
+                # draft was actually accepted -- is never used.
                 rejected = True
 
     if not rejected:

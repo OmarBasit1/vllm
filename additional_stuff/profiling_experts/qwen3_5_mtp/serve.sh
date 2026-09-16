@@ -3,12 +3,21 @@
 # speculative decoding and/or MTP expert tracing.
 #
 # Usage:
-#   ./serve.sh <tag> [num_speculative_tokens] [trace_dir]
+#   ./serve.sh <tag> [num_speculative_tokens] [trace_dir] [force_zero_accept]
 #
-#   tag        - short name used for the server log file
-#   K          - if given and > 0, enable MTP spec decode with K draft tokens
-#   trace_dir  - if given, enable --enable-mtp-expert-trace writing here
-#                (forces --enforce-eager; see mtp_trace_logger.py)
+#   tag                - short name used for the server log file
+#   K                  - if given and > 0, enable MTP spec decode with K draft tokens
+#   trace_dir          - if given, enable --enable-mtp-expert-trace writing here
+#                        (forces --enforce-eager; see mtp_trace_logger.py)
+#   force_zero_accept  - if "1" (and K > 0), force the rejection sampler to
+#                        reject every draft unconditionally, so exactly one
+#                        token/iteration commits (byte-identical to K=0
+#                        greedy decoding) while the drafter still runs its
+#                        full K-step chain every iteration. Requires
+#                        VLLM_USE_V2_MODEL_RUNNER to stay unset/0 -- the V2
+#                        model runner path has its own separate rejection
+#                        sampler that does not read this flag. See
+#                        vllm/config/speculative.py's force_zero_accept field.
 #
 # Extra vLLM args can be appended via SERVE_EXTRA_ARGS.
 set -uo pipefail
@@ -17,9 +26,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=env.sh
 source "${HERE}/env.sh"
 
-TAG="${1:?usage: serve.sh <tag> [num_speculative_tokens] [trace_dir]}"
+TAG="${1:?usage: serve.sh <tag> [num_speculative_tokens] [trace_dir] [force_zero_accept]}"
 K="${2:-0}"
 TRACE_DIR="${3:-}"
+FORCE_ZERO_ACCEPT="${4:-0}"
 
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
@@ -27,7 +37,11 @@ GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 
 SPEC_ARGS=()
 if [[ "${K}" -gt 0 ]]; then
-  SPEC_ARGS=(--speculative-config "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":${K}}")
+  if [[ "${FORCE_ZERO_ACCEPT}" == "1" ]]; then
+    SPEC_ARGS=(--speculative-config "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":${K},\"force_zero_accept\":true}")
+  else
+    SPEC_ARGS=(--speculative-config "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":${K}}")
+  fi
 fi
 
 TRACE_ARGS=()
@@ -62,7 +76,7 @@ if [[ -n "${TRACE_DIR}" ]]; then
 fi
 
 LOG="${SERVER_LOG_DIR}/serve_${TAG}.log"
-echo "[serve] tag=${TAG} K=${K} trace_dir=${TRACE_DIR:-<off>} max_model_len=${MAX_MODEL_LEN} max_num_seqs=${MAX_NUM_SEQS} util=${GPU_MEM_UTIL}"
+echo "[serve] tag=${TAG} K=${K} trace_dir=${TRACE_DIR:-<off>} force_zero_accept=${FORCE_ZERO_ACCEPT} max_model_len=${MAX_MODEL_LEN} max_num_seqs=${MAX_NUM_SEQS} util=${GPU_MEM_UTIL}"
 echo "[serve] log -> ${LOG}"
 
 exec "${VENV_BIN}/vllm" serve "${MODEL}" \
