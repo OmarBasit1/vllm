@@ -11,12 +11,26 @@
 #                        (forces --enforce-eager; see mtp_trace_logger.py)
 #   force_zero_accept  - if "1" (and K > 0), force the rejection sampler to
 #                        reject every draft unconditionally, so exactly one
-#                        token/iteration commits (byte-identical to K=0
-#                        greedy decoding) while the drafter still runs its
-#                        full K-step chain every iteration. Requires
-#                        VLLM_USE_V2_MODEL_RUNNER to stay unset/0 -- the V2
-#                        model runner path has its own separate rejection
-#                        sampler that does not read this flag. See
+#                        token/iteration commits, intended to approximate K=0
+#                        greedy decoding while the drafter still runs its
+#                        full K-step chain every iteration. NOT verified
+#                        byte-identical to plain K=0 -- re-checked at K=8
+#                        (Stage 9, 2026-09-16): 0/3 sampled prompts matched a
+#                        real K=0 run exactly (divergence starting a few
+#                        hundred chars in), consistent with Stage 8's K=4
+#                        finding (1/9 matched). Each committed token is still
+#                        a genuine greedy sample of the target model given
+#                        its own prior output, so this is a real, coherent
+#                        generation -- just not proven identical to a
+#                        separate K=0 run of the same prompt. Root cause not
+#                        conclusively diagnosed; leading candidate is
+#                        floating-point drift between this mode's always-9-
+#                        scheduled-tokens batch shape and K=0's 1-token
+#                        decode shape taking different (not bit-exact)
+#                        kernel code paths, amplified by greedy argmax.
+#                        Requires VLLM_USE_V2_MODEL_RUNNER to stay unset/0 --
+#                        the V2 model runner path has its own separate
+#                        rejection sampler that does not read this flag. See
 #                        vllm/config/speculative.py's force_zero_accept field.
 #
 # Extra vLLM args can be appended via SERVE_EXTRA_ARGS.

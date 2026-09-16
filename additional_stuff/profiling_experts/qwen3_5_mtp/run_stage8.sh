@@ -4,10 +4,16 @@
 # ambiguous sharegpt identity -- see select_stage8_requests.py). Same server
 # config as Stage 5 (K=4, TP=2, --enforce-eager, gate_input_mode=every_n)
 # plus force_zero_accept=1, so the rejection sampler always rejects every
-# draft and exactly one token/iteration commits (byte-identical to plain K=0
-# greedy decoding -- see validate_stage8.sh), while the drafter still runs
-# its full 4-step chain every iteration, producing a full, uncorrupted anchor
-# per iteration instead of only at Stage 5's chain-start points.
+# draft and exactly one token/iteration commits, intended to approximate
+# plain K=0 greedy decoding while the drafter still runs its full 4-step
+# chain every iteration, producing a full, uncorrupted anchor per iteration
+# instead of only at Stage 5's chain-start points. NOT actually verified
+# byte-identical to K=0: validate_stage8.sh's own report found only 1/9
+# prompts matched exactly (see stage8_validation/validation_report.json and
+# PROGRESS.md's Stage 8 section) -- re-checked at K=8 in Stage 9
+# (2026-09-16), same result (0/3 matched). Treat this mode's output as a
+# real, self-consistent greedy generation, not as proven identical to a
+# separate K=0 run of the same prompt.
 set -uo pipefail
 
 HERE=/export2/obasit/ClusterMoE/vllm-MoE-gate-logging/additional_stuff/profiling_experts/qwen3_5_mtp

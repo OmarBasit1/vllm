@@ -199,9 +199,21 @@ class SpeculativeConfig:
     unconditionally, so exactly one token (the target model's own greedy
     argmax from the real committed prefix) is emitted per iteration. The
     drafter still runs its full num_speculative_tokens-step chain every
-    iteration -- only what gets accepted downstream changes. Produces
-    output byte-identical to plain K=0 greedy decoding. Only supported
-    for greedy (temperature=0.0) sampling."""
+    iteration -- only what gets accepted downstream changes. Only supported
+    for greedy (temperature=0.0) sampling.
+
+    NOT verified byte-identical to plain K=0 greedy decoding: measured on
+    Qwen3.5-35B-A3B at K=4 and K=8, only 1/9 and 0/3 sampled prompts
+    respectively matched a real K=0 run exactly (divergence a few hundred
+    characters in). Each committed token is still a genuine greedy sample
+    given this run's own prior output, so the result is a real, coherent
+    generation -- just not proven identical to a separate K=0 run of the
+    same prompt. Root cause not conclusively diagnosed; leading candidate is
+    floating-point drift between this mode's larger scheduled-token batch
+    shape and K=0's 1-token decode shape taking different (not bit-exact)
+    kernel code paths, amplified by greedy argmax. See
+    agents/agents_MTP_pred/COLLECTION_PLAN_K8.md and PROGRESS.md's Stage
+    8/Stage 9 sections (in the ClusterMoE project root) for detail."""
 
     def compute_hash(self) -> str:
         """

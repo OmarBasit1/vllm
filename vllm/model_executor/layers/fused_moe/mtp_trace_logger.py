@@ -329,7 +329,7 @@ class MTPTraceCapturer:
         gate_input = None
         if layer_index in self._gate_input_layers:
             gate_input = hidden_states.detach().to(torch.float16)
-        probs, prob_ids = self._reduce_probs(expert_probabilities)
+        probs, prob_ids = self._reduce_probs(expert_probabilities, topk_ids)
         state.target[layer_name] = (
             topk_ids.detach(),
             topk_weights.detach() if topk_weights is not None else None,
@@ -409,7 +409,7 @@ class MTPTraceCapturer:
             step.topk_weights = (
                 topk_weights.detach() if topk_weights is not None else None
             )
-            step.probs, step.prob_ids = self._reduce_probs(expert_probabilities)
+            step.probs, step.prob_ids = self._reduce_probs(expert_probabilities, topk_ids)
             if self.cfg.gate_input_mode != "none":
                 step.gate_input = hidden_states.detach().to(torch.float16)
 
@@ -419,13 +419,34 @@ class MTPTraceCapturer:
         return self._target_layer_names.index(layer_name)
 
     def _reduce_probs(
-        self, probs: torch.Tensor | None
+        self,
+        probs: torch.Tensor | None,
+        topk_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Apply the configured probability-retention mode.
 
         Returns ``(values, ids)``. ``ids`` is only populated for
         ``prob_mode="topm_ids"`` -- every other mode returns ``None`` there,
         matching the pre-existing on-disk shape for old readers.
+
+        ``topk_ids`` (the router's REAL, already-selected top-k, k=8 here)
+        is spliced into ranks 0..7 verbatim when given, rather than
+        recomputed by independently top-k'ing ``probs``. This model has no
+        ``e_score_correction_bias`` (confirmed live: routing is plain
+        softmax-of-router_logits, no aux-loss-free bias term), so naively
+        ``probs.topk(m)`` was expected to reproduce ``topk_ids`` exactly --
+        it measured only ~71-75% row-level set overlap on a pilot corpus.
+        Root cause: ``probs`` here comes from a SEPARATE, independent
+        ``torch.softmax(router_logits)`` call (BaseRouter's
+        ``_compute_expert_probability_map``), not the fused CUDA/Triton
+        kernel's own internal top-k selection -- two computations of the
+        same math via different code paths are not guaranteed bit-identical,
+        and with 256 experts (many near-tied in probability, per the
+        existing tail-mass measurements) that's enough drift to reorder the
+        boundary. Splicing the real ``topk_ids``/their probs in guarantees
+        ranks 0..7 always match what the model actually selected, which is
+        what "whatever the actual model uses" means when there's no bias
+        term to align to instead.
         """
         if probs is None or self.cfg.prob_mode == "none":
             return None, None
@@ -439,9 +460,23 @@ class MTPTraceCapturer:
         # since ranks 9..m are otherwise anonymous. Expert ids are <256, so
         # uint8 is exactly wide enough (32 bytes/layer/token for m=32).
         m = min(self.cfg.prob_top_m, detached.shape[-1])
-        top = detached.topk(m, dim=-1)
-        ids = top.indices.to(torch.uint8) if self.cfg.prob_mode == "topm_ids" else None
-        return top.values.to(torch.float16), ids
+        if self.cfg.prob_mode != "topm_ids" or topk_ids is None:
+            top = detached.topk(m, dim=-1)
+            ids = top.indices.to(torch.uint8) if self.cfg.prob_mode == "topm_ids" else None
+            return top.values.to(torch.float16), ids
+
+        k = topk_ids.shape[-1]
+        real_ids = topk_ids.long()
+        real_vals = detached.gather(-1, real_ids)
+        tail_m = max(m - k, 0)
+        if tail_m == 0:
+            return real_vals[..., :m].to(torch.float16), real_ids[..., :m].to(torch.uint8)
+        # Mask out the real top-k so the tail can't re-list the same experts.
+        masked = detached.scatter(-1, real_ids, float("-inf"))
+        tail = masked.topk(tail_m, dim=-1)
+        values = torch.cat([real_vals, tail.values], dim=-1).to(torch.float16)
+        ids = torch.cat([topk_ids, tail.indices], dim=-1).to(torch.uint8)
+        return values, ids
 
     # ------------------------------------------------------------------
     # drafter hooks
