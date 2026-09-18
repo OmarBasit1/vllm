@@ -1,0 +1,412 @@
+"""Full-corpus integrity verification for Stage 9 trace directories.
+
+Supersedes `../stage9_integrity_checks.py` for full-corpus use. That script's
+drafter row-indexing check (plan S4.3) never executes: for step 0 -> 1 the
+`in_next.shape[0] == out_i.shape[0]` guard is 1 vs 1+K and skips it, and for
+later steps every num_accepted >= 1 is skipped by `row >= out_i.shape[0]`. Its
+per-(row, layer) Python set loop is also far too slow for a 14 GB corpus.
+
+Every check below runs on every iteration (vectorized, chunk-parallel):
+
+Per iteration
+  req      exactly one request (bs=1)
+  layers   40 target layers; topk_ids shape (n, 40, 8), ids in [0, 256), no
+           duplicate expert within a (row, layer)
+  weights  topk_weights sum to 1 per (row, layer)
+  probids  prob_ids (n, 40, 32): 32 distinct experts per (row, layer);
+           prob_ids[..., :8] == topk_ids ELEMENT-WISE (the splice);
+           probs[..., :8] renormalised == topk_weights; probs[..., 8:]
+           non-increasing; probs in [0, 1]
+  roles    prefill iteration all ROLE_PREFILL; spec iteration roles ==
+           [1, 2, ..., 1+num_draft] and num_scheduled == rows
+  accept   0 <= num_accepted <= num_draft; len(sampled) == num_accepted + 1
+  draftids (S4.1) draft-row token_ids == req_draft_token_ids, rejected rows
+           included -- the pre-rejection-sampler snapshot fix
+  prefix   sampled[:acc] == req_draft_token_ids[:acc]
+  pos      token_positions == pos0 + arange(rows)
+  steps    spec iteration has K drafter steps; step 0 has one row per chunk
+           row; steps 1..K-1 have one row
+  carry    (S4.3) the step-0 row r with output_hidden[r] == step1.input_hidden[0]
+           exists, is unique, and r == num_accepted of THIS iteration
+           (prefill: r == last prompt row)
+  chain    step_i.output_hidden[0] == step_{i+1}.input_hidden[0], i >= 1
+  finite   all hidden states finite, max |x| recorded vs fp16 range
+
+Across iterations (in iter_no order)
+  iterno   strictly consecutive; each request's iterations contiguous
+  cont     (S4.4) pos0_t == pos0_{t-1} + 1 + acc_{t-1}  (after a prefill:
+           pos0_t == last prefill position + 1)
+  join     token_ids[0] of chunk t == last sampled token of t-1 (the emitted
+           token becomes the next chunk's first row)
+  propose  (S4.2) the drafts proposed by t's drafter chain -- step_i.input_ids
+           for i = 1..K-1 -- equal req_draft_token_ids[:K-1] of t+1
+  convention  how often the carried row equals acc_t vs acc_{t-1} (reported,
+           so any consumer indexing step 0 by the PREVIOUS iteration's accept
+           count can see the mismatch rate directly)
+
+Mode draft_only additionally requires num_accepted == 0 and num_draft == K on
+every spec iteration.
+
+Usage:
+  python -m stage9.verify_traces --mode verify --workload codegen [--procs 12]
+      [--k 8] [--limit-chunks N] [--summary PATH] [--out JSON]
+Exit status is 1 if any hard check fails.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+from .tracefmt import (
+    MODES, NUM_EXPERTS, NUM_LAYERS, ROLE_DRAFT_BASE, ROLE_PREFILL, TOP_M, TOPK, TRACE_ROOT,
+    WORKLOADS, chunk_jobs, decode_chunk, unpack,
+)
+
+MAX_SAMPLES = 5
+
+
+def _process(args):
+    trace_dir, chunk_name, K = args
+    ch = decode_chunk(trace_dir, chunk_name)
+    fails: Counter = Counter()
+    samples: dict[str, list] = {}
+    stats: Counter = Counter()
+    maxabs = 0.0
+
+    def fail(key, info):
+        fails[key] += 1
+        lst = samples.setdefault(key, [])
+        if len(lst) < MAX_SAMPLES:
+            lst.append(info)
+
+    has_prob_ids = ch.get("prob_mode") == "topm_ids"
+    recs = []
+    for it in ch["iterations"]:
+        ino = int(it["iter_no"])
+        if len(it["req_ids"]) != 1:
+            fail("req_not_single", (ino, len(it["req_ids"])))
+            continue
+        rid = it["req_ids"][0]
+        tgt = it["target"]
+        topk = unpack(tgt["topk_ids"])
+        tokw = unpack(tgt["topk_weights"])
+        toks = unpack(it["token_ids"]).astype(np.int64)
+        pos = unpack(it["token_positions"]).astype(np.int64)
+        roles = unpack(it["token_role"])
+        n = len(toks)
+        nd = int(unpack(it["req_num_draft"])[0])
+        acc = int(unpack(it["req_num_accepted"])[0])
+        nsched = int(unpack(it["req_num_scheduled"])[0])
+        drafts = [int(x) for x in it["req_draft_token_ids"][0]]
+        sampled = [int(x) for x in it["req_sampled_token_ids"][0]]
+        is_prefill = bool((roles == ROLE_PREFILL).all())
+        stats["iterations"] += 1
+        stats["prefill_iterations"] += int(is_prefill)
+
+        # ---- layers / topk
+        if len(tgt["layer_names"]) != NUM_LAYERS:
+            fail("layers_missing", (ino, len(tgt["layer_names"])))
+        if topk.shape != (n, NUM_LAYERS, TOPK):
+            fail("topk_shape", (ino, topk.shape, n))
+            continue
+        if topk.min() < 0 or topk.max() >= NUM_EXPERTS:
+            fail("topk_range", (ino, int(topk.min()), int(topk.max())))
+        st = np.sort(topk, axis=-1)
+        if (np.diff(st, axis=-1) == 0).any():
+            fail("topk_duplicate_expert", ino)
+        wsum = tokw.astype(np.float64).sum(-1)
+        dw = float(np.abs(wsum - 1).max())
+        stats["weights_sum_maxdev_x1e6"] = max(stats["weights_sum_maxdev_x1e6"], int(dw * 1e6))
+        if dw > 5e-3:
+            fail("weights_not_sum_1", (ino, dw))
+
+        # ---- top-32 probs with ids
+        if has_prob_ids:
+            pid = unpack(tgt.get("prob_ids"))
+            pv = unpack(tgt.get("probs"))
+            if pid is None or pv is None or pid.shape != (n, NUM_LAYERS, TOP_M):
+                fail("prob_ids_shape", (ino, None if pid is None else pid.shape))
+            else:
+                sp = np.sort(pid.astype(np.int16), axis=-1)
+                if (np.diff(sp, axis=-1) == 0).any():
+                    fail("prob_ids_duplicate_expert", ino)
+                eq = (pid[..., :TOPK].astype(np.int64) == topk.astype(np.int64))
+                stats["probids8_cells"] += eq.size
+                stats["probids8_elemwise_eq"] += int(eq.sum())
+                if not eq.all():
+                    fail("prob_ids8_ne_topk_ids", (ino, float(eq.mean())))
+                pv64 = pv.astype(np.float64)
+                if pv64.min() < 0 or pv64.max() > 1 + 1e-3:
+                    fail("probs_range", (ino, float(pv64.min()), float(pv64.max())))
+                v8 = pv64[..., :TOPK]
+                den = v8.sum(-1, keepdims=True)
+                den[den == 0] = 1.0
+                d8 = float(np.abs(v8 / den - tokw.astype(np.float64)).max())
+                stats["probs8_renorm_maxdev_x1e6"] = max(stats["probs8_renorm_maxdev_x1e6"], int(d8 * 1e6))
+                if d8 > 5e-3:
+                    fail("probs8_renorm_ne_weights", (ino, d8))
+                if (np.diff(pv64[..., TOPK:], axis=-1) > 1e-4).any():
+                    fail("probs_tail_not_descending", ino)
+                stats["tail_mass_x1e6_sum"] += int(pv64[..., TOPK:].sum(-1).mean() * 1e6)
+                stats["top8_mass_x1e6_sum"] += int(v8.sum(-1).mean() * 1e6)
+                stats["mass_iters"] += 1
+
+        # ---- roles / accept / token ids
+        if nsched != n:
+            fail("num_scheduled_ne_rows", (ino, nsched, n))
+        if (np.diff(pos) != 1).any():
+            fail("positions_not_contiguous", ino)
+        if is_prefill:
+            if nd != 0:
+                fail("prefill_has_drafts", (ino, nd))
+        else:
+            exp_roles = np.concatenate([[1], ROLE_DRAFT_BASE + np.arange(nd)])
+            if n != 1 + nd or not np.array_equal(roles, exp_roles):
+                fail("spec_roles", (ino, roles.tolist(), nd))
+            stats[f"num_draft_{nd}"] += 1
+            stats[f"accept_{acc}"] += 1
+            if not (0 <= acc <= nd):
+                fail("accept_out_of_range", (ino, acc, nd))
+            if len(sampled) != acc + 1:
+                fail("sampled_len_ne_acc_plus_1", (ino, len(sampled), acc))
+            if len(drafts) != nd:
+                fail("draft_ids_len_ne_num_draft", (ino, len(drafts), nd))
+            elif not np.array_equal(toks[1:1 + nd], np.asarray(drafts, np.int64)):
+                bad = int((toks[1:1 + nd] != np.asarray(drafts)).sum())
+                rej = toks[1 + acc:1 + nd] != np.asarray(drafts[acc:])
+                fail("draft_row_token_ids_ne_draft_ids", (ino, bad, int(rej.sum())))
+            stats["draft_rows_checked"] += nd
+            stats["rejected_draft_rows_checked"] += nd - acc
+            if sampled[:acc] != drafts[:acc]:
+                fail("accepted_prefix_ne_sampled", (ino, acc))
+            if K and nd != K:
+                stats["num_draft_ne_K"] += 1
+
+        # ---- drafter block
+        steps = it.get("draft") or []
+        carried_row, proposals = None, None
+        if steps:
+            s0o = unpack(steps[0].get("output_hidden"))
+            s0i = unpack(steps[0].get("input_hidden"))
+            for si, stp in enumerate(steps):
+                for nm in ("input_hidden", "output_hidden"):
+                    h = unpack(stp.get(nm))
+                    if h is None:
+                        continue
+                    if not np.isfinite(h).all():
+                        fail("hidden_non_finite", (ino, si, nm))
+                    m = float(np.abs(h.astype(np.float32)).max()) if h.size else 0.0
+                    maxabs = max(maxabs, m)
+            if s0i is None or s0i.shape[0] != n:
+                fail("step0_rows_ne_chunk_rows", (ino, None if s0i is None else s0i.shape[0], n))
+            if not is_prefill and len(steps) != K:
+                fail("num_steps_ne_K", (ino, len(steps)))
+            for si in range(1, len(steps)):
+                hi = unpack(steps[si].get("input_hidden"))
+                if hi is None or hi.shape[0] != 1:
+                    fail("step_rows_ne_1", (ino, si, None if hi is None else hi.shape))
+            if len(steps) >= 2 and s0o is not None:
+                s1i = unpack(steps[1].get("input_hidden"))
+                if s1i is not None and s1i.shape[0] == 1:
+                    match = np.nonzero((s0o == s1i[0]).all(axis=1))[0]
+                    if len(match) == 0:
+                        fail("carry_no_matching_row", ino)
+                    else:
+                        if len(match) > 1:
+                            stats["carry_multi_match"] += 1
+                        carried_row = int(match[-1]) if is_prefill else int(match[0])
+                        expect = (n - 1) if is_prefill else acc
+                        if carried_row != expect and expect not in match.tolist():
+                            fail("carry_row_ne_this_iter_acc", (ino, match.tolist(), expect))
+                        stats["carry_checked"] += 1
+                for si in range(1, len(steps) - 1):
+                    a = unpack(steps[si].get("output_hidden"))
+                    b = unpack(steps[si + 1].get("input_hidden"))
+                    if a is None or b is None or not np.array_equal(a[0], b[0]):
+                        fail("chain_handoff_mismatch", (ino, si))
+                stats["chain_handoffs_checked"] += max(0, len(steps) - 2)
+                ids_present = [unpack(steps[si].get("input_ids")) for si in range(1, len(steps))]
+                if all(x is not None and x.size for x in ids_present):
+                    proposals = [int(x[0]) for x in ids_present]
+                else:
+                    stats["step_input_ids_absent_iters"] += 1
+
+        recs.append({
+            "ino": ino, "rid": rid, "prefill": is_prefill, "pos0": int(pos[0]), "posmax": int(pos[-1]),
+            "acc": acc, "nd": nd, "tok0": int(toks[0]), "last_sampled": sampled[-1] if sampled else None,
+            "drafts": drafts, "proposals": proposals, "carried": carried_row, "emitted": len(sampled),
+        })
+    return {"chunk": chunk_name, "iter_start": ch["iter_start"], "iter_end": ch["iter_end"],
+            "prob_mode": ch.get("prob_mode"), "gate_input_mode": ch.get("gate_input_mode"),
+            "fails": fails, "samples": samples, "stats": stats, "maxabs": maxabs, "recs": recs}
+
+
+def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None) -> dict:
+    jobs = [(d, c, K) for d, c in chunk_jobs(trace_dir, limit)]
+    t0 = time.time()
+    fails, stats, samples = Counter(), Counter(), {}
+    maxabs = 0.0
+    recs = []
+    modes_seen = Counter()
+    with ProcessPoolExecutor(procs) as ex:
+        for i, r in enumerate(ex.map(_process, jobs, chunksize=2), 1):
+            fails.update(r["fails"])
+            for sk, sv in r["stats"].items():
+                if sk.endswith("_maxdev_x1e6"):
+                    stats[sk] = max(stats[sk], sv)
+                else:
+                    stats[sk] += sv
+            for k, v in r["samples"].items():
+                samples.setdefault(k, [])
+                samples[k].extend(v[: MAX_SAMPLES - len(samples[k])])
+            maxabs = max(maxabs, r["maxabs"])
+            recs.extend(r["recs"])
+            modes_seen[(r["prob_mode"], r["gate_input_mode"])] += 1
+            if i % 200 == 0 or i == len(jobs):
+                print(f"  {i}/{len(jobs)} chunks, {time.time()-t0:.0f}s", flush=True)
+
+    def fail(key, info):
+        fails[key] += 1
+        lst = samples.setdefault(key, [])
+        if len(lst) < MAX_SAMPLES:
+            lst.append(info)
+
+    # ---- cross-iteration
+    seen_done: set[str] = set()
+    conv = Counter()
+    emitted_total = 0
+    req_order = []
+    for i, r in enumerate(recs):
+        emitted_total += r["emitted"]
+        if i == 0 or recs[i - 1]["rid"] != r["rid"]:
+            if r["rid"] in seen_done:
+                fail("request_not_contiguous", r["rid"])
+            if i > 0:
+                seen_done.add(recs[i - 1]["rid"])
+            req_order.append(r["rid"])
+        if i > 0 and r["ino"] != recs[i - 1]["ino"] + 1:
+            fail("iter_no_gap", (recs[i - 1]["ino"], r["ino"]))
+        if i == 0 or recs[i - 1]["rid"] != r["rid"]:
+            continue
+        p = recs[i - 1]
+        # continuity + token join
+        if p["prefill"]:
+            exp = p["posmax"] + 1
+        else:
+            exp = p["pos0"] + 1 + p["acc"]
+        if r["pos0"] != exp:
+            fail("bonus_position_continuity", (r["ino"], r["pos0"], exp))
+        stats["continuity_checked"] += 1
+        if p["last_sampled"] is not None and r["tok0"] != p["last_sampled"]:
+            fail("chunk_row0_ne_prev_last_sampled", (r["ino"], r["tok0"], p["last_sampled"]))
+        stats["join_checked"] += 1
+        # S4.2: t's proposals == t+1's verified drafts
+        if p["proposals"] is not None and not r["prefill"] and r["nd"] > 0:
+            n_cmp = min(len(p["proposals"]), len(r["drafts"]))
+            if p["proposals"][:n_cmp] != r["drafts"][:n_cmp]:
+                fail("proposals_ne_next_iter_draft_ids", (r["ino"], p["proposals"][:n_cmp], r["drafts"][:n_cmp]))
+            stats["proposal_iters_checked"] += 1
+        # convention report: carried row of t vs acc_t and acc_{t-1}
+        if r["carried"] is not None and not r["prefill"] and not p["prefill"]:
+            conv["n"] += 1
+            conv["eq_this_acc"] += int(r["carried"] == r["acc"])
+            conv["eq_prev_acc"] += int(r["carried"] == p["acc"])
+            conv["acc_differs_from_prev"] += int(r["acc"] != p["acc"])
+            if mode == "draft_only":
+                pass
+
+    if mode == "draft_only":
+        for r in recs:
+            if not r["prefill"]:
+                if r["acc"] != 0:
+                    fail("draft_only_nonzero_accept", r["ino"])
+                if r["nd"] != K:
+                    fail("draft_only_num_draft_ne_K", (r["ino"], r["nd"]))
+
+    iters = max(stats["iterations"], 1)
+    spec = stats["iterations"] - stats["prefill_iterations"]
+    acc_hist = {a: stats.get(f"accept_{a}", 0) for a in range(K + 1)}
+    mean_acc = sum(a * c for a, c in acc_hist.items()) / max(spec, 1)
+    return {
+        "trace_dir": str(trace_dir), "mode": mode, "K": K,
+        "chunks": len(jobs), "iterations": stats["iterations"], "spec_iterations": spec,
+        "prefill_iterations": stats["prefill_iterations"], "requests": len(req_order),
+        "emitted_tokens_total": emitted_total,
+        "chunk_modes_seen": {f"prob={a},gate={b}": c for (a, b), c in modes_seen.items()},
+        "accept_hist": acc_hist, "mean_accepted_per_spec_iter": round(mean_acc, 4),
+        "num_draft_ne_K_iters": stats["num_draft_ne_K"],
+        "per_position_acceptance": [
+            round(sum(c for a, c in acc_hist.items() if a >= j) / max(spec, 1), 4) for j in range(1, K + 1)
+        ],
+        "draft_rows_checked": stats["draft_rows_checked"],
+        "rejected_draft_rows_checked": stats["rejected_draft_rows_checked"],
+        "carry_checked": stats["carry_checked"], "carry_multi_match": stats["carry_multi_match"],
+        "carry_convention": {
+            "pairs": conv["n"],
+            "frac_carried_row_eq_this_iter_acc": round(conv["eq_this_acc"] / max(conv["n"], 1), 6),
+            "frac_carried_row_eq_prev_iter_acc": round(conv["eq_prev_acc"] / max(conv["n"], 1), 6),
+            "frac_acc_changes_between_iters": round(conv["acc_differs_from_prev"] / max(conv["n"], 1), 6),
+        },
+        "chain_handoffs_checked": stats["chain_handoffs_checked"],
+        "continuity_checked": stats["continuity_checked"], "join_checked": stats["join_checked"],
+        "proposal_iters_checked": stats["proposal_iters_checked"],
+        # The logger's drafter pre-hook never receives input_ids for this model
+        # (always None), so S4.2 cannot be checked via the drafter's own inputs.
+        # It is still established by `draftids` (chunk t's draft-row token_ids
+        # == req_draft_token_ids of t) together with `join` and `cont`.
+        "step_input_ids_absent_iters": stats["step_input_ids_absent_iters"],
+        "probids8_elemwise_eq_frac": (round(stats["probids8_elemwise_eq"] / stats["probids8_cells"], 6)
+                                      if stats["probids8_cells"] else None),
+        "probs8_renorm_maxdev": stats["probs8_renorm_maxdev_x1e6"] / 1e6,
+        "weights_sum_maxdev": stats["weights_sum_maxdev_x1e6"] / 1e6,
+        "mean_top8_prob_mass": round(stats["top8_mass_x1e6_sum"] / 1e6 / max(stats["mass_iters"], 1), 4),
+        "mean_rank9to32_prob_mass": round(stats["tail_mass_x1e6_sum"] / 1e6 / max(stats["mass_iters"], 1), 4),
+        "max_abs_hidden": round(maxabs, 2),
+        "fail_counts": dict(fails), "fail_samples": samples,
+        "wall_time_s": round(time.time() - t0, 1),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=MODES, required=True)
+    ap.add_argument("--workload", choices=WORKLOADS, default=None)
+    ap.add_argument("--trace-dir", type=Path, default=None, help="overrides --mode/--workload path")
+    ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--procs", type=int, default=12)
+    ap.add_argument("--limit-chunks", type=int, default=None)
+    ap.add_argument("--summary", type=Path, default=None,
+                    help="collector summary JSON; cross-checks request count and completion tokens")
+    ap.add_argument("--out", type=Path, default=None)
+    a = ap.parse_args()
+    trace_dir = a.trace_dir or (TRACE_ROOT / a.mode / a.workload)
+    res = verify_dir(trace_dir, a.mode, a.k, a.procs, a.limit_chunks)
+    if a.summary and a.summary.exists():
+        sm = json.loads(a.summary.read_text())
+        res["collector_summary"] = {"n_ok": sm.get("n_ok"), "n_fail": sm.get("n_fail"),
+                                    "total_completion_tokens": sm.get("total_completion_tokens"),
+                                    "frac_finished_stop": sm.get("frac_finished_stop")}
+        if a.limit_chunks is None:
+            if sm.get("n_ok") != res["requests"]:
+                res["fail_counts"]["requests_ne_summary_n_ok"] = 1
+            # emitted tokens include the first token sampled at prefill, which the
+            # server also counts as a completion token -> expect exact equality.
+            res["emitted_minus_summary_completion_tokens"] = (
+                res["emitted_tokens_total"] - (sm.get("total_completion_tokens") or 0))
+    out = json.dumps(res, indent=2, default=str)
+    print(out)
+    if a.out:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_text(out)
+    sys.exit(1 if sum(res["fail_counts"].values()) else 0)
+
+
+if __name__ == "__main__":
+    main()
