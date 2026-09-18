@@ -14,6 +14,31 @@ request -- same join as stage7/dataset.py, but keeping all K=4 draft steps):
                                          kept for A/B against last_accepted_topk below; the
                                          freshest real token at iter t-1 can be up to 4
                                          positions ahead of this one)
+  last_accepted_weights (40, 8)  float16 INPUT: the router's top-8 WEIGHTS (sum to 1) for the
+                                         same row as last_accepted_topk -- the soft version
+                                         of that binary multi-hot.
+  last_accepted_probs (40, 32)   float16 INPUT: the top-32 softmax VALUES for that row,
+                                         descending. Ranks 1-8 line up with
+                                         last_accepted_topk / _weights; ranks 9-32 are
+                                         ANONYMOUS -- the logger's `topm` mode kept values
+                                         only, so those experts' ids are not in the corpus.
+                                         Usable as a distribution-shape/tail-mass feature,
+                                         NOT as a top-32 multi-hot.
+  target_hidden   (2048,)        float16 INPUT: the TARGET model's final-layer (post-norm)
+                                         hidden state for the last real token of iteration
+                                         t-1 -- i.e. drafter step 0's `input_hidden` at row
+                                         [num_accepted]. This is the tensor the drafter
+                                         itself consumes (`target_hidden_states` in
+                                         eagle.py), so it is free at inference: it exists
+                                         before the drafter runs. Distinct from the
+                                         `gate_input` Session 12 rejected, which was layer
+                                         39's ROUTER INPUT (mid-layer), not the final output.
+  prev_accepted_topk (5, 40, 8)  uint8   INPUT: routing of EVERY real token emitted by
+                                         iteration t-1, oldest-first: row 0 = the bonus
+                                         token, rows 1..num_accepted = the accepted draft
+                                         rows; remaining rows zero-padded. Superset of
+                                         last_accepted_topk (which is row n_prev_accepted-1)
+  n_prev_accepted ()             uint8   how many of the 5 rows are real (1 + num_accepted)
   last_accepted_topk (40, 8)     uint8   INPUT: routing of the LAST REAL token emitted by
                                          iteration t-1 -- the last accepted draft row if
                                          num_accepted>=1, else the bonus row itself. Code
@@ -80,6 +105,7 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
     history: dict[str, deque] = {}
     bonus, draft, nrows, hid, cur, lastacc, pos, nacc, rid, lacc = [], [], [], [], [], [], [], [], [], []
     hist_topk, hist_len, dtoks, dtopk, bonus_w, draft_w = [], [], [], [], [], []
+    prevacc, n_prevacc, thid, lastw, lastp = [], [], [], [], []
     n_multireq = 0
 
     for chunk in _iter_chunks(trace_dir):
@@ -127,6 +153,11 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
                 hid.append(p["hidden"])
                 cur.append(p["current"])
                 lastacc.append(p["last_accepted"])
+                prevacc.append(p["prev_accepted"])
+                n_prevacc.append(p["n_prev_accepted"])
+                thid.append(p["target_hidden"])
+                lastw.append(p["last_accepted_weights"])
+                lastp.append(p["last_accepted_probs"])
                 pos.append(p["position"] + 1)
                 nacc.append(p["num_accepted"])
                 rid.append(req_id)
@@ -190,6 +221,14 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
             # -- step 0's topk_ids[-1] is only right when all 4 drafts were
             # accepted; use topk_ids[num_accepted] instead (Decision 7k).
             steps = it["draft"][:K_MAX]
+            # Target model's final hidden state for the last real token of this
+            # iteration. Step 0 runs over every row of the verified chunk, so
+            # row [num_acc] is the last accepted position -- the same row whose
+            # OUTPUT the drafter carries forward to produce draft_1.
+            step0_in = unpack(steps[0].get("input_hidden")) if steps else None
+            if step0_in is None or num_acc >= step0_in.shape[0]:
+                continue
+            target_hidden = step0_in[num_acc].astype(np.float16)
             h = np.zeros((K_MAX, HIDDEN), dtype=np.float16)
             own_topk = np.zeros((K_MAX, 8), dtype=np.uint16)
             n_steps = 0
@@ -217,12 +256,26 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
             if n_steps == 0:
                 continue
 
-            # Freshest real routing at iter t-1: last accepted draft row, else bonus.
-            last_accepted_topk = topk_ids[mask][b[0]].astype(np.uint8)
-            if num_acc >= 1:
-                hit_la = np.nonzero(roles[mask] == ROLE_DRAFT_BASE + (num_acc - 1))[0]
-                if hit_la.size:
-                    last_accepted_topk = topk_ids[mask][hit_la[0]].astype(np.uint8)
+            # Every real token emitted by iter t-1, oldest-first: the bonus row,
+            # then each accepted draft row. last_accepted is the last of these.
+            prev_accepted = np.zeros((K_MAX + 1, 40, 8), dtype=np.uint8)
+            prev_accepted[0] = topk_ids[mask][b[0]].astype(np.uint8)
+            last_row = int(b[0])
+            n_prev = 1
+            for i in range(num_acc):
+                hit_pa = np.nonzero(roles[mask] == ROLE_DRAFT_BASE + i)[0]
+                if hit_pa.size == 0:
+                    break
+                prev_accepted[n_prev] = topk_ids[mask][hit_pa[0]].astype(np.uint8)
+                last_row = int(hit_pa[0])
+                n_prev += 1
+            last_accepted_topk = prev_accepted[n_prev - 1]
+            # Soft forms of that same row.
+            last_w = (topk_weights[mask][last_row].astype(np.float16)
+                      if topk_weights is not None else np.zeros((40, 8), dtype=np.float16))
+            probs_arr = unpack(it["target"].get("probs"))
+            last_p = (probs_arr[mask][last_row].astype(np.float16)
+                      if probs_arr is not None else np.zeros((40, 32), dtype=np.float16))
 
             hbuf = history.get(req_id0)
             prior = deque(list(hbuf)[:-1], maxlen=HISTORY_WINDOW) if hbuf else deque(maxlen=HISTORY_WINDOW)
@@ -233,6 +286,11 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
                 "n_steps": n_steps,
                 "current": topk_ids[mask][b[0]].astype(np.uint8),
                 "last_accepted": last_accepted_topk,
+                "prev_accepted": prev_accepted,
+                "target_hidden": target_hidden,
+                "last_accepted_weights": last_w,
+                "last_accepted_probs": last_p,
+                "n_prev_accepted": n_prev,
                 "position": int(positions[mask][b[0]]) if positions is not None else -1,
                 "num_accepted": num_acc,
                 "history_snapshot": hist_snap.astype(np.uint8),
@@ -247,6 +305,11 @@ def build_workload(trace_dir: str, workload: str, out_dir: str) -> None:
     np.save(os.path.join(out_dir, "drafter_hidden.npy"), np.stack(hid))
     np.save(os.path.join(out_dir, "current_topk.npy"), np.stack(cur))
     np.save(os.path.join(out_dir, "last_accepted_topk.npy"), np.stack(lastacc))
+    np.save(os.path.join(out_dir, "prev_accepted_topk.npy"), np.stack(prevacc))
+    np.save(os.path.join(out_dir, "target_hidden.npy"), np.stack(thid))
+    np.save(os.path.join(out_dir, "last_accepted_weights.npy"), np.stack(lastw))
+    np.save(os.path.join(out_dir, "last_accepted_probs.npy"), np.stack(lastp))
+    np.save(os.path.join(out_dir, "n_prev_accepted.npy"), np.array(n_prevacc, dtype=np.uint8))
     np.save(os.path.join(out_dir, "bonus_weights.npy"), np.stack(bonus_w))
     np.save(os.path.join(out_dir, "draft_weights.npy"), np.stack(draft_w))
     np.save(os.path.join(out_dir, "position.npy"), np.array(pos, dtype=np.int32))
