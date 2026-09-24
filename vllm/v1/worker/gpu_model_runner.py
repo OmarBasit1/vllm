@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -867,6 +868,17 @@ class GPUModelRunner(
         # (e.g., KV sharing, encoder-only attention), but not in the
         # KVCacheConfig of the scheduler.
         self.runner_only_attn_layers: set[str] = set()
+
+        # agents_horizon_opt_MTP (PLAN D3, D7): draft-only mode runs the MTP
+        # drafter every step but never hands its drafts to the scheduler; the
+        # forecast runtime turns them into routing forecasts for eviction.
+        self._mtp_draft_only = bool(os.environ.get("VLLM_MTP_DRAFT_ONLY"))
+        if self._mtp_draft_only and self.use_async_scheduling:
+            raise ValueError("VLLM_MTP_DRAFT_ONLY requires --no-async-scheduling")
+        self._fc_rt = None
+        self._fc_iter = 0
+        self._fc_active = False
+        self._fc_drafted = False
 
         # Cached outputs.
         self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
@@ -4366,6 +4378,7 @@ class GPUModelRunner(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+            self._fc_begin_step(scheduler_output, num_scheduled_tokens_np)
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)
@@ -4732,8 +4745,11 @@ class GPUModelRunner(
         self.valid_sampled_token_count_gpu = None
         self.input_batch.prev_sampled_token_ids = None
 
+        self._fc_drafted = False
+
         def propose_draft_token_ids(sampled_token_ids):
             assert spec_decode_common_attn_metadata is not None
+            self._fc_drafted = True
             with record_function_or_nullcontext("gpu_model_runner: draft"):
                 self._draft_token_ids = self.propose_draft_token_ids(
                     scheduler_output,
@@ -4874,6 +4890,8 @@ class GPUModelRunner(
                 )
                 self.drafter.dummy_run(num_tokens=1)
 
+        self._fc_end_step()
+
         # Finalize KV connector (wait_for_save + clear metadata) after
         # draft model runs. Deferred from target model forward to allow
         # draft model to also save its KV cache.
@@ -5010,7 +5028,142 @@ class GPUModelRunner(
             self.input_batch.num_tokens_no_spec[i] = pos + 1
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
 
+    # -- agents_horizon_opt_MTP: draft-only forecasts -------------------------
+    def _fc_setup(self) -> None:
+        """Build the forecast runtime on first use (the model is loaded by
+        then). Off unless VLLM_MTP_FORECAST_MODEL is set."""
+        from vllm.model_executor.offloader import mtp_forecast as mf
+
+        self._fc_active = True
+        model_dir = os.environ.get("VLLM_MTP_FORECAST_MODEL", "")
+        offloader = get_offloader()
+        if not model_dir:
+            return
+        if not self._mtp_draft_only or self.speculative_config is None:
+            raise ValueError("VLLM_MTP_FORECAST_MODEL requires draft-only MTP")
+        sink = getattr(offloader, "forecast_sink", lambda: None)()
+        if sink is None:
+            raise ValueError(
+                "VLLM_MTP_FORECAST_MODEL needs an expert-cache decode policy with "
+                "on_forecast (horizon_opt, horizon_opt_lfu, shadow(...,horizon_opt))"
+            )
+        env = os.environ
+        h_use = env.get("VLLM_MTP_FORECAST_H_USE")
+        card = mf.ForecastCard.load(
+            model_dir,
+            h_use=int(h_use) if h_use else None,
+            top_m=int(env.get("VLLM_MTP_FORECAST_TOP_M", "8")),
+        )
+        if self.num_spec_tokens != card.k_draft:
+            raise ValueError(
+                f"num_speculative_tokens={self.num_spec_tokens} != K_draft="
+                f"{card.k_draft} from {model_dir}"
+            )
+        max_seqs = self.scheduler_config.max_num_seqs
+        pool = mf.SlotPool(
+            max_seqs + int(env.get("VLLM_MTP_FORECAST_QUARANTINE", str(max_seqs)))
+        )
+        trace = env.get("VLLM_EXPERT_CACHE_TRACE", "")
+        masks = env.get("VLLM_MTP_FORECAST_MASKS", f"{trace}.fc_masks" if trace else "")
+        manager = mf.ForecastManager(
+            card, sink, pool, sidecar=mf.MaskSidecar(masks) if masks else None
+        )
+        predictor = mf.load_predictor_for(card, self.device).to(torch.bfloat16)
+        embed = None
+        for name, mod in self.get_model().named_modules():
+            if name.endswith("embed_tokens") and hasattr(mod, "weight"):
+                embed = mod.weight
+                break
+        if card.n_hist and embed is None:
+            raise ValueError("forecast history needs the target embed_tokens")
+        self._fc_rt = mf.ForecastRuntime(
+            card,
+            manager,
+            predictor,
+            embed,
+            max_num_seqs=max_seqs,
+            quarantine=pool.n_slots - max_seqs,
+            device=self.device,
+            n_buf=int(env.get("VLLM_MTP_FORECAST_NBUF", "2")),
+            hidden_dtype=self.dtype,
+            logits_dtype=self.dtype,
+            timing=bool(trace),
+            autocast_dtype=torch.bfloat16,
+            use_graphs=env.get("VLLM_MTP_FORECAST_GRAPHS", "1") == "1",
+        )
+        self._fc_rt.capture_graphs()
+        self._fc_rt.log_routes = bool(trace)
+        offloader.attach_forecast(self._fc_rt)
+        logger.info(
+            "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d",
+            model_dir, card.h_model, card.n_hist, card.h_use, card.top_m,
+        )
+
+    def _fc_begin_step(
+        self, scheduler_output: "SchedulerOutput", num_scheduled: np.ndarray
+    ) -> None:
+        """Per-iteration hooks before the forward: batch composition for the
+        basic stats, and (forecast runtime) lifecycle + capture staging."""
+        offloader = get_offloader()
+        if not self._fc_active:
+            self._fc_setup()
+        rt = self._fc_rt
+        note = bool(getattr(offloader, "_basic_stats_path", ""))
+        if rt is None and not note:
+            return
+        from vllm.model_executor.offloader import mtp_forecast as mf
+
+        R = rt.card.ring_len if rt is not None else 0
+        reqs: list[mf.ReqStep] = []
+        n_dec = n_pre = 0
+        for req_id, n in zip(self.input_batch.req_ids, num_scheduled.tolist()):
+            st = self.requests[req_id]
+            done = st.num_computed_tokens
+            is_decode = n == 1 and done >= st.num_prompt_tokens
+            n_dec += is_decode
+            n_pre += not is_decode
+            if rt is None:
+                continue
+            m = min(n, R)
+            pos = range(done + n - m, done + n)
+            prompt = st.prompt_token_ids or []
+            n_prompt = st.num_prompt_tokens
+            toks = [
+                prompt[p] if p < n_prompt else st.output_token_ids[p - n_prompt]
+                for p in pos
+            ]
+            roles = [mf.ROLE_PROMPT if p < n_prompt else mf.ROLE_SAMPLED for p in pos]
+            capped = [p >= n_prompt and not is_decode for p in pos]
+            reqs.append(mf.ReqStep(req_id, n, is_decode, toks, roles, capped))
+        if note:
+            offloader.note_batch(n_dec, n_pre)
+        if rt is None:
+            return
+        self._fc_iter += 1
+        plan = mf.StepPlan(
+            iteration=self._fc_iter,
+            reqs=reqs,
+            finished=sorted(scheduler_output.finished_req_ids),
+            preempted=sorted(getattr(scheduler_output, "preempted_req_ids", None) or ()),
+            resumed=sorted(scheduler_output.scheduled_cached_reqs.resumed_req_ids),
+        )
+        rt.begin_step(plan, offloader.forecast_tick())
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None:
+            drafter._fc_hidden_out = rt.drafter_buffer()
+
+    def _fc_end_step(self) -> None:
+        rt = self._fc_rt
+        if rt is None:
+            return
+        drafts = self._draft_token_ids if torch.is_tensor(self._draft_token_ids) else None
+        rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        if self._mtp_draft_only:
+            # PLAN D3: drafts only feed the forecast; the target never
+            # verifies them.
+            return None
         if not self.num_spec_tokens or not self._draft_token_req_ids:
             return None
         draft_token_ids, req_ids = self._get_draft_token_ids_cpu()

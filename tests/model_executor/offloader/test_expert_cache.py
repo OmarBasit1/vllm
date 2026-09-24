@@ -3150,3 +3150,338 @@ def test_graph_k_shares_one_capture_across_drifting_predict_k():
     # Above the shared width a request keeps its own graph rather than
     # silently returning too few experts.
     assert p._graph_k(96) == 96
+
+
+# ---------------------------------------------------------------------------
+# agents_horizon_opt_MTP Gate 2a: horizon-OPT over live forecast blocks
+# ---------------------------------------------------------------------------
+from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
+    _FC_NEVER,
+    HorizonOPTEviction,
+    HorizonOPTLFUEviction,
+    ShadowEviction,
+)
+
+
+def _fc_cache(eviction, num_layers, E, pool, eviction_prefill=None):
+    cache = _GlobalExpertCache(
+        param_names=["w13_weight"],
+        pool_experts=pool,
+        global_num_experts=E,
+        device=torch.device("cpu"),
+        eviction=eviction,
+        per_expert_bytes=16,
+        eviction_prefill=eviction_prefill,
+    )
+    for layer in range(num_layers):
+        name = f"layer.{layer}"
+        cpu = torch.zeros(E, 2, 2)
+        cache.register_layer(name, _FakeRoutedExperts(name, E), {"w13_weight": cpu}, layer)
+    cache.build_pool()
+    return cache
+
+
+def _fc_drive(cache, schedule, installs=None, buckets=None):
+    """One engine layer-step per `(layer, gids)`: optional install (as
+    `ForecastManager.poll` does, before the bump), bump, pin, demand load.
+    Returns per-step hit tuples and victims."""
+    hits, victims = [], []
+    for i, (layer, gids) in enumerate(schedule):
+        if installs and i in installs:
+            mask, t0 = installs[i]
+            cache.eviction.on_forecast(mask, t0, cache._tick)
+        name = f"layer.{layer}"
+        res = {g for g in gids if cache.is_resident(name, g)}
+        hits.append(tuple(g in res for g in gids))
+        cache.bump(name, gids)
+        cache.pin_step({(name, g) for g in gids})
+        before = set(cache.key_to_slot)
+        bucket = buckets[i] if buckets else "decode"
+        cache.load([(name, g) for g in gids if g not in res], set(), layer, bucket)
+        victims.append(sorted(before - set(cache.key_to_slot)))
+        cache.unpin_step()
+    return hits, victims
+
+
+def _fc_block(entries, T0, L, E):
+    """{(layer, gid): [depths]} -> uint16 mask."""
+    m = np.zeros(L * E, np.uint16)
+    for (layer, g), depths in entries.items():
+        for d in depths:
+            m[layer * E + g] |= 1 << d
+    return m
+
+
+def _ref_block_sim(routing, L, E, capacity, blocks):
+    """Pure-Python `simulator_for_caching.kernel.run_kernel_blocks` with
+    `score_horizon_opt_lru`, scan eviction, no prefetch. `routing[t][l]` is
+    the gid list of step `t*L + l`; `blocks[t]` = {(l, g): [depths]}, visible
+    from the first step of iteration t. Ties are impossible by construction
+    in the fixtures that call this (top-1 routing, <= 1 prediction/step)."""
+    INF = float("inf")
+    resident, last_used, pnext, ents = set(), {}, {}, {}
+    hits = []
+    for t, it in enumerate(routing):
+        if t in blocks:
+            pnext, ents = {}, {}
+            for (layer, g), depths in blocks[t].items():
+                steps = sorted((t + d) * L + layer for d in depths)
+                ents[(layer, g)] = steps
+                pnext[(layer, g)] = steps[0]
+        for layer in range(L):
+            s = t * L + layer
+            keys = [(layer, g) for g in it[layer]]
+            hits.append(tuple(k in resident for k in keys))
+            for k in keys:
+                last_used[k] = s
+            miss = [k for k in keys if k not in resident]
+            need = len(resident) + len(miss) - capacity
+            if need > 0:
+                cand = [k for k in resident if k not in keys]
+
+                def score(k):
+                    p = pnext.get(k, INF)
+                    return (-p, k) if p != INF else (-(2**62) + last_used[k], k)
+
+                for k in sorted(cand, key=score)[:need]:
+                    resident.discard(k)
+            resident.update(miss)
+            for k, steps in ents.items():
+                if pnext.get(k) == s:
+                    later = [x for x in steps if x > s]
+                    pnext[k] = later[0] if later else INF
+    return hits
+
+
+def test_horizon_opt_score_order_tick_offset_and_consumed_depths():
+    L, E = 3, 4
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    # key (2, 1): depth 0 at layer 2; key (0, 3): depths 1 and 2 at layer 0
+    m = _fc_block({(2, 1): [0], (0, 3): [1, 2]}, 0, L, E)
+    ev.on_forecast(m, t0=30, now_tick=30)
+    nt = ev.next_tick(np.array([2 * E + 1, 0 * E + 3, 5]))
+    assert nt.tolist() == [30 + 0 * L + 2 + 1, 30 + 1 * L + 0 + 1, _FC_NEVER]
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=L, tick=31, max_freq=1)
+    f = VictimFeatures(
+        last_used=np.array([5.0, 1.0, 9.0, 3.0]),
+        key_id=np.array([2 * E + 1, 0 * E + 3, 5, 6]),
+    )
+    s = ev.score([None] * 4, f, ctx)
+    # unpredicted (LRU among them) < farther predicted < nearer predicted
+    assert np.argsort(s).tolist() == [3, 2, 1, 0]
+    # layer 0 executes at ticks 31 and 34: depth 1 is consumed at 34 only
+    # after the step (the simulator advances pnext after the step)
+    for tick, layer in ((31, 0), (32, 1), (33, 2), (34, 0)):
+        ev.on_step(layer, tick)
+    assert ev.next_tick(np.array([3])).tolist() == [34]
+    ev.on_step(1, 35)
+    assert ev.next_tick(np.array([3, 2 * E + 1])).tolist() == [37, _FC_NEVER]
+
+
+def test_horizon_opt_late_install_drops_executed_layers():
+    L, E = 4, 2
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    m = _fc_block({(0, 0): [0, 1], (3, 1): [0]}, 0, L, E)
+    ev.on_forecast(m, t0=100, now_tick=102)  # layers 0, 1 already ran
+    assert ev.next_tick(np.array([0, 3 * E + 1])).tolist() == [100 + L + 1, 104]
+
+
+def test_horizon_opt_rebuild_removes_contributor_bits():
+    L, E = 2, 4
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    ev.on_forecast(_fc_block({(0, 1): [1], (1, 2): [0]}, 0, L, E), 10, 10)
+    ev.on_forecast(_fc_block({(1, 2): [0]}, 0, L, E), 10, 11)  # rebuild, same T0
+    assert ev.next_tick(np.array([1, E + 2])).tolist() == [_FC_NEVER, 12]
+
+
+def test_horizon_opt_empty_block_is_lru():
+    rng = np.random.default_rng(0)
+    L, E, pool = 3, 6, 7
+    sched = [(i % L, sorted(rng.choice(E, 3, replace=False).tolist())) for i in range(300)]
+    _, v_lru = _fc_drive(_fc_cache(LRUEviction(), L, E, pool), sched)
+    _, v_hz = _fc_drive(_fc_cache(HorizonOPTEviction(), L, E, pool), sched)
+    assert v_lru == v_hz
+
+
+def _tie_free_fixture(seed, L=3, E=5, n_iters=40, H=4, p_true=0.7, p_false=0.2):
+    rng = np.random.default_rng(seed)
+    routing = [[[int(rng.integers(E))] for _ in range(L)] for _ in range(n_iters)]
+    blocks = {}
+    for t in range(1, n_iters):
+        blk = {}
+        for d in range(min(H, n_iters - t)):
+            for layer in range(L):
+                u = rng.random()
+                g = routing[t + d][layer][0] if u < p_true else (
+                    int(rng.integers(E)) if u < p_true + p_false else None)
+                if g is not None:
+                    blk.setdefault((layer, g), []).append(d)
+        blocks[t] = blk
+    return routing, blocks
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_horizon_opt_matches_simulator_block_kernel(seed):
+    """Tie-free fixtures: identical hit/miss sequence to the simulator's
+    semantics, with each block installed at its iteration's layer 0. Dense
+    false positives make "a key predicted for the executing step is still
+    protected during that step" (the simulator advances pnext after the step)
+    decide victims often enough to be checked."""
+    L, E, pool = 3, 5, 6
+    routing, blocks = _tie_free_fixture(seed, L, E, n_iters=120, p_true=0.5, p_false=0.45)
+    sched = [(layer, it[layer]) for it in routing for layer in range(L)]
+    installs = {t * L: (_fc_block(b, t * L, L, E), t * L) for t, b in blocks.items()}
+    got, _ = _fc_drive(_fc_cache(HorizonOPTEviction(), L, E, pool), sched, installs)
+    assert got == _ref_block_sim(routing, L, E, pool, blocks)
+
+
+def _ref_belady(sched, capacity):
+    resident, hits = set(), []
+    for i, (layer, gids) in enumerate(sched):
+        keys = [(layer, g) for g in gids]
+        hits.append(tuple(k in resident for k in keys))
+        miss = [k for k in keys if k not in resident]
+        need = len(resident) + len(miss) - capacity
+        if need > 0:
+            def nxt(k):
+                for j in range(i + 1, len(sched)):
+                    if sched[j][0] == k[0] and k[1] in sched[j][1]:
+                        return j
+                return float("inf")
+            cand = [k for k in resident if k not in keys]
+            for k in sorted(cand, key=lambda k: (-nxt(k), k))[:need]:
+                resident.discard(k)
+        resident.update(miss)
+    return hits
+
+
+def test_horizon_opt_truth_block_covering_the_future_is_belady():
+    rng = np.random.default_rng(5)
+    L, E, pool, n_iters = 3, 6, 7, 15
+    routing = [[[int(rng.integers(E))] for _ in range(L)] for _ in range(n_iters)]
+    sched = [(layer, it[layer]) for it in routing for layer in range(L)]
+    truth = {}
+    for t in range(n_iters):
+        for layer in range(L):
+            truth.setdefault((layer, routing[t][layer][0]), []).append(t)
+    m = _fc_block(truth, 0, L, E)
+    got, _ = _fc_drive(_fc_cache(HorizonOPTEviction(), L, E, pool), sched, {0: (m, 0)})
+    assert got == _ref_belady(sched, pool)
+
+
+def _next_tick_recompute(mask, t0, L, E, threshold):
+    out = np.full(L * E, _FC_NEVER, np.int64)
+    for k in range(L * E):
+        for d in range(16):
+            tick = t0 + d * L + k // E + 1
+            if mask[k] >> d & 1 and tick >= threshold:
+                out[k] = tick
+                break
+    return out
+
+
+def test_horizon_opt_incremental_next_tick_equals_recompute():
+    rng = np.random.default_rng(3)
+    L, E = 5, 4
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    tick = 0
+    for blk in range(6):
+        mask = rng.integers(0, 1 << 7, L * E).astype(np.uint16)
+        mask[rng.random(L * E) < 0.5] = 0
+        t0 = tick
+        late = int(rng.integers(0, 3))
+        for layer in range(late):  # a late install: some layers already ran
+            tick += 1
+            ev.on_step(layer, tick)
+        ev.on_forecast(mask, t0, tick)
+        assert np.array_equal(ev._next, _next_tick_recompute(mask, t0, L, E, tick + 1))
+        for step in range(late, late + 3 * L):
+            tick += 1
+            ev.on_step(step % L, tick)
+            assert np.array_equal(ev._next, _next_tick_recompute(mask, t0, L, E, tick))
+        # finish the iteration so the next block starts at layer 0
+        while (tick - t0) % L:
+            tick += 1
+            ev.on_step((tick - t0 - 1) % L, tick)
+
+
+def test_horizon_opt_prefill_steps_use_prefill_policy_and_count_forecast_evictions():
+    """Mixed/prefill steps evict with MRU without reading the block; the next
+    pure-decode step uses it."""
+    L, E, pool = 2, 4, 4
+    cache = _fc_cache(HorizonOPTEviction(), L, E, pool, eviction_prefill=MRUEviction())
+    # fill: layer 0 experts 0..3, one per step
+    sched = [(0, [g]) for g in range(4)]
+    _fc_drive(cache, sched)
+    # protect (0,3) -- the MRU choice -- with the forecast
+    cache.eviction.on_forecast(_fc_block({(0, 3): [0]}, 0, L, E), cache._tick, cache._tick)
+    _, v = _fc_drive(cache, [(1, [0])], buckets=["prefill"])
+    assert v == [[("layer.0", 3)]]  # MRU ignored the forecast
+    assert cache.evictions_of_forecast == 1
+    assert cache.evictions_by_bucket["prefill"] == 1
+    cache.eviction.on_forecast(_fc_block({(0, 2): [1]}, 0, L, E), cache._tick, cache._tick)
+    _, v = _fc_drive(cache, [(1, [1])], buckets=["decode"])
+    assert v == [[("layer.0", 0)]]  # decode: unpredicted LRU first
+    assert cache.evictions_of_forecast == 1
+
+
+def test_horizon_opt_lfu_unpredicted_tier():
+    ev = HorizonOPTLFUEviction()
+    ev.bind_num_experts(4)
+    ev.bind_num_layers(1)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=1, tick=100, max_freq=9)
+    f = VictimFeatures(freq=np.array([3.0, 1.0, 1.0]), last_used=np.array([10.0, 90.0, 20.0]),
+                       key_id=np.array([0, 1, 2]))
+    assert np.argsort(ev.score([None] * 3, f, ctx)).tolist() == [2, 1, 0]
+
+
+def test_shadow_returns_primary_victims_and_maintains_shadow():
+    rng = np.random.default_rng(1)
+    L, E, pool = 3, 6, 7
+    sched = [(i % L, sorted(rng.choice(E, 2, replace=False).tolist())) for i in range(240)]
+    installs = {}
+    for t in range(0, 80, 5):
+        m = rng.integers(0, 1 << 4, L * E).astype(np.uint16)
+        installs[t * L] = (m, t * L)
+    _, v_lru = _fc_drive(_fc_cache(LRUEviction(), L, E, pool), sched)
+    shadow = ShadowEviction(LRUEviction(), HorizonOPTEviction())
+    solo = HorizonOPTEviction()
+    c_sh = _fc_cache(shadow, L, E, pool)
+    _, v_sh = _fc_drive(c_sh, sched, installs)
+    assert v_sh == v_lru
+    assert shadow.shadow_calls > 0
+    _fc_drive(_fc_cache(solo, L, E, pool), sched, installs)
+    assert np.array_equal(shadow.shadow._next, solo._next)
+    assert create_eviction("shadow(lru,horizon_opt)").__class__ is ShadowEviction
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_horizon_opt_key_id_tiebreak_matches_simulator_with_ties(seed):
+    """With `tiebreak_key_id` (offline replay only) ties resolve like the
+    simulator (lower key id first), so even tie-heavy traces -- top-3
+    routing, several predictions per step -- give identical hits."""
+    rng = np.random.default_rng(100 + seed)
+    L, E, pool, n_iters = 3, 8, 10, 60
+    routing = [[sorted(rng.choice(E, 3, replace=False).tolist()) for _ in range(L)]
+               for _ in range(n_iters)]
+    blocks = {}
+    for t in range(1, n_iters):
+        blk = {}
+        for d in range(min(3, n_iters - t)):
+            for layer in range(L):
+                for g in rng.choice(E, 3, replace=False).tolist():
+                    blk.setdefault((layer, g), []).append(d)
+        blocks[t] = {k: sorted(set(v)) for k, v in blk.items()}
+    sched = [(layer, it[layer]) for it in routing for layer in range(L)]
+    installs = {t * L: (_fc_block(b, t * L, L, E), t * L) for t, b in blocks.items()}
+    ev = HorizonOPTEviction(tiebreak_key_id=True)
+    got, _ = _fc_drive(_fc_cache(ev, L, E, pool), sched, installs)
+    assert got == _ref_block_sim(routing, L, E, pool, blocks)

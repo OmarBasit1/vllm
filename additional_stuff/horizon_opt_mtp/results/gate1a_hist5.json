@@ -1,0 +1,36 @@
+{
+  "gate": "1a",
+  "n_hist_checked": 10,
+  "workloads": {
+    "codegen": {
+      "requests": 20,
+      "samples": 2585
+    },
+    "sharegpt": {
+      "requests": 20,
+      "samples": 4391
+    },
+    "wildchat": {
+      "requests": 20,
+      "samples": 6045
+    }
+  },
+  "field_match_frac": {
+    "drafter_hidden": 1.0,
+    "ctx_prob_ids": 1.0,
+    "ctx_probs": 1.0,
+    "draft_token_ids": 1.0,
+    "hist_valid": 1.0,
+    "hist_tok": 1.0,
+    "hist_role": 1.0,
+    "hist_offset": 1.0,
+    "hist_prob_ids": 1.0,
+    "hist_probs": 1.0
+  },
+  "exact": true,
+  "predictor": {
+    "samples": 256,
+    "model": "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256-priorfix-hist5",
+    "max_abs_delta": 0.0
+  }
+}

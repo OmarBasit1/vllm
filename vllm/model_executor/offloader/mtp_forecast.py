@@ -1,0 +1,1122 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Live MTP routing forecasts for horizon-OPT expert eviction.
+
+Contract: `agents/agents_horizon_opt_MTP/PLAN.md` (D3-D8, D11). In draft-only
+(DO) mode the target decodes autoregressively and the MTP drafter runs
+`K = H_model` steps per iteration only to feed a trained routing predictor.
+At the end of iteration `s` each decode request contributes a per-request
+forecast: bit `d` of key `(l, e)` = expert `e` of layer `l` predicted for the
+token processed in iteration `s + 1 + d`. The host ORs the still-valid
+contributors into one block and hands it to the decode eviction policy
+(`HorizonOPTEviction.on_forecast`).
+
+Layout:
+
+* pure functions (`reduce_router_rows`, `HistoryRing.push`,
+  `assemble_inputs`, `depth_masks`, `or_masks`) are shared by the live path,
+  the offline gate scripts and the tests;
+* `SlotPool` / `ForecastManager` are host-only bookkeeping (slots with
+  quarantine and generations, pending/in-force blocks, lifecycle, D11 event
+  log), testable with fake events;
+* `ForecastRuntime` owns the device state, the side stream and the events.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import os
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import torch
+
+NUM_LAYERS = 40
+NUM_EXPERTS = 256
+NUM_KEYS = NUM_LAYERS * NUM_EXPERTS
+TOPK = 8
+TOP_M = 32
+OFFSET_CAP = 15  # stage9.build_history.OFFSET_CAP
+MAX_DEPTHS = 16  # uint16 masks
+ROLE_PROMPT, ROLE_SAMPLED, ROLE_ACCEPTED = 0, 1, 2
+# Ring iteration of a token whose offset must saturate at OFFSET_CAP (a
+# generated token re-seen by a recompute prefill after preemption, D8).
+CAPPED_ITER = -(1 << 40)
+
+
+# --------------------------------------------------------------------------
+# model card (D4)
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ForecastCard:
+    """Constants derived once from the exported predictor; never hard-coded.
+
+    Attributes:
+        model_dir: Folder holding `model_card.json`, `model.pt`,
+            `token_predictor.py`.
+        h_model: Draft depth the predictor was trained with.
+        n_hist: History slots before the ctx token (0 = no history input).
+        h_use: Depths kept in the masks, `0 .. h_use-1` (`1 <= h_use <= T`).
+        top_m: Experts per (token, layer) taken from the logits.
+    """
+
+    model_dir: str
+    h_model: int
+    n_hist: int
+    h_use: int
+    top_m: int = 8
+
+    @property
+    def T(self) -> int:
+        return 1 + self.h_model
+
+    @property
+    def k_draft(self) -> int:
+        return self.h_model
+
+    @property
+    def ring_len(self) -> int:
+        return self.n_hist + 1
+
+    def __post_init__(self) -> None:
+        if self.T > MAX_DEPTHS:
+            raise ValueError(f"T={self.T} does not fit a uint16 depth mask")
+        if not 1 <= self.h_use <= self.T:
+            raise ValueError(f"H_use={self.h_use} must be in [1, {self.T}]")
+        if not 1 <= self.top_m <= NUM_EXPERTS:
+            raise ValueError(f"top_m={self.top_m} out of range")
+
+    @classmethod
+    def load(
+        cls, model_dir: str | Path, h_use: int | None = None, top_m: int = 8
+    ) -> "ForecastCard":
+        card = json.loads((Path(model_dir) / "model_card.json").read_text())
+        h_model = int(card["H"])
+        n_hist = int(card.get("arch", {}).get("n_hist", 0))
+        return cls(
+            model_dir=str(model_dir),
+            h_model=h_model,
+            n_hist=n_hist,
+            h_use=1 + h_model if h_use is None else int(h_use),
+            top_m=top_m,
+        )
+
+
+def load_predictor_for(card: ForecastCard, device: str | torch.device = "cpu"):
+    """Import the exported `token_predictor.py` next to the checkpoint and
+    load it; asserts the checkpoint agrees with the card."""
+    import importlib.util
+
+    path = Path(card.model_dir) / "token_predictor.py"
+    spec = importlib.util.spec_from_file_location(f"_fc_tp_{abs(hash(path))}", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    model = mod.load_predictor(str(Path(card.model_dir) / "model.pt"))
+    if model.H != card.h_model or getattr(model, "n_hist", 0) != card.n_hist:
+        raise ValueError(
+            f"model.pt (H={model.H}, n_hist={getattr(model, 'n_hist', 0)}) "
+            f"disagrees with model_card.json (H={card.h_model}, n_hist={card.n_hist})"
+        )
+    return model.to(device).eval()
+
+
+# --------------------------------------------------------------------------
+# pure functions (D6)
+# --------------------------------------------------------------------------
+def reduce_router_rows(
+    router_logits: torch.Tensor, topk_ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(..., E) router logits + (..., 8) real top-8 -> (prob_ids uint8,
+    probs fp16), both (..., 32).
+
+    Same math as the Stage 9 trace logger (`prob_mode=topm_ids`): softmax in
+    the logits' own dtype, ranks 0-7 = the real `topk_ids` (spliced, not
+    re-derived), ranks 8-31 = the top-24 of the rest.
+    """
+    p = torch.softmax(router_logits, dim=-1)
+    real = topk_ids.long()
+    real_vals = p.gather(-1, real)
+    tail = p.scatter(-1, real, float("-inf")).topk(TOP_M - real.shape[-1], dim=-1)
+    probs = torch.cat([real_vals, tail.values], dim=-1).to(torch.float16)
+    ids = torch.cat([real, tail.indices], dim=-1).to(torch.uint8)
+    return ids, probs
+
+
+class HistoryRing:
+    """Per-slot ring of the last `ring_len` real tokens, most recent first.
+
+    Row 0 is the ctx token, rows `1..n_hist` the history (D6). `count` is the
+    number of valid rows; a reset only zeroes it (stale rows are never read,
+    `assemble_inputs` masks by `count`).
+    """
+
+    def __init__(self, n_slots: int, ring_len: int, device: torch.device | str):
+        self.n_slots, self.ring_len = n_slots, ring_len
+        R = ring_len
+        self.ids = torch.zeros(n_slots, R, NUM_LAYERS, TOP_M, dtype=torch.uint8, device=device)
+        self.probs = torch.zeros(n_slots, R, NUM_LAYERS, TOP_M, dtype=torch.float16, device=device)
+        self.tok = torch.zeros(n_slots, R, dtype=torch.int64, device=device)
+        self.role = torch.zeros(n_slots, R, dtype=torch.int8, device=device)
+        self.it = torch.zeros(n_slots, R, dtype=torch.int64, device=device)
+        self.count = torch.zeros(n_slots, dtype=torch.int64, device=device)
+
+    def reset(self, slots: torch.Tensor) -> None:
+        self.count.index_fill_(0, slots, 0)
+
+    def push(
+        self,
+        slots: torch.Tensor,
+        new_ids: torch.Tensor,
+        new_probs: torch.Tensor,
+        new_tok: torch.Tensor,
+        new_role: torch.Tensor,
+        new_it: torch.Tensor,
+        n_new: torch.Tensor,
+    ) -> None:
+        """Push `n_new[b]` rows (chronological, left-aligned in dim 1 of
+        `new_*`, padded to any width P) into slot `slots[b]`. Slots must be
+        distinct; `n_new == 0` leaves a slot unchanged. No host sync."""
+        R = self.ring_len
+        B, P = new_tok.shape
+        j = torch.arange(R, device=slots.device)[None, :]
+        nn_ = n_new[:, None]
+        from_new = j < nn_
+        new_idx = (nn_ - 1 - j).clamp(0, P - 1)
+        old_idx = (j - nn_).clamp(0, R - 1)
+
+        def merge(old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+            extra = (1,) * (old.dim() - 2)
+            ni = new_idx.view(B, R, *extra).expand(B, R, *new.shape[2:])
+            oi = old_idx.view(B, R, *extra).expand(B, R, *old.shape[2:])
+            f = from_new.view(B, R, *extra)
+            return torch.where(f, new.gather(1, ni), old.gather(1, oi))
+
+        for name, new in (
+            ("ids", new_ids),
+            ("probs", new_probs),
+            ("tok", new_tok),
+            ("role", new_role),
+            ("it", new_it),
+        ):
+            buf = getattr(self, name)
+            buf.index_copy_(0, slots, merge(buf.index_select(0, slots), new.to(buf.dtype)))
+        self.count.index_copy_(
+            0, slots, (self.count.index_select(0, slots) + n_new).clamp(max=R)
+        )
+
+
+def assemble_inputs(
+    ring: HistoryRing,
+    slots: torch.Tensor,
+    it_self: int | torch.Tensor,
+    n_hist: int,
+    embed_weight: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
+    """Predictor inputs other than `drafter_hidden` / `draft_token_ids` for
+    the requests in `slots` (D6). `it_self` = the iteration the forecast's
+    depth 0 targets (`s + 1`). Padding follows the training loader: zeros for
+    ids/probs/token/role/offset where `hist_valid` is False."""
+    cnt = ring.count.index_select(0, slots)
+    out = {
+        "ctx_prob_ids": ring.ids.index_select(0, slots)[:, 0],
+        "ctx_probs": ring.probs.index_select(0, slots)[:, 0],
+    }
+    if n_hist == 0:
+        return out
+    h = slice(1, 1 + n_hist)
+    valid = (torch.arange(1, 1 + n_hist, device=slots.device)[None, :] < cnt[:, None])
+    v4 = valid[:, :, None, None]
+    ids = ring.ids.index_select(0, slots)[:, h]
+    probs = ring.probs.index_select(0, slots)[:, h]
+    tok = torch.where(valid, ring.tok.index_select(0, slots)[:, h], 0)
+    role = torch.where(valid, ring.role.index_select(0, slots)[:, h], 0)
+    it = ring.it.index_select(0, slots)[:, h]
+    off = (it_self - 1 - it).clamp(0, OFFSET_CAP)
+    off = torch.where(role == ROLE_PROMPT, OFFSET_CAP, off)
+    off = torch.where(valid, off, 0)
+    out.update(
+        hist_prob_ids=torch.where(v4, ids, 0),
+        hist_probs=torch.where(v4, probs, 0),
+        hist_role=role.to(torch.int8),
+        hist_offset=off.to(torch.int8),
+        hist_valid=valid,
+        hist_tok=tok,
+    )
+    if embed_weight is not None:
+        out["hist_token_emb"] = embed_weight[tok]
+    return out
+
+
+def predictor_kwargs(inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """`assemble_inputs` output -> the predictor's history keyword args."""
+    return {k: v for k, v in inputs.items() if k.startswith("hist_") and k != "hist_tok"}
+
+
+def depth_masks(logits: torch.Tensor, top_m: int, h_use: int) -> torch.Tensor:
+    """(B, T, 40, 256) logits -> (B, NUM_KEYS) int32: bit `d` of key
+    `l*256 + e` set iff `e` is in the top-`top_m` of token `d`, layer `l`,
+    for `d < h_use`. Cast with `.to(torch.int16)` for the D2H copy (keeps the
+    low 16 bits); the host reads it as uint16."""
+    B = logits.shape[0]
+    idx = logits[:, :h_use].topk(top_m, dim=-1).indices
+    idx = idx + (torch.arange(NUM_LAYERS, device=logits.device) * NUM_EXPERTS).view(
+        1, 1, NUM_LAYERS, 1
+    )
+    sel = torch.zeros(B, h_use, NUM_KEYS, dtype=torch.int32, device=logits.device)
+    sel.scatter_(2, idx.flatten(2), 1)
+    shifts = torch.arange(h_use, device=logits.device, dtype=torch.int32).view(1, -1, 1)
+    return (sel << shifts).sum(1, dtype=torch.int32)
+
+
+def or_masks(masks: np.ndarray, keep: np.ndarray) -> np.ndarray:
+    """OR the per-request uint16 masks of the kept contributors."""
+    if not keep.any():
+        return np.zeros(masks.shape[1], dtype=np.uint16)
+    return np.bitwise_or.reduce(masks[keep], axis=0).astype(np.uint16, copy=False)
+
+
+def truth_mask(
+    routing_by_depth: Sequence[np.ndarray | None], h_use: int
+) -> np.ndarray:
+    """Per-request truth mask from real routing: entry `d` is the (40, k)
+    top-k expert ids of the token processed `d` iterations after the source
+    iteration's successor, or None past the request's end (clip)."""
+    m = np.zeros(NUM_KEYS, dtype=np.uint16)
+    for d, top in enumerate(routing_by_depth[:h_use]):
+        if top is None:
+            continue
+        keys = (np.arange(NUM_LAYERS)[:, None] * NUM_EXPERTS + top.astype(np.int64)).ravel()
+        m[keys] |= np.uint16(1 << d)
+    return m
+
+
+def depth0_usable_fraction(mask: np.ndarray, lag_layers: int) -> float:
+    """Of a block's depth-0 entries, the fraction whose layer has not run
+    yet when it installs `lag_layers` layer-steps into its target iteration."""
+    d0 = (mask & 1).reshape(NUM_LAYERS, NUM_EXPERTS).sum(1)
+    tot = int(d0.sum())
+    if tot == 0:
+        return 1.0
+    return float(d0[min(max(lag_layers, 0), NUM_LAYERS):].sum()) / tot
+
+
+# --------------------------------------------------------------------------
+# host bookkeeping (D7, D8)
+# --------------------------------------------------------------------------
+class EventLike(Protocol):
+    def query(self) -> bool: ...
+
+
+Contributor = tuple[str, int, int]  # (req_id, slot, generation)
+
+
+class SlotPool:
+    """History-ring slots keyed by request id. A released slot waits in
+    quarantine until the side stream has passed the release point (its
+    `EventLike`), so no pending graph can read a reallocated slot. Every
+    (re)allocation or reset bumps the slot's generation."""
+
+    def __init__(self, n_slots: int):
+        self.n_slots = n_slots
+        self.free: deque[int] = deque(range(n_slots))
+        self.quarantine: deque[tuple[int, EventLike]] = deque()
+        self.gen = np.zeros(n_slots, dtype=np.int64)
+        self.owner: dict[str, int] = {}
+        self.quarantine_waits = 0  # allocations that found quarantine non-empty
+
+    def slot_of(self, req_id: str) -> int | None:
+        return self.owner.get(req_id)
+
+    def identity(self, req_id: str) -> Contributor | None:
+        slot = self.owner.get(req_id)
+        return None if slot is None else (req_id, slot, int(self.gen[slot]))
+
+    def is_current(self, c: Contributor) -> bool:
+        req_id, slot, gen = c
+        return self.owner.get(req_id) == slot and int(self.gen[slot]) == gen
+
+    def _drain(self) -> None:
+        while self.quarantine and self.quarantine[0][1].query():
+            self.free.append(self.quarantine.popleft()[0])
+
+    def alloc(self, req_id: str) -> int:
+        if req_id in self.owner:
+            raise RuntimeError(f"request {req_id!r} already owns a history slot")
+        self._drain()
+        if not self.free:
+            raise RuntimeError(
+                "history slot pool exhausted (raise the quarantine headroom Q): "
+                f"{len(self.owner)} owned, {len(self.quarantine)} quarantined"
+            )
+        if self.quarantine:
+            self.quarantine_waits += 1
+        slot = self.free.popleft()
+        self.gen[slot] += 1
+        self.owner[req_id] = slot
+        return slot
+
+    def release(self, req_id: str, done: EventLike) -> int | None:
+        slot = self.owner.pop(req_id, None)
+        if slot is not None:
+            self.quarantine.append((slot, done))
+        return slot
+
+    def reset(self, req_id: str) -> int | None:
+        slot = self.owner.get(req_id)
+        if slot is not None:
+            self.gen[slot] += 1
+        return slot
+
+
+@dataclass
+class _Block:
+    seq: int
+    src_iter: int
+    t0: int
+    contributors: list[Contributor]
+    bucket: int
+    done: EventLike | None = None
+    d2h_slot: int | None = None
+    host_masks: np.ndarray | None = None  # view into the pinned slot
+    masks: np.ndarray | None = None  # private copy once installed
+    keep: np.ndarray | None = None
+    mask_id: int = -1
+
+
+class MaskSidecar:
+    """Sparse store of forecast masks for replay (D11): each entry is the
+    nonzero key ids (uint16) and their bit masks (uint16). Flushed to
+    `<path>.partNNNN.npz` every `flush_every` entries and at close."""
+
+    def __init__(self, path: str, flush_every: int = 4096):
+        self.path = path
+        self.flush_every = flush_every
+        self._buf: dict[str, np.ndarray] = {}
+        self._part = 0
+        self.n = 0
+
+    def add(self, name: str, mask: np.ndarray) -> None:
+        nz = np.flatnonzero(mask)
+        self._buf[f"{name}.k"] = nz.astype(np.uint16)
+        self._buf[f"{name}.v"] = mask[nz].astype(np.uint16)
+        self.n += 1
+        if len(self._buf) >= 2 * self.flush_every:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._buf:
+            return
+        np.savez_compressed(f"{self.path}.part{self._part:04d}.npz", **self._buf)
+        self._part += 1
+        self._buf = {}
+
+
+def load_mask_sidecar(path: str) -> dict[str, np.ndarray]:
+    """All masks written by `MaskSidecar(path)`, dense uint16 (NUM_KEYS,)."""
+    import glob
+
+    out: dict[str, np.ndarray] = {}
+    for part in sorted(glob.glob(f"{glob.escape(path)}.part*.npz")):
+        with np.load(part) as z:
+            names = {k[:-2] for k in z.files}
+            for n in names:
+                m = np.zeros(NUM_KEYS, dtype=np.uint16)
+                m[z[f"{n}.k"].astype(np.int64)] = z[f"{n}.v"]
+                out[n] = m
+    return out
+
+
+class ForecastSink(Protocol):
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None: ...
+
+
+class ForecastManager:
+    """Host-side lifecycle of forecast blocks (D7, D8, D11).
+
+    `publish` registers a block whose GPU work is in flight (`done` event,
+    pinned `host_masks` view); `poll` installs the newest completed block
+    (superseding older completed ones) at an `iter_expert_waves` entry, never
+    waiting; `invalidate` removes a request from the in-force block (rebuilt
+    by host OR) -- pending blocks are filtered at install through the slot
+    pool's (slot, generation) identity, so a removal needs no GPU access.
+    """
+
+    def __init__(
+        self,
+        card: ForecastCard,
+        sink: ForecastSink,
+        pool: SlotPool,
+        n_d2h: int = 2,
+        write_event: Callable[[dict], None] | None = None,
+        sidecar: MaskSidecar | None = None,
+        num_layers: int = NUM_LAYERS,
+    ):
+        self.card = card
+        self.sink = sink
+        self.pool = pool
+        self.num_layers = num_layers
+        self.write_event = write_event
+        self.sidecar = sidecar
+        self._free_d2h: deque[int] = deque(range(n_d2h))
+        self.pending: deque[_Block] = deque()
+        self.in_force: _Block | None = None
+        self._seq = 0
+        self._mask_id = 0
+        self.stats: dict[str, Any] = {
+            "published": 0,
+            "dropped": 0,
+            "installed": 0,
+            "superseded": 0,
+            "rebuilds": 0,
+            "schedule_violations": 0,
+            "contributors_dropped_at_install": 0,
+            "install_lag_hist": {},
+            "depth0_usable_sum": 0.0,
+            "depth0_usable_count": 0,
+            "buffer_stalls": 0,
+            "buffer_stall_ms": 0.0,
+            "forecast_steps": 0,
+        }
+
+    # -- events -------------------------------------------------------------
+    def _emit(self, rec: dict) -> None:
+        if self.write_event is not None:
+            self.write_event(rec)
+
+    def _new_mask_id(self, mask: np.ndarray) -> int:
+        mid = self._mask_id
+        self._mask_id += 1
+        if self.sidecar is not None:
+            self.sidecar.add(f"m{mid}", mask)
+        return mid
+
+    # -- publication ---------------------------------------------------------
+    def next_seq(self) -> int:
+        seq = self._seq
+        self._seq += 1
+        return seq
+
+    def acquire_d2h(self) -> int | None:
+        return self._free_d2h.popleft() if self._free_d2h else None
+
+    def _release_d2h(self, b: _Block) -> None:
+        if b.d2h_slot is not None:
+            self._free_d2h.append(b.d2h_slot)
+            b.d2h_slot = None
+            b.host_masks = None
+
+    def publish(
+        self,
+        seq: int,
+        src_iter: int,
+        t0: int,
+        contributors: list[Contributor],
+        bucket: int,
+        d2h_slot: int,
+        host_masks: np.ndarray,
+        done: EventLike,
+    ) -> None:
+        self.stats["published"] += 1
+        self.pending.append(
+            _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks)
+        )
+        self._emit({
+            "type": "fc_publish",
+            "seq": seq,
+            "src_iter": src_iter,
+            "t0": t0,
+            "contributors": [list(c) for c in contributors],
+            "bucket": bucket,
+        })
+
+    def drop(self, seq: int, src_iter: int) -> None:
+        self.stats["dropped"] += 1
+        self._emit({"type": "fc_drop", "seq": seq, "src_iter": src_iter})
+
+    # -- install -------------------------------------------------------------
+    def poll(self, now_tick: int, layer_idx: int) -> bool:
+        """Install the newest completed pending block; returns True if one
+        was installed. Called before the layer-step's `bump`/eviction."""
+        done: list[_Block] = []
+        while self.pending and self.pending[0].done is not None and self.pending[0].done.query():
+            done.append(self.pending.popleft())
+        if not done:
+            return False
+        for old in done[:-1]:
+            self._release_d2h(old)
+            self.stats["superseded"] += 1
+            self._emit({"type": "fc_supersede", "seq": old.seq})
+        b = done[-1]
+        assert b.host_masks is not None
+        b.masks = np.array(b.host_masks[: len(b.contributors)], dtype=np.uint16)
+        self._release_d2h(b)
+        b.keep = np.fromiter(
+            (self.pool.is_current(c) for c in b.contributors), bool, len(b.contributors)
+        )
+        self.stats["contributors_dropped_at_install"] += int((~b.keep).sum())
+        mask = or_masks(b.masks, b.keep)
+        if self.sidecar is not None:
+            self.sidecar.add(f"r{b.seq}", b.masks.reshape(-1))
+        b.mask_id = self._new_mask_id(mask)
+        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.in_force = b
+        lag = now_tick - b.t0
+        h = self.stats["install_lag_hist"]
+        h[lag] = h.get(lag, 0) + 1
+        self.stats["installed"] += 1
+        self.stats["depth0_usable_sum"] += depth0_usable_fraction(mask, lag)
+        self.stats["depth0_usable_count"] += 1
+        self._emit({
+            "type": "fc_install",
+            "seq": b.seq,
+            "tick": now_tick,
+            "layer_idx": layer_idx,
+            "t0": b.t0,
+            "kept": [list(c) for c, k in zip(b.contributors, b.keep) if k],
+            "mask_id": b.mask_id,
+        })
+        return True
+
+    # -- lifecycle -------------------------------------------------------------
+    def invalidate(self, req_ids: Sequence[str], reason: str, now_tick: int) -> None:
+        """Remove requests from the in-force block (rebuild). Pending blocks
+        drop them at install via `SlotPool.is_current`, so callers must
+        release or reset the request's slot too."""
+        b = self.in_force
+        if b is None or b.keep is None or b.masks is None or not req_ids:
+            return
+        gone = set(req_ids)
+        removed = [
+            i for i, c in enumerate(b.contributors) if b.keep[i] and c[0] in gone
+        ]
+        if not removed:
+            return
+        b.keep[removed] = False
+        mask = or_masks(b.masks, b.keep)
+        b.mask_id = self._new_mask_id(mask)
+        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.stats["rebuilds"] += 1
+        self._emit({
+            "type": "fc_rebuild",
+            "seq": b.seq,
+            "removed": [list(b.contributors[i]) for i in removed],
+            "reason": reason,
+            "tick": now_tick,
+            "mask_id": b.mask_id,
+        })
+
+    def live_contributors(self) -> set[str]:
+        """Requests the in-force or a pending block still counts on."""
+        out: set[str] = set()
+        b = self.in_force
+        if b is not None and b.keep is not None:
+            out.update(c[0] for c, k in zip(b.contributors, b.keep) if k)
+        for p in self.pending:
+            out.update(c[0] for c in p.contributors if self.pool.is_current(c))
+        return out
+
+    def find_violations(
+        self, scheduled: dict[str, int], finished: set[str]
+    ) -> list[str]:
+        """D8 depth-to-tick check: every live contributor must be scheduled
+        with exactly one token this iteration, or have finished."""
+        return sorted(
+            r
+            for r in self.live_contributors()
+            if r not in finished and scheduled.get(r) != 1
+        )
+
+    def summary(self) -> dict[str, Any]:
+        s = dict(self.stats)
+        s["install_lag_hist"] = dict(sorted(s["install_lag_hist"].items()))
+        n = s["depth0_usable_count"]
+        s["depth0_usable_mean"] = s["depth0_usable_sum"] / n if n else None
+        tot = s["published"] + s["dropped"]
+        s["drop_rate"] = s["dropped"] / tot if tot else 0.0
+        lags = s["install_lag_hist"]
+        if lags:
+            tot_i = sum(lags.values())
+            acc, med = 0, None
+            for lag, c in lags.items():
+                acc += c
+                if acc * 2 >= tot_i:
+                    med = lag
+                    break
+            s["install_lag_median"] = med
+        return s
+
+
+# --------------------------------------------------------------------------
+# events: CUDA or fake
+# --------------------------------------------------------------------------
+class _DoneEvent:
+    def query(self) -> bool:
+        return True
+
+
+class FakeSideStream:
+    """CPU stand-in for the side stream (Gate 1d): work runs inline, but each
+    recorded event completes only when the test advances `completed` past its
+    ticket, so pending-graph and quarantine states can be simulated."""
+
+    def __init__(self, auto_complete: bool = True):
+        self.auto = auto_complete
+        self.issued = 0
+        self.completed = 0
+
+    def record(self) -> EventLike:
+        self.issued += 1
+        ticket = self.issued
+        if self.auto:
+            self.completed = self.issued
+
+        class _Ev:
+            def query(_self) -> bool:  # noqa: N805
+                return self.completed >= ticket
+
+        return _Ev()
+
+    def complete_all(self) -> None:
+        self.completed = self.issued
+
+
+# --------------------------------------------------------------------------
+# per-step plan (built by the runner, or by tests)
+# --------------------------------------------------------------------------
+@dataclass
+class ReqStep:
+    """One request's share of an iteration, in input-batch order.
+
+    Attributes:
+        req_id: Request id.
+        num_tokens: Tokens scheduled this iteration.
+        is_decode: True if this is a decode step (one sampled token), False
+            for a prefill chunk (including the recompute prefill of a resumed
+            request).
+        tail_tok: Ids of the last `<= ring_len` processed tokens, oldest first.
+        tail_role: Their roles (ROLE_PROMPT / ROLE_SAMPLED).
+        tail_capped: True where the offset must saturate (re-seen generated
+            tokens of a recompute prefill).
+    """
+
+    req_id: str
+    num_tokens: int
+    is_decode: bool
+    tail_tok: list[int]
+    tail_role: list[int]
+    tail_capped: list[bool] = field(default_factory=list)
+
+
+@dataclass
+class StepPlan:
+    iteration: int
+    reqs: list[ReqStep]
+    finished: list[str] = field(default_factory=list)
+    preempted: list[str] = field(default_factory=list)
+    resumed: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# runtime (device state + side stream)
+# --------------------------------------------------------------------------
+class ForecastRuntime:
+    """Owns the history ring, capture/drafter buffer sets, pinned D2H slots,
+    the side stream and the predictor (D7). The runner calls `begin_step`
+    before the forward and `end_step` after drafting; the expert-cache
+    offloader calls `capture_layer` per MoE layer and `manager.poll` at every
+    `iter_expert_waves` entry.
+
+    On CPU (tests) pass `fake=FakeSideStream(...)`: side work runs inline and
+    event completion is test-controlled.
+    """
+
+    def __init__(
+        self,
+        card: ForecastCard,
+        manager: ForecastManager,
+        predictor: Callable[..., torch.Tensor],
+        embed_weight: torch.Tensor | None,
+        max_num_seqs: int,
+        quarantine: int,
+        device: torch.device | str,
+        n_buf: int = 2,
+        drafter_dim: int = 2048,
+        hidden_dtype: torch.dtype = torch.bfloat16,
+        logits_dtype: torch.dtype = torch.bfloat16,
+        fake: FakeSideStream | None = None,
+        timing: bool = False,
+        autocast_dtype: torch.dtype | None = None,
+        use_graphs: bool = False,
+    ):
+        self.card = card
+        self.manager = manager
+        self.pool = manager.pool
+        self.predictor = predictor
+        self.embed_weight = embed_weight
+        self.device = torch.device(device)
+        self.max_num_seqs = max_num_seqs
+        self.n_buf = n_buf
+        self.fake = fake
+        self.timing = timing
+        self.autocast_dtype = autocast_dtype
+        self.cuda = self.device.type == "cuda" and fake is None
+        self.use_graphs = use_graphs and self.cuda
+        R = card.ring_len
+        n_slots = max_num_seqs + quarantine
+        # One extra ring slot that no request ever owns: bucket padding rows
+        # point at it (pushing 0 rows), so no real slot is written twice.
+        self.scratch_slot = n_slots
+        self.ring = HistoryRing(n_slots + 1, R, self.device)
+        self.max_rows = max_num_seqs * R
+        self.buckets = _buckets(max_num_seqs)
+        dev, L = self.device, NUM_LAYERS
+        z = functools.partial(torch.zeros, device=dev)
+        self.cap_rows = [z(self.max_rows, dtype=torch.int64) for _ in range(n_buf)]
+        self.cap_logits = [z(L, self.max_rows, NUM_EXPERTS, dtype=logits_dtype) for _ in range(n_buf)]
+        self.cap_topk = [z(L, self.max_rows, TOPK, dtype=torch.int64) for _ in range(n_buf)]
+        self.drafter_hidden = [
+            z(max_num_seqs, card.k_draft, drafter_dim, dtype=hidden_dtype) for _ in range(n_buf)
+        ]
+        self.draft_ids = [z(max_num_seqs, card.k_draft, dtype=torch.int64) for _ in range(n_buf)]
+        # Static per-(buffer set, bucket) inputs/outputs of the two side-stream
+        # programs, so the same code runs eagerly or as a CUDA graph replay.
+        #   hist meta (b, 2 + 4R): slot, n_new, tok[R], role[R], iter[R], row[R]
+        #   forecast meta (2b + 1,): input-batch index[b], slot[b], it_self
+        self._hmeta = {(k, b): z(b, 2 + 4 * R, dtype=torch.int64)
+                       for k in range(n_buf) for b in self.buckets}
+        self._fmeta = {(k, b): z(2 * b + 1, dtype=torch.int64)
+                       for k in range(n_buf) for b in self.buckets}
+        self._bits = {(k, b): z(b, NUM_KEYS, dtype=torch.int16)
+                      for k in range(n_buf) for b in self.buckets}
+        self._graphs: dict[tuple[str, int, int], Any] = {}
+        n_d2h = len(manager._free_d2h)
+        self.d2h = [
+            torch.zeros(max_num_seqs, NUM_KEYS, dtype=torch.int16, pin_memory=self.cuda)
+            for _ in range(n_d2h)
+        ]
+        self.d2h_np = [t.numpy().view(np.uint16) for t in self.d2h]
+        self.side_stream = torch.cuda.Stream(device=dev) if self.cuda else None
+        self.ev_side_done: dict[int, EventLike] = {}
+        self._step: StepPlan | None = None
+        self._set = 0
+        self._n_rows = 0
+        self._hbucket = 0
+        self._pending_resets: list[int] = []
+        self._decode_idx: list[int] = []  # input-batch indices of decode reqs
+        self._stall_timers: list[tuple[Any, Any]] = []
+        # T runs (PLAN D9/D11): log each decode request's real top-8 per
+        # iteration (`fc_route`) so replay can build truth blocks for the
+        # same contributors. Costs a host sync per iteration.
+        self.log_routes = False
+        self._route_rows: list[tuple[str, int]] = []
+
+    # -- events ---------------------------------------------------------------
+    def _record_side(self) -> EventLike:
+        if self.fake is not None:
+            return self.fake.record()
+        if not self.cuda:
+            return _DoneEvent()
+        ev = torch.cuda.Event()
+        ev.record(self.side_stream)
+        return ev
+
+    def _stall_wait(self, it: int) -> None:
+        """Main stream must not overwrite buffer set `it % n_buf` before the
+        side stream's last reader of it (iteration `it - n_buf`) is done."""
+        prev = self.ev_side_done.pop(it - self.n_buf, None)
+        if prev is None:
+            return
+        if not prev.query():
+            self.manager.stats["buffer_stalls"] += 1
+            if self.cuda and self.timing:
+                t0 = torch.cuda.Event(enable_timing=True)
+                t1 = torch.cuda.Event(enable_timing=True)
+                t0.record()
+                torch.cuda.current_stream().wait_event(prev)  # type: ignore[arg-type]
+                t1.record()
+                self._stall_timers.append((t0, t1))
+                return
+        if self.cuda:
+            torch.cuda.current_stream().wait_event(prev)  # type: ignore[arg-type]
+
+    def drain_stall_timers(self) -> None:
+        keep = []
+        for t0, t1 in self._stall_timers:
+            if t1.query():
+                self.manager.stats["buffer_stall_ms"] += t0.elapsed_time(t1)
+            else:
+                keep.append((t0, t1))
+        self._stall_timers = keep
+
+    def _h2d(self, dst: torch.Tensor, rows: list[list[int]] | list[int]) -> None:
+        src = torch.tensor(rows, dtype=torch.int64)
+        if self.cuda:
+            src = src.pin_memory()
+        dst.copy_(src, non_blocking=self.cuda)
+
+    # -- step start ---------------------------------------------------------------
+    def begin_step(self, plan: StepPlan, now_tick: int) -> torch.Tensor | None:
+        """Lifecycle (D8) and capture staging. Returns the device tensor of
+        forward-token row indices to capture (`None` if nothing to capture)."""
+        mgr, pool = self.manager, self.pool
+        it = plan.iteration
+        gone = list(plan.finished) + list(plan.preempted)
+        # D8: violation check against this iteration's schedule, before the
+        # lifecycle removals below change the contributor set.
+        scheduled = {r.req_id: r.num_tokens for r in plan.reqs if r.is_decode}
+        violations = mgr.find_violations(scheduled, set(gone))
+        if gone:
+            mgr.invalidate(plan.finished, "finish", now_tick)
+            mgr.invalidate(plan.preempted, "preempt", now_tick)
+            last = self.ev_side_done.get(it - 1) or _DoneEvent()
+            for r in gone:
+                pool.release(r, last)
+        if violations:
+            mgr.stats["schedule_violations"] += len(violations)
+            mgr.invalidate(violations, "violation", now_tick)
+            for r in violations:
+                s = pool.reset(r)
+                if s is not None:
+                    self._pending_resets.append(s)
+        for r in plan.reqs:
+            if pool.slot_of(r.req_id) is None:
+                self._pending_resets.append(pool.alloc(r.req_id))
+        self._step = plan
+        k = self._set = it % self.n_buf
+        self._stall_wait(it)
+        # capture rows: each request's last <= ring_len processed tokens
+        R = self.card.ring_len
+        rows: list[int] = []
+        meta: list[list[int]] = []
+        start = 0
+        self._decode_idx = []
+        self._route_rows = []
+        for i, r in enumerate(plan.reqs):
+            n = min(r.num_tokens, R, len(r.tail_tok))
+            first = len(rows)
+            rows.extend(range(start + r.num_tokens - n, start + r.num_tokens))
+            start += r.num_tokens
+            slot = pool.slot_of(r.req_id)
+            assert slot is not None
+            capped = (r.tail_capped or [False] * len(r.tail_tok))[len(r.tail_tok) - n:]
+            pad = [0] * (R - n)
+            tail = slice(len(r.tail_tok) - n, None)
+            meta.append(
+                [slot, n]
+                + list(r.tail_tok[tail]) + pad
+                + list(r.tail_role[tail]) + pad
+                + [CAPPED_ITER if c else it for c in capped] + pad
+                + list(range(first, first + n)) + pad
+            )
+            if r.is_decode:
+                self._decode_idx.append(i)
+                if n:
+                    self._route_rows.append((r.req_id, first + n - 1))
+        if len(rows) > self.max_rows:
+            raise RuntimeError(f"{len(rows)} capture rows > {self.max_rows}")
+        self._n_rows = len(rows)
+        b = self._hbucket = _bucket_of(len(meta), self.buckets) if meta else 0
+        if b:
+            meta += [[self.scratch_slot] + [0] * (1 + 4 * R)] * (b - len(meta))
+            self._h2d(self._hmeta[(k, b)], meta)
+        if not rows:
+            return None
+        cap = self.cap_rows[k]
+        self._h2d(cap[: len(rows)], rows)
+        return cap[: len(rows)]
+
+    # -- forward-time capture (called from iter_expert_waves) ----------------------
+    def capture_layer(
+        self, layer_idx: int, router_logits: torch.Tensor, topk_ids: torch.Tensor
+    ) -> None:
+        if self._step is None or self._n_rows == 0:
+            return
+        k, n = self._set, self._n_rows
+        rows = self.cap_rows[k][:n]
+        torch.index_select(router_logits, 0, rows, out=self.cap_logits[k][layer_idx, :n])
+        torch.index_select(topk_ids.long(), 0, rows, out=self.cap_topk[k][layer_idx, :n])
+
+    def drafter_buffer(self) -> torch.Tensor:
+        """The proposer writes `(B, K, drafter_dim)` step hiddens here (D6)."""
+        return self.drafter_hidden[self._set]
+
+    # -- step end (side stream) -----------------------------------------------------
+    def end_step(
+        self,
+        draft_token_ids: torch.Tensor | None,
+        now_tick: int,
+        drafted: bool,
+    ) -> None:
+        """Enqueue hist_update (always) and the forecast (decode requests and a
+        free D2H slot) on the side stream, gated on the main stream's work so
+        far. `now_tick` is the engine tick after the iteration's last layer
+        (the published block's `T0`)."""
+        plan = self._step
+        if plan is None:
+            return
+        k = self._set
+        it = plan.iteration
+        mgr = self.manager
+        if self.log_routes and self._route_rows and mgr.write_event is not None:
+            top = self.cap_topk[k][:, : self._n_rows].to(torch.uint8).cpu()
+            for req_id, row in self._route_rows:
+                mgr.write_event({
+                    "type": "fc_route", "iter": it, "req": req_id,
+                    "top8": top[:, row].tolist(),
+                })
+        if drafted and draft_token_ids is not None and len(plan.reqs):
+            self.draft_ids[k][: draft_token_ids.shape[0]].copy_(draft_token_ids)
+        dec = list(self._decode_idx) if drafted else []
+        seq = d2h = None
+        if dec:
+            seq = mgr.next_seq()
+            d2h = mgr.acquire_d2h()
+            if d2h is None:
+                mgr.drop(seq, it)
+        run_forecast = bool(dec) and d2h is not None
+        contributors: list[Contributor] = []
+        fb = 0
+        if run_forecast:
+            contributors = [
+                self.pool.identity(plan.reqs[i].req_id) for i in dec  # type: ignore[misc]
+            ]
+            fb = _bucket_of(len(dec), self.buckets)
+            pad = fb - len(dec)
+            self._h2d(
+                self._fmeta[(k, fb)],
+                dec + [0] * pad + [c[1] for c in contributors] + [self.scratch_slot] * pad
+                + [it + 1],
+            )
+        if self.cuda:
+            assert self.side_stream is not None
+            main_done = torch.cuda.Event()
+            main_done.record()
+            self.side_stream.wait_event(main_done)
+            ctx: Any = torch.cuda.stream(self.side_stream)
+        else:
+            ctx = contextlib.nullcontext()
+        with ctx:
+            self._apply_resets()
+            if self._hbucket:
+                self._run("hist", k, self._hbucket)
+            done = None
+            if run_forecast:
+                assert d2h is not None
+                self._run("forecast", k, fb)
+                self.d2h[d2h][: len(dec)].copy_(
+                    self._bits[(k, fb)][: len(dec)], non_blocking=self.cuda
+                )
+                done = self._record_side()
+            self.ev_side_done[it] = self._record_side()
+        if run_forecast:
+            assert seq is not None and d2h is not None and done is not None
+            mgr.stats["forecast_steps"] += 1
+            mgr.publish(
+                seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
+            )
+        self._step = None
+
+    def _apply_resets(self) -> None:
+        if self._pending_resets:
+            s = torch.tensor(self._pending_resets, dtype=torch.int64)
+            self.ring.reset(s.to(self.device, non_blocking=self.cuda))
+            self._pending_resets = []
+
+    # -- side-stream programs (eager or CUDA graph) ---------------------------------
+    def _run(self, kind: str, k: int, b: int) -> None:
+        g = self._graphs.get((kind, k, b))
+        if g is not None:
+            g.replay()
+        elif kind == "hist":
+            self._hist_impl(k, b)
+        else:
+            self._forecast_impl(k, b)
+
+    def _hist_impl(self, k: int, b: int) -> None:
+        R = self.card.ring_len
+        m = self._hmeta[(k, b)]
+        ids, probs = reduce_router_rows(self.cap_logits[k], self.cap_topk[k])
+        ids, probs = ids.transpose(0, 1), probs.transpose(0, 1)  # (rows, L, 32)
+        ri = m[:, 2 + 3 * R : 2 + 4 * R]
+        self.ring.push(
+            m[:, 0], ids[ri], probs[ri], m[:, 2 : 2 + R], m[:, 2 + R : 2 + 2 * R],
+            m[:, 2 + 2 * R : 2 + 3 * R], m[:, 1],
+        )
+
+    def _forecast_impl(self, k: int, b: int) -> None:
+        card = self.card
+        m = self._fmeta[(k, b)]
+        dec, slots, it_self = m[:b], m[b : 2 * b], m[2 * b]
+        inp = assemble_inputs(self.ring, slots, it_self, card.n_hist, self.embed_weight)
+        hid = self.drafter_hidden[k].index_select(0, dec)
+        dids = self.draft_ids[k].index_select(0, dec)
+        kw = predictor_kwargs(inp)
+        if self.autocast_dtype is not None:
+            with torch.autocast(self.device.type, dtype=self.autocast_dtype, cache_enabled=False):
+                logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
+        else:
+            logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
+        self._bits[(k, b)].copy_(depth_masks(logits.float(), card.top_m, card.h_use))
+
+    def capture_graphs(self) -> None:
+        """Capture `hist` and `forecast` for every (buffer set, bucket), once,
+        before serving (Gate 3-pre checks replay == eager). The static inputs
+        hold padding only, so warm-up/capture never touch a real slot."""
+        if not self.use_graphs:
+            return
+        pool = torch.cuda.graph_pool_handle()
+        stream = self.side_stream
+        assert stream is not None
+        for k in range(self.n_buf):
+            for b in self.buckets:
+                self._hmeta[(k, b)].zero_()
+                self._hmeta[(k, b)][:, 0] = self.scratch_slot
+                f = self._fmeta[(k, b)]
+                f.zero_()
+                f[b : 2 * b] = self.scratch_slot
+                for kind, fn in (("hist", self._hist_impl), ("forecast", self._forecast_impl)):
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        for _ in range(2):
+                            fn(k, b)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=pool, stream=stream):
+                        fn(k, b)
+                    self._graphs[(kind, k, b)] = g
+        torch.cuda.synchronize()
+
+
+def _buckets(max_num_seqs: int) -> list[int]:
+    out, n = [], 1
+    while n < max_num_seqs:
+        out.append(n)
+        n *= 2
+    return out + [max_num_seqs]
+
+
+def _bucket_of(n: int, buckets: list[int]) -> int:
+    for b in buckets:
+        if b >= n:
+            return b
+    raise ValueError(f"batch {n} exceeds max_num_seqs {buckets[-1]}")
+
+
+def forecast_env() -> dict[str, str]:
+    """The env knobs this module reads (documented in PLAN D4/D7)."""
+    keys = (
+        "VLLM_MTP_DRAFT_ONLY",
+        "VLLM_MTP_FORECAST_MODEL",
+        "VLLM_MTP_FORECAST_H_USE",
+        "VLLM_MTP_FORECAST_TOP_M",
+        "VLLM_MTP_FORECAST_NBUF",
+        "VLLM_MTP_FORECAST_QUARANTINE",
+    )
+    return {k: os.environ[k] for k in keys if k in os.environ}

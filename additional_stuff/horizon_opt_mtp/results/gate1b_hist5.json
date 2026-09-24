@@ -1,0 +1,18 @@
+{
+  "gate": "1b-cpu",
+  "model": "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256-priorfix-hist5",
+  "inputs": [
+    "ctx_prob_ids",
+    "ctx_probs",
+    "draft_token_ids",
+    "drafter_hidden",
+    "hist_offset",
+    "hist_prob_ids",
+    "hist_probs",
+    "hist_role",
+    "hist_token_emb",
+    "hist_valid"
+  ],
+  "max_abs_delta": 3.0517578125e-05,
+  "pass": true
+}

@@ -969,15 +969,276 @@ class BeladyEviction(VectorizedEvictionPolicy):
         return -self._table.next_use[f.key_id].astype(np.float64)
 
 
+_FC_NEVER = np.iinfo(np.int64).max
+# Unpredicted keys score `_FC_NEG_BIG + <recency>`, below every predicted key.
+# Integers stay exact in float64 up to 2**53, so the LRU/LFU order inside the
+# tier is exact for any realistic tick count.
+_FC_NEG_BIG = -4.0e15
+_FC_MAX_DEPTHS = 16
+
+
+def _lowest_bit_table() -> np.ndarray:
+    """uint16 -> index of its lowest set bit (16 for 0)."""
+    v = np.arange(1 << _FC_MAX_DEPTHS, dtype=np.int64)
+    out = np.full(v.shape, _FC_MAX_DEPTHS, dtype=np.int64)
+    for d in range(_FC_MAX_DEPTHS - 1, -1, -1):
+        out[(v >> d) & 1 == 1] = d
+    return out
+
+
+_LOWEST_BIT = _lowest_bit_table()
+# `_FC_KEEP_BITS[d]` clears depth bits below `d` (d = 16 clears all).
+_FC_KEEP_BITS = np.array(
+    [~((1 << d) - 1) & 0xFFFF for d in range(_FC_MAX_DEPTHS + 1)], dtype=np.int64
+)
+
+
+class HorizonOPTEviction(VectorizedEvictionPolicy):
+    """Horizon-OPT over the in-force MTP forecast block (agents_horizon_opt_MTP
+    PLAN D5); same semantics as `simulator_for_caching`'s
+    `score_horizon_opt_lru`.
+
+    A block is a per-key uint16 depth mask (bit `d` = predicted in the
+    `d`-th iteration after the block's source iteration) plus `T0`, the engine
+    tick at which that first target iteration begins. Depth `d` of key
+    `(l, e)` is used at tick `T0 + d*L + l + 1` (`bump` increments the tick
+    before the layer's eviction). A key's next predicted tick is its first
+    depth tick not yet passed; keys with one are evicted farthest-first, keys
+    without one go first, LRU among them. Like the simulator, which advances
+    a key only after its step, a key predicted for the executing layer-step
+    keeps that tick through the step's own eviction.
+
+    Cost model (PLAN D7): every layer runs once per iteration, so between two
+    iteration starts a key's tick is consumed at most once. Each iteration
+    start (and each install/rebuild) stores every key's first and second
+    usable depth ticks; `on_step` then only swaps first <- second for the
+    previous layer's just-consumed keys (one masked copy over E entries).
+    Ticks are stored as `_OFF - tick` (NaN = unpredicted): ordering by that
+    equals ordering by `-(tick - now)`, and since it exceeds any `last_used`,
+    one `fmax(q[kid], last_used)` scores both tiers.
+    """
+
+    features = frozenset({"key_id", "last_used"})
+    _OFF = -_FC_NEG_BIG
+
+    def __init__(self, tiebreak_key_id: bool = False) -> None:
+        # Offline only (Gate 2b): break score ties by lower key id first, the
+        # simulator's rule, instead of the engine's candidate (slot) order.
+        self.tiebreak_key_id = tiebreak_key_id
+        self._num_experts: int | None = None
+        self._num_layers: int | None = None
+        self._mask: np.ndarray | None = None  # (L, E) int64 copy of the block
+        self._q1: np.ndarray | None = None
+        self._q2: np.ndarray | None = None
+        self._t0 = 0
+        self._recomputed_at = 0  # threshold tick of the last full recompute
+        self._prev_layer: int | None = None
+
+    def bind_num_experts(self, num_experts: int) -> None:
+        self._num_experts = num_experts
+
+    def bind_num_layers(self, num_layers: int) -> None:
+        self._num_layers = num_layers
+
+    @property
+    def has_block(self) -> bool:
+        return self._mask is not None
+
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+        """Install (or rebuild) the in-force block. `now_tick` is the tick of
+        the last executed layer-step, so the earliest tick still usable is
+        `now_tick + 1`: depth entries of already-executed layers are dropped,
+        which is how a late install is honoured."""
+        E, L = self._num_experts, self._num_layers
+        assert E is not None and L is not None
+        if mask.shape != (L * E,):
+            raise ValueError(f"forecast mask shape {mask.shape} != ({L * E},)")
+        self._mask = mask.astype(np.int64).reshape(L, E)
+        self._t0 = int(t0)
+        self._recompute(now_tick + 1)
+
+    def clear_forecast(self) -> None:
+        self._mask = self._q1 = self._q2 = None
+
+    def _recompute(self, threshold: int) -> None:
+        """q1/q2 := _OFF - (first/second depth tick >= threshold), NaN if none."""
+        L = self._num_layers
+        assert self._mask is not None and L is not None
+        base = (self._t0 + 1 + np.arange(L, dtype=np.int64))[:, None]
+        dmin = np.clip(-((base - threshold) // L), 0, _FC_MAX_DEPTHS)
+        m1 = self._mask & _FC_KEEP_BITS[dmin]
+        m2 = m1 & (m1 - 1)
+        off = self._OFF - base
+        q1 = (off - _LOWEST_BIT[m1] * L).astype(np.float64)
+        q2 = (off - _LOWEST_BIT[m2] * L).astype(np.float64)
+        q1[m1 == 0] = np.nan
+        q2[m2 == 0] = np.nan
+        self._q1, self._q2 = q1.reshape(-1), q2.reshape(-1)
+        self._recomputed_at = threshold
+
+    def on_step(self, layer: int, tick: int) -> None:
+        """Called by `_GlobalExpertCache.bump` once per layer-step, after the
+        tick increment and before the step's eviction."""
+        prev = self._prev_layer
+        self._prev_layer = layer
+        if self._mask is None:
+            return
+        L = self._num_layers
+        assert L is not None
+        if (layer == 0 and tick != self._recomputed_at) or tick - self._recomputed_at >= L:
+            self._recompute(tick)
+        elif prev is not None and tick > self._recomputed_at:
+            E = self._num_experts
+            assert E is not None and self._q1 is not None and self._q2 is not None
+            q1 = self._q1[prev * E : (prev + 1) * E]
+            np.copyto(q1, self._q2[prev * E : (prev + 1) * E], where=q1 == self._OFF - (tick - 1))
+
+    def next_tick(self, key_ids: np.ndarray, now: int | None = None) -> np.ndarray:
+        """Next predicted tick per key id (`_FC_NEVER` if none)."""
+        out = np.full(len(key_ids), _FC_NEVER, dtype=np.int64)
+        if self._q1 is None:
+            return out
+        q = self._q1[key_ids]
+        ok = ~np.isnan(q)
+        out[ok] = (self._OFF - q[ok]).astype(np.int64)
+        return out
+
+    @property
+    def _next(self) -> np.ndarray | None:
+        """Next predicted tick of every key (as of the last `on_step`)."""
+        if self._q1 is None:
+            return None
+        return self.next_tick(np.arange(self._q1.shape[0]))
+
+    def _unpredicted_order(self, f: VictimFeatures, ctx: EvictionContext) -> np.ndarray:
+        """Order inside the unpredicted tier (smaller evicted first)."""
+        return f.last_used
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        kid = f.key_ids_or_derive(keys, self._num_experts or 0)
+        unpred = self._unpredicted_order(f, ctx)
+        if self.tiebreak_key_id:
+            # 2**14 > any key id; both tiers stay exact integers in float64.
+            base = _FC_NEG_BIG + (unpred * 16384.0 + kid)
+            if self._q1 is None:
+                return base
+            q = self._q1[kid]
+            return np.where(np.isnan(q), base, (q - self._OFF) * 16384.0 + kid)
+        if self._q1 is None:
+            return unpred
+        return np.fmax(self._q1[kid], unpred)
+
+
+class HorizonOPTLFUEviction(HorizonOPTEviction):
+    """`horizon_opt_lfu`: as `HorizonOPTEviction`, but the unpredicted tier is
+    least-frequently-used first, ties least-recently-used (the simulator's
+    `score_horizon_opt_lfu`)."""
+
+    features = frozenset({"key_id", "last_used", "freq"})
+
+    def __init__(self, tiebreak_key_id: bool = False) -> None:
+        if tiebreak_key_id:
+            raise ValueError("horizon_opt_lfu has no exact key-id tie-break")
+        super().__init__()
+
+    def _unpredicted_order(self, f: VictimFeatures, ctx: EvictionContext) -> np.ndarray:
+        return f.freq * (ctx.tick + 1) + f.last_used
+
+
+class ShadowEviction(VectorizedEvictionPolicy):
+    """Scores `primary` and `shadow` on every eviction but returns only the
+    primary's order (PLAN D9, arm A2f: the full cost of the forecast path
+    except the decision). Binding, `on_forecast` and `on_step` are forwarded
+    to both, so the shadow's state (horizon-OPT's next ticks) is maintained
+    exactly as if it were deciding. Policies needing `on_reference` /
+    `on_admit` / `on_evict` are rejected."""
+
+    def __init__(
+        self, primary: VectorizedEvictionPolicy, shadow: VectorizedEvictionPolicy
+    ) -> None:
+        base = VectorizedEvictionPolicy
+        for ev in (primary, shadow):
+            for hook in ("on_reference", "on_admit", "on_evict"):
+                if getattr(type(ev), hook) is not getattr(base, hook):
+                    # Forwarding them would put every shadow cell on bump()'s
+                    # per-step key-array path; no arm of this study needs it.
+                    raise ValueError(f"ShadowEviction does not forward {hook}")
+        self.primary = primary
+        self.shadow = shadow
+        self.shadow_calls = 0
+
+    def _both(self) -> tuple[VectorizedEvictionPolicy, VectorizedEvictionPolicy]:
+        return self.primary, self.shadow
+
+    @property
+    def features(self) -> frozenset[str]:  # type: ignore[override]
+        return self.primary.features | self.shadow.features
+
+    def bind_num_experts(self, num_experts: int) -> None:
+        for ev in self._both():
+            if hasattr(ev, "bind_num_experts"):
+                ev.bind_num_experts(num_experts)
+
+    def bind_num_layers(self, num_layers: int) -> None:
+        for ev in self._both():
+            if hasattr(ev, "bind_num_layers"):
+                ev.bind_num_layers(num_layers)
+
+    def bind_capacity(self, capacity: int) -> None:
+        for ev in self._both():
+            if hasattr(ev, "bind_capacity"):
+                ev.bind_capacity(capacity)
+
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+        for ev in self._both():
+            if hasattr(ev, "on_forecast"):
+                ev.on_forecast(mask, t0, now_tick)
+
+    @property
+    def has_block(self) -> bool:
+        return getattr(self.shadow, "has_block", False)
+
+    def next_tick(self, key_ids: np.ndarray, now: int | None = None) -> np.ndarray:
+        return self.shadow.next_tick(key_ids, now)  # type: ignore[attr-defined]
+
+    def on_step(self, layer: int, tick: int) -> None:
+        for ev in self._both():
+            if hasattr(ev, "on_step"):
+                ev.on_step(layer, tick)
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        self.shadow.score(keys, f, ctx)
+        self.shadow_calls += 1
+        return self.primary.score(keys, f, ctx)
+
+
 _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "lfu": LFUEviction,
     "lru": LRUEviction,
     "mru": MRUEviction,
     "opt": BeladyEviction,
+    "horizon_opt": HorizonOPTEviction,
+    "horizon_opt_lfu": HorizonOPTLFUEviction,
 }
 
 
 def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
+    if name.startswith("shadow(") and name.endswith(")"):
+        primary, sep, shadow = name[len("shadow(") : -1].partition(",")
+        if not sep:
+            raise ValueError(f"shadow policy must be 'shadow(primary,shadow)', got {name!r}")
+        p = create_eviction(primary.strip(), distance_weight)
+        s = create_eviction(shadow.strip(), distance_weight)
+        if not (
+            isinstance(p, VectorizedEvictionPolicy)
+            and isinstance(s, VectorizedEvictionPolicy)
+        ):
+            raise ValueError(f"{name!r}: both policies must be vectorized")
+        return ShadowEviction(p, s)
     if ":" in name:
         return _load_custom_eviction(name)
     if name not in _EVICTION_REGISTRY:
@@ -990,6 +1251,8 @@ def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
         return MRUEviction()
     if name == "opt":
         return BeladyEviction(os.environ.get("VLLM_EXPERT_CACHE_ORACLE_TABLE", ""))
+    if name in ("horizon_opt", "horizon_opt_lfu"):
+        return _EVICTION_REGISTRY[name]()
     return _EVICTION_REGISTRY[name](distance_weight=distance_weight)
 
 
@@ -1246,6 +1509,10 @@ class _GlobalExpertCache:
             if isinstance(ev, VectorizedEvictionPolicy)
             and type(ev).on_live_prediction is not VectorizedEvictionPolicy.on_live_prediction
         ]
+        # agents_horizon_opt_MTP: `on_step(layer_idx, tick)` for policies
+        # that only need the clock (horizon-OPT's next-tick advance), without
+        # `on_reference`'s per-step key arrays. Empty for every other policy.
+        self._step_policies = [ev for ev in all_policies if hasattr(ev, "on_step")]
         self.per_expert_bytes = per_expert_bytes
         self.freq_decay = freq_decay
         self._cuda = device.type == "cuda"
@@ -1317,6 +1584,11 @@ class _GlobalExpertCache:
         # P12g: how often the horizon tier changed the eviction choice.
         self.horizon_saves = 0
         self.horizon_save_calls = 0
+        # agents_horizon_opt_MTP: cheap always-on counters for the basic stats
+        # JSON; `evictions_of_forecast` = prefill-policy victims the decode
+        # policy's in-force forecast still predicted (PLAN D5).
+        self.evictions_by_bucket: dict[str, int] = defaultdict(int)
+        self.evictions_of_forecast = 0
         self.freq: MutableMapping = _SlotMirrorMap(self, self._slot_freq)
         self.last_used: MutableMapping = _SlotMirrorMap(self, self._slot_last_used)
         self._tick = 0  # monotonic, bumped once per `bump()` call; "now" for LRU/MRU
@@ -1428,6 +1700,9 @@ class _GlobalExpertCache:
             )
         if self._cuda:
             self._copy_stream = torch.cuda.Stream(device=self.device)
+        for ev in (self.eviction, self.eviction_prefill, *self.eviction_by_btype.values()):
+            if hasattr(ev, "bind_num_layers"):
+                ev.bind_num_layers(len(self._layer_idx_of))
         for layer_name, module in self.layer_module.items():
             # Leave params pointing at a valid (empty) GPU view and no
             # resident experts until the first `publish()` call for that
@@ -1447,6 +1722,8 @@ class _GlobalExpertCache:
 
     def bump(self, layer: str, gids: list[int]) -> None:
         self._tick += 1
+        for ev in self._step_policies:
+            ev.on_step(self._layer_idx_of[layer], self._tick)
         if self.freq_decay != 1.0 and self._tick % self._DECAY_INTERVAL == 0:
             for k in self.freq:
                 self.freq[k] *= self.freq_decay
@@ -1598,10 +1875,23 @@ class _GlobalExpertCache:
             max_freq=max(1, self._max_freq),
         )
         ev = self._eviction_for(bucket, btype)
-        fast = self._pick_victims_fast(count, horizon, ctx, ev)
-        if fast is not None:
-            return fast
-        return self._pick_victims_slow(count, horizon, ctx, ev)
+        victims = self._pick_victims_fast(count, horizon, ctx, ev)
+        if victims is None:
+            victims = self._pick_victims_slow(count, horizon, ctx, ev)
+        self.evictions_by_bucket[bucket] += len(victims)
+        fc = self.eviction
+        if bucket == "prefill" and ev is not fc and getattr(fc, "has_block", False):
+            # PLAN D5: prefill steps never read the forecast; count what it costs.
+            ids = np.fromiter(
+                (self._layer_idx_of[k[0]] * self.global_num_experts + k[1]
+                 for k in victims),
+                np.int64,
+                len(victims),
+            )
+            self.evictions_of_forecast += int(
+                (fc.next_tick(ids, self._tick) != _FC_NEVER).sum()  # type: ignore[attr-defined]
+            )
+        return victims
 
     def _pick_victims_slow(
         self,
@@ -2582,6 +2872,20 @@ class ExpertCacheOffloader(BaseOffloader):
             or self._trace_path
         )
 
+        # agents_horizon_opt_MTP (PLAN D10): latency runs need counters
+        # WITHOUT `_detailed_stats` (its layer-0 sync cost +5.8% TPOT). A
+        # daemon thread rewrites the JSON shortly after the counters change,
+        # so a snapshot taken once the server is idle is exact.
+        self._basic_stats_path = os.environ.get(
+            "VLLM_EXPERT_CACHE_BASIC_STATS_JSON", ""
+        )
+        self._basic_dirty = False
+        self._decode_batch_hist: dict[int, int] = defaultdict(int)
+        self._step_kinds: dict[str, int] = {"decode": 0, "prefill": 0, "mixed": 0}
+        # Live MTP forecast runtime (`mtp_forecast.ForecastRuntime`), attached
+        # by the model runner in draft-only mode; None = feature off.
+        self._forecast_rt = None
+
     # -- module discovery (mirrors the prefetch/uva backends) --------------
     def wrap_modules(
         self,
@@ -2724,6 +3028,8 @@ class ExpertCacheOffloader(BaseOffloader):
                 self._fate_k,
             )
         atexit.register(self._log_final_stats)
+        if self._basic_stats_path:
+            self._start_basic_stats_thread()
 
     def _warm_always_on(self) -> None:
         """Pre-load architecturally always-activated routed experts (empty on
@@ -3281,6 +3587,16 @@ class ExpertCacheOffloader(BaseOffloader):
             self._last_step_done_ev = None
 
         cur_idx = self._layer_index[layer]
+
+        rt = self._forecast_rt
+        if rt is not None:
+            # PLAN D7: install a completed forecast before this layer-step's
+            # bump/eviction; never waits.
+            rt.manager.poll(cache._tick, cur_idx)
+            if router_logits is not None:
+                rt.capture_layer(cur_idx, router_logits, topk_ids)
+        if cur_idx == 0:
+            self._basic_dirty = True
 
         # Phase 8: the 3-way stats-only `btype` label is computed once per
         # forward pass (layer 0) and reused for the rest of the pass -- see
@@ -3910,6 +4226,78 @@ class ExpertCacheOffloader(BaseOffloader):
             "btype": {bt: self._btype_metrics(bt) for bt in BTYPES},
         }
 
+    # -- agents_horizon_opt_MTP --------------------------------------------
+    def attach_forecast(self, runtime) -> None:
+        """Hook a `mtp_forecast.ForecastRuntime` into the layer-step path.
+        Its forecast events go into the routing trace stream (PLAN D11)."""
+        self._forecast_rt = runtime
+        if self._trace_path:
+            runtime.manager.write_event = self._trace_write
+
+    def forecast_sink(self):
+        """The decode policy, if it consumes forecasts (`on_forecast`)."""
+        ev = self._cache.eviction if self._cache is not None else self.eviction
+        return ev if hasattr(ev, "on_forecast") else None
+
+    def forecast_tick(self) -> int:
+        return self._cache._tick if self._cache is not None else 0
+
+    def note_batch(self, num_decode: int, num_prefill: int) -> None:
+        """Per-iteration batch composition from the runner (PLAN D10)."""
+        if num_prefill == 0:
+            self._step_kinds["decode"] += 1
+            self._decode_batch_hist[num_decode] += 1
+        elif num_decode == 0:
+            self._step_kinds["prefill"] += 1
+        else:
+            self._step_kinds["mixed"] += 1
+        self._basic_dirty = True
+
+    def basic_stats(self) -> dict:
+        cache = self._cache
+        out = {
+            "hot_hits": self.hot_hits,
+            "cold_streamed": self.cold_streamed,
+            "prefetch_loaded": self.prefetch_loaded,
+            "bucket": {b: dict(v) for b, v in self.bucket_stats.items()},
+            "tick": cache._tick if cache is not None else 0,
+            "passes": self._pass_count,
+            "evictions_by_bucket": dict(cache.evictions_by_bucket) if cache else {},
+            "evictions_of_forecast": cache.evictions_of_forecast if cache else 0,
+            "decode_batch_hist": dict(sorted(self._decode_batch_hist.items())),
+            "step_kinds": dict(self._step_kinds),
+        }
+        ev = cache.eviction if cache is not None else None
+        if hasattr(ev, "shadow_calls"):
+            out["shadow_calls"] = ev.shadow_calls
+        rt = self._forecast_rt
+        if rt is not None:
+            rt.drain_stall_timers()
+            out["forecast"] = rt.manager.summary()
+        return out
+
+    def _dump_basic_stats(self) -> None:
+        path = self._basic_stats_path
+        try:
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(self.basic_stats(), f, indent=2, default=str)
+            os.replace(tmp, path)
+        except Exception:
+            logger.exception("[ExpertCacheOffloader] failed to dump basic stats")
+
+    def _start_basic_stats_thread(self) -> None:
+        import threading
+
+        def loop() -> None:
+            while True:
+                time.sleep(0.25)
+                if self._basic_dirty:
+                    self._basic_dirty = False
+                    self._dump_basic_stats()
+
+        threading.Thread(target=loop, name="expert-cache-basic-stats", daemon=True).start()
+
     def _dump_stats_json(self) -> None:
         """Atomically (write-then-rename) rewrite `get_stats()` to
         `VLLM_EXPERT_CACHE_STATS_JSON` (PLAN §4). Unlike the atexit-only
@@ -4029,6 +4417,11 @@ class ExpertCacheOffloader(BaseOffloader):
             logger.info("[ExpertCacheOffloader] final stats:")
             self._log_stats_line()
             self._dump_stats_json()
+            if self._basic_stats_path:
+                self._dump_basic_stats()
+            rt = self._forecast_rt
+            if rt is not None and rt.manager.sidecar is not None:
+                rt.manager.sidecar.flush()
             self._flush_trace()
         except Exception:
             pass

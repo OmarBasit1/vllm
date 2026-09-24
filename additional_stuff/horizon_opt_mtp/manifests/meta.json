@@ -1,0 +1,27 @@
+{
+  "sources": {
+    "cache": "/export3/obasit/ClusterMoE/mtp_pred/horizon_cache_s9",
+    "workloads": "/export3/obasit/ClusterMoE/mtp_pred/workloads/stage9_capped"
+  },
+  "split_rule": "stage9.training_utils.request_grouped_split(sorted S9 ids, seed=0)",
+  "order": "random.Random(0).shuffle after sorting by (workload, line)",
+  "warmup": "first 16 of the shuffled validation split",
+  "checks": {
+    "codegen_requests": 1000,
+    "codegen_do_twins": 200,
+    "sharegpt_requests": 1000,
+    "sharegpt_do_twins": 200,
+    "wildchat_requests": 1000,
+    "wildchat_do_twins": 200,
+    "tokenizer_length_match": "3000/3000",
+    "split_requests": {
+      "train": 2100,
+      "validation": 450,
+      "test": 450
+    },
+    "validation.jsonl": 434,
+    "test.jsonl": 450,
+    "warmup.jsonl": 16,
+    "do_twins_validation.jsonl": 91
+  }
+}

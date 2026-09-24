@@ -1,0 +1,537 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU tests for live MTP forecasts (agents_horizon_opt_MTP PLAN Gate 1d and
+the pure assembly functions). GPU parity is Gate 3-pre, not here."""
+
+import numpy as np
+import pytest
+import torch
+
+from vllm.model_executor.offloader import mtp_forecast as mf
+
+L, E = mf.NUM_LAYERS, mf.NUM_EXPERTS
+
+
+def _card(h_model=6, n_hist=10, h_use=None, top_m=8):
+    return mf.ForecastCard(
+        "unused", h_model, n_hist, 1 + h_model if h_use is None else h_use, top_m
+    )
+
+
+# -- pure functions ---------------------------------------------------------
+def test_card_asserts():
+    with pytest.raises(ValueError):
+        _card(h_model=16)  # T = 17 > 16
+    with pytest.raises(ValueError):
+        _card(h_use=0)
+    with pytest.raises(ValueError):
+        _card(h_model=6, h_use=8)
+    c = _card(h_model=6, n_hist=10)
+    assert (c.T, c.k_draft, c.ring_len, c.h_use) == (7, 6, 11, 7)
+
+
+def test_reduce_router_rows_splices_real_topk():
+    g = torch.Generator().manual_seed(0)
+    logits = torch.randn(5, 3, E, generator=g)
+    p = torch.softmax(logits, -1)
+    # a "real" top-8 that is not the softmax's own top-8 order
+    real = torch.stack([torch.randperm(E, generator=g)[:8] for _ in range(15)]).view(5, 3, 8)
+    ids, probs = mf.reduce_router_rows(logits, real)
+    assert ids.dtype == torch.uint8 and probs.dtype == torch.float16
+    assert torch.equal(ids[..., :8].long(), real)
+    for i in range(5):
+        for j in range(3):
+            rest = p[i, j].clone()
+            rest[real[i, j]] = -1
+            want = rest.topk(24).indices
+            assert torch.equal(ids[i, j, 8:].long(), want)
+            assert torch.equal(probs[i, j], p[i, j][ids[i, j].long()].half())
+
+
+class _RefRing:
+    def __init__(self, R):
+        self.R = R
+        self.rows = {}  # slot -> list of rows, most recent first
+
+    def push(self, slot, new_rows):
+        self.rows[slot] = (list(reversed(new_rows)) + self.rows.get(slot, []))[: self.R]
+
+    def reset(self, slot):
+        self.rows[slot] = []
+
+
+def _rand_rows(g, n):
+    ids = torch.randint(0, 256, (n, L, 32), generator=g, dtype=torch.int64).to(torch.uint8)
+    probs = torch.rand(n, L, 32, generator=g).half()
+    tok = torch.randint(0, 1000, (n,), generator=g)
+    role = torch.randint(0, 2, (n,), generator=g)
+    it = torch.randint(0, 50, (n,), generator=g)
+    return ids, probs, tok, role, it
+
+
+def test_ring_push_matches_reference():
+    g = torch.Generator().manual_seed(1)
+    R, S = 4, 3
+    ring = mf.HistoryRing(S, R, "cpu")
+    ref = _RefRing(R)
+    for step in range(12):
+        slots = torch.randperm(S, generator=g)[: 1 + step % S]
+        B = len(slots)
+        n_new = torch.randint(0, R + 1, (B,), generator=g)
+        ids, probs, tok, role, it = _rand_rows(g, B * R)
+        ids, probs = ids.view(B, R, L, 32), probs.view(B, R, L, 32)
+        tok, role, it = tok.view(B, R), role.view(B, R), it.view(B, R)
+        ring.push(slots, ids, probs, tok, role, it, n_new)
+        for b, s in enumerate(slots.tolist()):
+            n = int(n_new[b])
+            ref.push(s, [(ids[b, j], probs[b, j], int(tok[b, j]), int(role[b, j]), int(it[b, j])) for j in range(n)])
+        if step == 6:
+            ring.reset(torch.tensor([0]))
+            ref.reset(0)
+        for s in range(S):
+            rows = ref.rows.get(s, [])
+            assert int(ring.count[s]) == len(rows)
+            for j, (a, p, t, r, i) in enumerate(rows):
+                assert torch.equal(ring.ids[s, j], a) and torch.equal(ring.probs[s, j], p)
+                assert (int(ring.tok[s, j]), int(ring.role[s, j]), int(ring.it[s, j])) == (t, r, i)
+
+
+def test_assemble_inputs_roles_offsets_padding():
+    R, n_hist = 5, 4
+    ring = mf.HistoryRing(2, R, "cpu")
+    g = torch.Generator().manual_seed(2)
+    ids, probs, _, _, _ = _rand_rows(g, 3)
+    # slot 0: prompt token (it=1), sampled at it=7, capped re-seen, ctx at it=9
+    tok = torch.tensor([[11, 12, 13, 14]])
+    role = torch.tensor([[mf.ROLE_PROMPT, mf.ROLE_SAMPLED, mf.ROLE_SAMPLED, mf.ROLE_SAMPLED]])
+    it = torch.tensor([[1, 7, mf.CAPPED_ITER, 9]])
+    ids4 = torch.cat([ids, ids[:1]]).unsqueeze(0)
+    probs4 = torch.cat([probs, probs[:1]]).unsqueeze(0)
+    ring.push(torch.tensor([0]), ids4, probs4, tok, role, it, torch.tensor([4]))
+    emb = torch.arange(20 * 3, dtype=torch.float32).view(20, 3)
+    out = mf.assemble_inputs(ring, torch.tensor([0]), 10, n_hist, emb)
+    # most recent first: ctx = tok 14; history = 13 (capped), 12 (it 7), 11 (prompt), pad
+    assert torch.equal(out["ctx_prob_ids"][0], ids4[0, 3])
+    assert out["hist_tok"].tolist() == [[13, 12, 11, 0]]
+    assert out["hist_valid"].tolist() == [[True, True, True, False]]
+    assert out["hist_role"].tolist() == [[1, 1, 0, 0]]
+    # offset = it_self - 1 - it, capped at 15; prompt -> 15; padding -> 0
+    assert out["hist_offset"].tolist() == [[15, 2, 15, 0]]
+    assert torch.equal(out["hist_prob_ids"][0, 3], torch.zeros(L, 32, dtype=torch.uint8))
+    assert torch.equal(out["hist_token_emb"][0], emb[[13, 12, 11, 0]])
+    assert set(mf.predictor_kwargs(out)) == {
+        "hist_prob_ids", "hist_probs", "hist_role", "hist_offset", "hist_valid", "hist_token_emb",
+    }
+
+
+def test_depth_masks_bits_and_truncation():
+    g = torch.Generator().manual_seed(3)
+    logits = torch.randn(2, 5, L, E, generator=g)
+    bits = mf.depth_masks(logits, top_m=3, h_use=4)
+    assert bits.shape == (2, L * E) and bits.dtype == torch.int32
+    top = logits.topk(3, -1).indices
+    want = np.zeros((2, L * E), np.int64)
+    for b in range(2):
+        for d in range(4):
+            for layer in range(L):
+                for e in top[b, d, layer].tolist():
+                    want[b, layer * E + e] |= 1 << d
+    assert np.array_equal(bits.numpy(), want)
+    # int16 round trip reads back as uint16
+    as_u16 = bits.to(torch.int16).numpy().view(np.uint16)
+    assert np.array_equal(as_u16.astype(np.int64), want)
+
+
+def test_or_masks_and_truth_mask():
+    m = np.array([[1, 0, 2], [4, 8, 0], [16, 0, 0]], np.uint16)
+    assert mf.or_masks(m, np.array([True, False, True])).tolist() == [17, 0, 2]
+    assert mf.or_masks(m, np.zeros(3, bool)).tolist() == [0, 0, 0]
+    top = np.zeros((L, 2), np.int64)
+    top[:, 1] = 5
+    t = mf.truth_mask([top, None, top], h_use=2)
+    assert t[0] == 1 and t[5] == 1 and t[E + 5] == 1 and t.sum() == 2 * L
+
+
+def test_depth0_usable_fraction():
+    m = np.zeros(L * E, np.uint16)
+    m[[0, 1, 5 * E, 39 * E]] = 1  # depth 0 at layers 0, 0, 5, 39
+    assert mf.depth0_usable_fraction(m, 0) == 1.0
+    assert mf.depth0_usable_fraction(m, 1) == 0.5
+    assert mf.depth0_usable_fraction(m, 6) == 0.25
+    assert mf.depth0_usable_fraction(m, 40) == 0.0
+
+
+# -- slot pool --------------------------------------------------------------------
+class _Flag:
+    def __init__(self, v=False):
+        self.v = v
+
+    def query(self):
+        return self.v
+
+
+def test_slot_pool_quarantine_and_generations():
+    pool = mf.SlotPool(2)
+    a = pool.alloc("a")
+    b = pool.alloc("b")
+    ident = pool.identity("a")
+    flag = _Flag(False)
+    pool.release("a", flag)
+    assert not pool.is_current(ident)
+    with pytest.raises(RuntimeError, match="exhausted"):
+        pool.alloc("c")  # a's slot still quarantined: a pending graph may read it
+    flag.v = True
+    c = pool.alloc("c")
+    assert c == a and pool.identity("c")[2] == ident[2] + 1
+    g = pool.identity("b")
+    pool.reset("b")
+    assert pool.slot_of("b") == b and not pool.is_current(g)
+
+
+# -- manager ---------------------------------------------------------------------
+class _Sink:
+    def __init__(self):
+        self.calls = []
+
+    def on_forecast(self, mask, t0, now):
+        self.calls.append((mask.copy(), t0, now))
+
+
+def _mgr(n_d2h=2):
+    pool = mf.SlotPool(8)
+    events = []
+    mgr = mf.ForecastManager(_card(), _Sink(), pool, n_d2h=n_d2h, write_event=events.append)
+    return mgr, pool, events
+
+
+def _publish(mgr, pool, reqs, masks, t0, done):
+    seq = mgr.next_seq()
+    d2h = mgr.acquire_d2h()
+    if d2h is None:
+        mgr.drop(seq, t0)
+        return None
+    host = np.zeros((8, L * E), np.uint16)
+    host[: len(reqs)] = masks
+    mgr.publish(seq, t0, t0, [pool.identity(r) for r in reqs], 1, d2h, host, done)
+    return seq
+
+
+def test_manager_install_supersede_drop_and_lag():
+    mgr, pool, events = _mgr(n_d2h=2)
+    for r in "ab":
+        pool.alloc(r)
+    m1 = np.zeros((1, L * E), np.uint16)
+    m1[0, 3] = 1
+    m2 = np.zeros((1, L * E), np.uint16)
+    m2[0, 4] = 1
+    f1, f2 = _Flag(), _Flag()
+    _publish(mgr, pool, ["a"], m1, 40, f1)
+    _publish(mgr, pool, ["b"], m2, 80, f2)
+    assert _publish(mgr, pool, ["a"], m1, 120, _Flag()) is None  # both D2H slots busy
+    assert not mgr.poll(80, 0)  # nothing complete: the policy never waits
+    f1.v = f2.v = True
+    assert mgr.poll(83, 3)  # both complete: newest wins, older superseded
+    mask, t0, now = mgr.sink.calls[-1]
+    assert (t0, now) == (80, 83) and mask[4] == 1 and mask[3] == 0
+    s = mgr.summary()
+    assert (s["published"], s["dropped"], s["superseded"], s["installed"]) == (2, 1, 1, 1)
+    assert s["install_lag_hist"] == {3: 1}
+    kinds = [e["type"] for e in events]
+    assert kinds == ["fc_publish", "fc_publish", "fc_drop", "fc_supersede", "fc_install"]
+    assert len(mgr._free_d2h) == 2  # both pinned slots released
+
+
+def test_manager_rebuild_and_pending_filter():
+    mgr, pool, events = _mgr()
+    for r in "abc":
+        pool.alloc(r)
+    ma = np.zeros((2, L * E), np.uint16)
+    ma[0, 10] = 1  # a
+    ma[1, 11] = 2  # b
+    f = _Flag(True)
+    _publish(mgr, pool, ["a", "b"], ma, 0, f)
+    mgr.poll(0, 0)
+    assert mgr.sink.calls[-1][0][[10, 11]].tolist() == [1, 2]
+    # finish of b: in-force block rebuilt without it, same T0
+    pool.release("b", _Flag(True))
+    mgr.invalidate(["b"], "finish", 5)
+    mask, t0, now = mgr.sink.calls[-1]
+    assert mask[10] == 1 and mask[11] == 0 and (t0, now) == (0, 5)
+    assert events[-1]["type"] == "fc_rebuild" and events[-1]["reason"] == "finish"
+    # a pending block whose contributor finished before install drops it
+    mc = np.zeros((2, L * E), np.uint16)
+    mc[0, 20] = 1  # a
+    mc[1, 21] = 1  # c
+    f2 = _Flag(False)
+    _publish(mgr, pool, ["a", "c"], mc, 40, f2)
+    pool.release("c", _Flag(True))
+    f2.v = True
+    mgr.poll(40, 0)
+    mask = mgr.sink.calls[-1][0]
+    assert mask[20] == 1 and mask[21] == 0
+    assert mgr.stats["contributors_dropped_at_install"] == 1
+    assert events[-1]["kept"] == [list(pool.identity("a"))]
+
+
+def test_manager_violations():
+    mgr, pool, _ = _mgr()
+    for r in "ab":
+        pool.alloc(r)
+    m = np.zeros((2, L * E), np.uint16)
+    _publish(mgr, pool, ["a", "b"], m, 0, _Flag(True))
+    mgr.poll(0, 0)
+    assert mgr.find_violations({"a": 1, "b": 1}, set()) == []
+    assert mgr.find_violations({"a": 1}, {"b"}) == []  # finished is fine
+    assert mgr.find_violations({"a": 1, "b": 3}, set()) == ["b"]
+    assert mgr.find_violations({"a": 1}, set()) == ["b"]  # not scheduled
+
+
+# -- runtime on CPU with fake events (Gate 1d) ---------------------------------------
+class _FakePredictor:
+    """Depth d of request b predicts experts (ctx top-8 + d) % 256 at every
+    layer, so masks are a checkable function of the ring's ctx row."""
+
+    def __init__(self, T):
+        self.T = T
+        self.calls = []
+
+    def __call__(self, hid, ctx_ids, ctx_probs, dids, **hist):
+        self.calls.append({"hid": hid.clone(), "ctx_ids": ctx_ids.clone(), "dids": dids.clone(), **hist})
+        B = ctx_ids.shape[0]
+        out = torch.full((B, self.T, L, E), -1.0)
+        for d in range(self.T):
+            out[:, d].scatter_(-1, (ctx_ids[..., :8].long() + d) % E, 1.0)
+        return out
+
+
+class _Sim:
+    """Drives ForecastRuntime like the runner + offloader would: per step,
+    begin_step -> 40 capture_layer calls -> end_step, with ticks advancing by
+    40 per forward."""
+
+    def __init__(self, card=None, n_d2h=2, auto=True, quarantine=2, max_seqs=4, n_buf=2):
+        self.card = card or _card(h_model=2, n_hist=3, top_m=8)
+        self.pool = mf.SlotPool(max_seqs + quarantine)
+        self.sink = _Sink()
+        self.events = []
+        self.mgr = mf.ForecastManager(self.card, self.sink, self.pool, n_d2h=n_d2h, write_event=self.events.append)
+        self.fake = mf.FakeSideStream(auto_complete=auto)
+        self.pred = _FakePredictor(self.card.T)
+        self.emb = torch.randn(1000, 4)
+        self.rt = mf.ForecastRuntime(
+            self.card, self.mgr, self.pred, self.emb, max_num_seqs=max_seqs,
+            quarantine=quarantine, device="cpu", n_buf=n_buf, drafter_dim=4,
+            hidden_dtype=torch.float32, logits_dtype=torch.float32, fake=self.fake,
+        )
+        self.tick = 0
+        self.it = 0
+        self.g = torch.Generator().manual_seed(7)
+        self.ref = _RefRing(self.card.ring_len)
+        self.top8 = {}  # (req_id, token id) -> (L, 8) routing, for checks
+
+    def step(self, reqs, finished=(), preempted=(), drafted=True):
+        self.it += 1
+        plan = mf.StepPlan(self.it, reqs, list(finished), list(preempted))
+        rows = self.rt.begin_step(plan, self.tick)
+        n_tok = sum(r.num_tokens for r in reqs)
+        logits = torch.randn(L, max(n_tok, 1), E, generator=self.g)
+        topk = logits.topk(8, -1).indices
+        for layer in range(L):
+            self.mgr.poll(self.tick, layer)
+            self.rt.capture_layer(layer, logits[layer], topk[layer])
+            self.tick += 1
+        # reference ring: each request's last <= R rows, reduced like live
+        start = 0
+        for r in reqs:
+            n = min(r.num_tokens, self.card.ring_len, len(r.tail_tok))
+            rr = list(range(start + r.num_tokens - n, start + r.num_tokens))
+            ids, probs = mf.reduce_router_rows(logits[:, rr].transpose(0, 1), topk[:, rr].transpose(0, 1))
+            slot = self.pool.slot_of(r.req_id)
+            capped = r.tail_capped or [False] * len(r.tail_tok)
+            self.ref.push(slot, [
+                (ids[j], probs[j], r.tail_tok[-n:][j], r.tail_role[-n:][j],
+                 mf.CAPPED_ITER if capped[-n:][j] else self.it)
+                for j in range(n)
+            ])
+            start += r.num_tokens
+        self.rt.drafter_buffer()[: len(reqs)] = torch.randn(len(reqs), self.card.k_draft, 4)
+        drafts = torch.randint(0, 1000, (len(reqs), self.card.k_draft))
+        self.rt.end_step(drafts if drafted else None, self.tick, drafted)
+        return rows
+
+    def check_ring(self):
+        ring = self.rt.ring
+        for req, slot in self.pool.owner.items():
+            rows = self.ref.rows.get(slot, [])
+            assert int(ring.count[slot]) == len(rows), req
+            for j, (a, p, t, r, i) in enumerate(rows):
+                assert torch.equal(ring.ids[slot, j], a) and torch.equal(ring.probs[slot, j], p)
+                assert (int(ring.tok[slot, j]), int(ring.role[slot, j]), int(ring.it[slot, j])) == (t, r, i)
+
+
+def _prefill(req, n, start_tok=100):
+    toks = list(range(start_tok, start_tok + n))
+    return mf.ReqStep(req, n, False, toks[-11:], [mf.ROLE_PROMPT] * min(n, 11))
+
+
+def _decode(req, tok):
+    return mf.ReqStep(req, 1, True, [tok], [mf.ROLE_SAMPLED])
+
+
+def test_runtime_prefill_then_decode_publishes_and_installs():
+    s = _Sim()
+    s.step([_prefill("a", 6)])  # pure prefill: history updated, no forecast
+    s.check_ring()
+    assert s.mgr.stats["published"] == 0 and len(s.pred.calls) == 0
+    s.step([_decode("a", 500)])
+    s.check_ring()
+    assert s.mgr.stats["published"] == 1
+    call = s.pred.calls[-1]
+    # ctx = the token just processed; history = the prompt tail, prompt offsets 15
+    ring = s.rt.ring
+    slot = s.pool.slot_of("a")
+    assert torch.equal(call["ctx_ids"][0], ring.ids[slot, 0])
+    assert call["hist_role"].tolist() == [[0, 0, 0]]
+    assert call["hist_offset"].tolist() == [[15, 15, 15]]
+    # installs at the next forward's layer 0, T0 = the tick after this forward
+    s.step([_decode("a", 501)])
+    mask, t0, now = s.sink.calls[0]
+    assert t0 == 80 and now == 80
+    ctx8 = call["ctx_ids"][0, :, :8].long()
+    for d in range(s.card.h_use):
+        want = np.zeros(L * E, bool)
+        for layer in range(L):
+            want[layer * E + ((ctx8[layer] + d) % E).numpy()] = True
+        assert np.array_equal((mask >> d) & 1 == 1, want), d
+    s.check_ring()
+    # decode history offsets: the previous decode token is 1 iteration back
+    assert s.pred.calls[-1]["hist_offset"].tolist()[0][0] == 1
+
+
+def test_runtime_mixed_step_only_decode_requests_contribute():
+    s = _Sim()
+    s.step([_prefill("a", 4)])
+    s.step([_decode("a", 7), _prefill("b", 5)])
+    s.check_ring()
+    blk = s.mgr.pending[-1]
+    assert [c[0] for c in blk.contributors] == ["a"]
+    assert s.pred.calls[-1]["ctx_ids"].shape[0] == 1
+
+
+def test_runtime_short_last_chunk_keeps_earlier_tail():
+    s = _Sim(card=_card(h_model=2, n_hist=5))
+    s.step([_prefill("a", 8, 100)])
+    s.step([mf.ReqStep("a", 2, False, [108, 109], [0, 0])])  # short final chunk
+    s.check_ring()
+    slot = s.pool.slot_of("a")
+    assert s.rt.ring.tok[slot].tolist() == [109, 108, 107, 106, 105, 104]
+
+
+def test_runtime_reorder_and_finish():
+    s = _Sim()
+    s.step([_prefill("a", 3), _prefill("b", 3, 200)])
+    s.step([_decode("a", 1), _decode("b", 2)])
+    s.step([_decode("b", 3), _decode("a", 4)])  # batch condensed/reordered
+    s.check_ring()
+    blk = s.mgr.pending[-1] if s.mgr.pending else s.mgr.in_force
+    assert [c[0] for c in blk.contributors] == ["b", "a"]
+    # a finishes: in-force block rebuilt without it at the next begin_step
+    s.step([_decode("b", 5)], finished=["a"])
+    rebuilds = [e for e in s.events if e["type"] == "fc_rebuild"]
+    assert rebuilds and rebuilds[-1]["removed"][0][0] == "a"
+    assert s.pool.slot_of("a") is None
+    s.check_ring()
+
+
+def test_runtime_preempt_resume_reseeds_with_capped_offsets():
+    s = _Sim()
+    s.step([_prefill("a", 3)])
+    s.step([_decode("a", 10)])
+    s.step([_decode("a", 11)])
+    s.step([], preempted=["a"])
+    assert s.pool.slot_of("a") is None
+    # recompute prefill: prompt (0) + generated tokens re-seen (sampled, capped)
+    s.step([mf.ReqStep("a", 5, False, [100, 101, 102, 10, 11], [0, 0, 0, 1, 1],
+                       [False, False, False, True, True])])
+    s.check_ring()
+    s.step([_decode("a", 12)])
+    call = s.pred.calls[-1]
+    assert call["hist_role"].tolist() == [[1, 1, 0]]
+    assert call["hist_offset"].tolist() == [[15, 15, 15]]
+
+
+def test_runtime_violation_rebuilds_and_resets_slot():
+    s = _Sim()
+    s.step([_prefill("a", 3), _prefill("b", 3)])
+    s.step([_decode("a", 1), _decode("b", 2)])
+    s.step([_decode("a", 3), _decode("b", 4)])  # installs step-2 block, publishes step 3
+    gen_b = s.pool.identity("b")[2]
+    # b scheduled with 2 tokens while it is a live contributor -> violation
+    s.step([_decode("a", 5), mf.ReqStep("b", 2, False, [6, 7], [1, 1])])
+    assert s.mgr.stats["schedule_violations"] == 1
+    assert s.pool.identity("b")[2] == gen_b + 1
+    assert any(e["type"] == "fc_rebuild" and e["reason"] == "violation" for e in s.events)
+    # the pending block published at step 3 still names b: filtered at install
+    s.step([_decode("a", 8), _decode("b", 9)])
+    inst = [e for e in s.events if e["type"] == "fc_install"][-1]
+    assert all(c[0] != "b" or c[2] != gen_b for c in inst["kept"])
+    # b's ring was reset (side stream) before step 4's two rows were pushed
+    slot_b = s.pool.slot_of("b")
+    assert int(s.rt.ring.count[slot_b]) == 3
+
+
+def test_runtime_quarantine_blocks_reuse_while_graph_pending():
+    s = _Sim(auto=False, quarantine=1, max_seqs=2)
+    s.step([_prefill("a", 3), _prefill("b", 3)])
+    s.step([_decode("a", 1), _decode("b", 2)])  # side work of this step still "pending"
+    slot_a = s.pool.slot_of("a")
+    s.step([_decode("b", 3)], finished=["a"])
+    # a's slot is quarantined behind the pending side work; c gets the spare slot
+    s.step([_decode("b", 4), _prefill("c", 2)])
+    assert s.pool.slot_of("c") != slot_a
+    with pytest.raises(RuntimeError, match="exhausted"):
+        s.step([_decode("b", 5), _decode("c", 6), _prefill("d", 2)])
+
+
+def test_runtime_drop_keeps_history_advancing():
+    s = _Sim(auto=False, n_d2h=1)
+    s.step([_prefill("a", 3)])
+    s.step([_decode("a", 1)])  # takes the only D2H slot; never completes
+    s.step([_decode("a", 2)])  # no free slot -> dropped
+    s.step([_decode("a", 3)])
+    assert s.mgr.stats["dropped"] == 2 and s.mgr.stats["published"] == 1
+    s.check_ring()  # history kept advancing through the drops
+    s.fake.complete_all()
+    s.mgr.poll(s.tick, 0)
+    assert s.mgr.stats["installed"] == 1
+
+
+def test_runtime_no_draft_step_updates_history_only():
+    s = _Sim()
+    s.step([_prefill("a", 3)])
+    s.step([_decode("a", 1)], drafted=False)
+    s.check_ring()
+    assert s.mgr.stats["published"] == 0
+
+
+def test_runtime_padding_short_history():
+    s = _Sim(card=_card(h_model=2, n_hist=6))
+    s.step([_prefill("a", 2)])
+    s.step([_decode("a", 9)])
+    call = s.pred.calls[-1]
+    assert call["hist_valid"].tolist() == [[True, True, False, False, False, False]]
+    assert call["hist_offset"].tolist()[0][2:] == [0, 0, 0, 0]
+
+
+def test_runtime_bucket_padding_uses_scratch_slot_only():
+    """3 requests run in bucket 4: the padding row pushes nothing into the
+    reserved scratch slot and no real slot is touched twice."""
+    s = _Sim(max_seqs=4)
+    s.step([_prefill("a", 3), _prefill("b", 4, 200), _prefill("c", 2, 300)])
+    s.step([_decode("a", 1), _decode("b", 2), _decode("c", 3)])
+    s.check_ring()
+    assert int(s.rt.ring.count[s.rt.scratch_slot]) == 0
+    assert s.pred.calls[-1]["ctx_ids"].shape[0] == 4  # forecast bucket 4
+    blk = s.mgr.pending[-1]
+    assert [c[0] for c in blk.contributors] == ["a", "b", "c"]
+    assert mf._buckets(6) == [1, 2, 4, 6] and mf._bucket_of(5, [1, 2, 4, 6]) == 6

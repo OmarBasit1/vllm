@@ -202,6 +202,10 @@ class SpecDecodeBaseProposer:
         self.hidden_states = torch.zeros(
             (self.max_num_tokens, self.hidden_size), dtype=self.dtype, device=device
         )
+        # agents_horizon_opt_MTP (PLAN D6): when set to a (B, K, hidden)
+        # buffer, row i < K-1 receives the hidden fed INTO step i+1 and row
+        # K-1 the last step's output hidden.
+        self._fc_hidden_out: torch.Tensor | None = None
 
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
@@ -712,6 +716,8 @@ class SpecDecodeBaseProposer:
             # copy inputs to buffer for cudagraph
             self.input_ids[:batch_size] = input_ids
             self.hidden_states[:batch_size] = hidden_states
+            if self._fc_hidden_out is not None:
+                self._fc_hidden_out[:batch_size, token_index].copy_(hidden_states)
             if self.supports_mm_inputs:
                 self.inputs_embeds[:batch_size] = self.model.embed_input_ids(input_ids)
 
@@ -759,6 +765,11 @@ class SpecDecodeBaseProposer:
                 assert draft_probs_list is not None
                 draft_probs_list.append(draft_probs)
             draft_token_ids_list.append(draft_token_ids)
+
+        if self._fc_hidden_out is not None:
+            self._fc_hidden_out[:batch_size, self.num_speculative_tokens - 1].copy_(
+                hidden_states
+            )
 
         # [batch_size, num_speculative_tokens]
         draft_token_ids = torch.stack(draft_token_ids_list, dim=1)
