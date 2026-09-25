@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 from scipy import stats as st
 
+from run_cell import rederive
+
 
 def t_interval(x) -> tuple[float, float]:
     x = np.asarray(x, float)
@@ -54,6 +56,21 @@ def cell_summary(c: dict) -> dict:
         "decode_hit_rate": h / (h + m) if h + m else float("nan"),
         "stop_frac": float(np.mean([r["finish_reason"] == "stop" for r in ok])),
         "errors": len(c["requests"]) - len(ok),
+    } | freshness(c["counters"].get("forecast"))
+
+
+def freshness(fc: dict | None) -> dict:
+    """Gate 3f fields from a cell's diffed forecast counters (empty if the
+    arm publishes no forecasts)."""
+    if not fc or not fc.get("published"):
+        return {}
+    n = fc.get("forecast_steps") or 0
+    return {
+        "drop_rate": fc.get("drop_rate"),
+        "install_lag_median": fc.get("install_lag_median"),
+        "depth0_usable_mean": fc.get("depth0_usable_mean"),
+        "stall_frac": fc.get("buffer_stalls", 0) / n if n else None,
+        "schedule_violations": fc.get("schedule_violations", 0),
     }
 
 
@@ -75,10 +92,13 @@ def main() -> None:
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     cells = [json.loads(p.read_text()) for p in sorted(a.root.rglob("cell.json"))]
+    for c in cells:  # cells written before run_cell.rederive() carry diffed means
+        c["counters"] = rederive(c["counters"])
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for c in cells:
         if c["run_type"] == a.run_type:
-            name = c["arm"] if c["arm"] not in ("A2f", "A3") else f"{c['arm']}-H{c['h_use']}-M{c['top_m']}"
+            name = c["arm"] if c["arm"] not in ("A2f", "A3", "A2fg", "A3g") \
+                else f"{c['arm']}-H{c['h_use']}-M{c['top_m']}"
             groups[(c["cap"], c["batch"], name)].append(c)
     rows = []
     for (cap, batch, name), cs in sorted(groups.items()):
@@ -88,6 +108,11 @@ def main() -> None:
             m, h = t_interval([x[k] for x in s])
             row[k] = m
             row[f"{k}_ci95"] = h
+        for k in ("drop_rate", "install_lag_median", "depth0_usable_mean", "stall_frac",
+                  "schedule_violations"):
+            vals = [x[k] for x in s if x.get(k) is not None]
+            if vals:
+                row[k] = float(np.max(vals)) if k == "install_lag_median" else float(np.mean(vals))
         ref = groups.get((cap, batch, a.ref))
         if ref and name != a.ref:
             row["paired_tpot_vs_ref_ms"] = {

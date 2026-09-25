@@ -1,0 +1,62 @@
+[
+  {
+    "decode": {
+      "hits": 3720824,
+      "misses": 710216,
+      "hit_rate": 0.8397179894561999
+    },
+    "prefill": {
+      "hits": 22503,
+      "misses": 48168,
+      "hit_rate": 0.31841915354247147
+    },
+    "hit_rate": 0.8315342766339288,
+    "evictions_of_forecast": 0,
+    "ticks": 554520,
+    "mode": "predicted",
+    "tick_mismatch": 0,
+    "decode_policy": "horizon_opt",
+    "prefill_policy": "mru",
+    "capacity": 3072
+  },
+  {
+    "decode": {
+      "hits": 3777827,
+      "misses": 653213,
+      "hit_rate": 0.852582463710551
+    },
+    "prefill": {
+      "hits": 22452,
+      "misses": 48219,
+      "hit_rate": 0.3176974996816233
+    },
+    "hit_rate": 0.8441854663704533,
+    "evictions_of_forecast": 0,
+    "ticks": 554520,
+    "mode": "truth",
+    "tick_mismatch": 0,
+    "decode_policy": "horizon_opt",
+    "prefill_policy": "mru",
+    "capacity": 3072
+  },
+  {
+    "decode": {
+      "hits": 3666292,
+      "misses": 764748,
+      "hit_rate": 0.8274111720950387
+    },
+    "prefill": {
+      "hits": 22448,
+      "misses": 48223,
+      "hit_rate": 0.3176408993788117
+    },
+    "hit_rate": 0.8194084427010085,
+    "evictions_of_forecast": 0,
+    "ticks": 554520,
+    "mode": "empty",
+    "tick_mismatch": 0,
+    "decode_policy": "horizon_opt",
+    "prefill_policy": "mru",
+    "capacity": 3072
+  }
+]

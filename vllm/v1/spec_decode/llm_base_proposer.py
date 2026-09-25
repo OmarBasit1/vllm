@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 import dataclasses
+import os
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, cast
 
@@ -63,6 +65,11 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def drafter_graphs_enabled() -> bool:
+    """`VLLM_MTP_DRAFTER_GRAPHS=1`: drafter CUDA graphs under an eager target."""
+    return os.environ.get("VLLM_MTP_DRAFTER_GRAPHS", "0") == "1"
 
 
 class SpecDecodeBaseProposer:
@@ -418,6 +425,11 @@ class SpecDecodeBaseProposer:
         Only supports PIECEWISE cudagraphs (via mixed_mode).
         This should be called after adjust_cudagraph_sizes_for_spec_decode.
         """
+        if drafter_graphs_enabled():
+            # own compilation config (see _drafter_graph_compilation_config)
+            self.cudagraph_dispatcher = CudagraphDispatcher(self._draft_vllm_config)
+            self.cudagraph_dispatcher.initialize_cudagraph_keys(CUDAGraphMode.PIECEWISE)
+            return
         if (
             not self.speculative_config.enforce_eager
             and cudagraph_mode.mixed_mode()
@@ -1310,8 +1322,41 @@ class SpecDecodeBaseProposer:
                 backend=spec_cfg.attention_backend,
             ),
         )
-
+        if drafter_graphs_enabled():
+            object.__setattr__(
+                base, "compilation_config", self._drafter_graph_compilation_config()
+            )
+        self._draft_vllm_config = base
         return base
+
+    def _drafter_graph_compilation_config(self):
+        """Piecewise CUDA graphs for the drafter alone while the target runs
+        eager (agents_horizon_opt_MTP Phase 5c: the expert-cache offloader
+        drives the target from the host). Set after construction because
+        VllmConfig post-init disables graphs under the target's enforce_eager.
+        The eager compile backend runs the traced aten ops and custom kernels
+        unchanged (no inductor fusion); every size 1..max_num_seqs is captured
+        so decode batches are never padded. The copy is shallow, so layer
+        registries (static_forward_context) stay shared with the target's
+        config."""
+        from vllm.config import CompilationMode
+
+        src = self.vllm_config.compilation_config
+        cc = copy.copy(src)
+        cc.mode = CompilationMode.VLLM_COMPILE
+        cc.backend = "eager"
+        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        n = self.vllm_config.scheduler_config.max_num_seqs
+        cc.cudagraph_capture_sizes = list(range(1, n + 1))
+        cc.max_cudagraph_capture_size = n
+        cc.cudagraph_num_of_warmups = 1
+        cc.compile_sizes = []
+        cc.splitting_ops = None
+        cc.set_splitting_ops_for_v1(
+            self.vllm_config.parallel_config.all2all_backend,
+            self.vllm_config.parallel_config.data_parallel_size,
+        )
+        return cc
 
     def _get_model(self) -> nn.Module:
         """

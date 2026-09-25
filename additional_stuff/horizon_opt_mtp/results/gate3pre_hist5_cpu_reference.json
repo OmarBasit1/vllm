@@ -1,0 +1,81 @@
+{
+  "dump": "/tmp/claude-1004/-export2-obasit-ClusterMoE/86983bce-7a22-44e7-82db-2545412b8927/scratchpad/bringup/s4/dump",
+  "model": "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256-priorfix-hist5",
+  "iterations": 13861,
+  "forecasts": 13846,
+  "gate3b": {
+    "field_mismatches": {
+      "hist_tok": 0,
+      "hist_role": 0,
+      "hist_offset": 0,
+      "hist_valid": 0
+    },
+    "top32_rows": {
+      "ctx": {
+        "rows": 553840,
+        "exact": 148,
+        "order": 256270,
+        "boundary": 297299,
+        "mismatch": 123,
+        "max_prob_delta_same_id": 0.000244140625
+      },
+      "hist": {
+        "rows": 2769200,
+        "exact": 786,
+        "order": 1282949,
+        "boundary": 1484842,
+        "mismatch": 623,
+        "max_prob_delta_same_id": 0.000244140625
+      }
+    },
+    "ctx_top8_splice_mismatches": 0,
+    "nonfinite": 0,
+    "pass": false
+  },
+  "gate3pre": {
+    "graph_vs_eager_max_abs": 0.0,
+    "bits_mismatch_requests": 10839,
+    "cpu_fp32_vs_live_bf16_top8_overlap": 0.99742,
+    "cpu_fp32_vs_live_max_abs_logit": 0.569976806640625,
+    "cpu_forecasts": 64,
+    "pass": false
+  },
+  "gate3c": {
+    "recall_per_depth": {
+      "top8": [
+        0.7136,
+        0.678,
+        0.6206,
+        0.5614,
+        0.5086,
+        0.4622,
+        0.423,
+        0.3908,
+        0.3625
+      ],
+      "top16": [
+        0.8721,
+        0.8374,
+        0.7772,
+        0.7135,
+        0.6554,
+        0.6039,
+        0.5602,
+        0.5236,
+        0.492
+      ]
+    },
+    "demand_per_depth": [
+      4425920,
+      4421120,
+      4416320,
+      4411520,
+      4406720,
+      4401920,
+      4397120,
+      4392320,
+      4387520
+    ]
+  },
+  "elapsed_s": 311.0
+}

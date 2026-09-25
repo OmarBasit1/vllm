@@ -37,6 +37,7 @@ import importlib
 import json
 import math
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
@@ -4279,7 +4280,8 @@ class ExpertCacheOffloader(BaseOffloader):
     def _dump_basic_stats(self) -> None:
         path = self._basic_stats_path
         try:
-            tmp = f"{path}.tmp.{os.getpid()}"
+            # the dumper thread and flush_outputs (engine thread) both write
+            tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp, "w") as f:
                 json.dump(self.basic_stats(), f, indent=2, default=str)
             os.replace(tmp, path)
@@ -4410,6 +4412,22 @@ class ExpertCacheOffloader(BaseOffloader):
                 bm["iteration_ms"]["mean"], bm["iteration_ms"]["count"],
                 bm["moe_forward_ms"]["mean"], bm["moe_forward_ms"]["count"],
             )
+
+    def flush_outputs(self) -> None:
+        """Flush the trace, mask sidecar and stats JSON. Called by the runner
+        on token-less steps (the engine went idle): a SIGTERM-stopped server
+        never reaches the atexit handler below."""
+        rt = self._forecast_rt
+        if rt is not None:
+            rt.flush_dump()
+            if rt.manager.sidecar is not None:
+                rt.manager.sidecar.flush()
+        self._flush_trace()
+        self._dump_stats_json()
+        if self._basic_stats_path:
+            # the dumper thread may have written mid-pass (dirty is set at
+            # layer 0); idle is the only point the final counters are exact
+            self._dump_basic_stats()
 
     def _log_final_stats(self) -> None:
         # Registered via atexit; never let shutdown-time logging raise.

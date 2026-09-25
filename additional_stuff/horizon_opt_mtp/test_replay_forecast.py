@@ -147,3 +147,140 @@ def test_report_paired_bootstrap_and_t_interval():
     assert r["ci95"][0] < -0.1 < r["ci95"][1]
     m, h = report.t_interval([1.0, 2.0, 3.0])
     assert m == 2.0 and abs(h - 4.303 * 1.0 / 3 ** 0.5) < 1e-3
+
+
+def test_gate3b_reference_reassembles_the_runtime_dump(tmp_path):
+    """Gate 3b's independent reference (per-request token streams with the
+    Stage 9 history rules) must equal what the runtime's ring fed the
+    predictor, through prefill, mixed steps, finish and preempt/resume."""
+    import gate3b
+    import torch
+
+    mf = rf.mf
+    card = mf.ForecastCard(model_dir="x", h_model=2, n_hist=3, h_use=3, top_m=8)
+    L_, E_ = mf.NUM_LAYERS, mf.NUM_EXPERTS
+
+    def predictor(hid, ctx_ids, ctx_probs, dids, **kw):
+        s = ctx_probs.float().sum((1, 2)) + kw["hist_probs"].float().sum((1, 2, 3)) + hid.sum((1, 2))
+        return s[:, None, None, None] * torch.linspace(0, 1, E_) + torch.zeros(len(s), card.T, L_, E_)
+
+    pool = mf.SlotPool(4)
+    sink = type("S", (), {"on_forecast": lambda self, m, t0, now: None})()
+    mgr = mf.ForecastManager(card, sink, pool)
+    rt = mf.ForecastRuntime(card, mgr, predictor, torch.randn(1000, 4), max_num_seqs=2, quarantine=2,
+                            device="cpu", drafter_dim=4, hidden_dtype=torch.float32,
+                            logits_dtype=torch.float32, fake=mf.FakeSideStream(),
+                            dump_path=str(tmp_path / "d"), dump_iters=100)
+    g = torch.Generator().manual_seed(3)
+    P, S = mf.ROLE_PROMPT, mf.ROLE_SAMPLED
+
+    def pre(req, toks, roles=None, capped=None):
+        return mf.ReqStep(req, len(toks), False, toks[-4:], (roles or [P] * len(toks))[-4:],
+                          (capped or [False] * len(toks))[-4:] if capped else None)
+
+    def dec(req, tok):
+        return mf.ReqStep(req, 1, True, [tok], [S])
+
+    tick = 0
+    sched = [
+        ([pre("a", [1, 2, 3, 4, 5, 6])], [], []),
+        ([dec("a", 7)], [], []),
+        ([dec("a", 8), pre("b", [20, 21])], [], []),   # mixed step
+        ([dec("a", 9), dec("b", 22)], [], []),
+        ([dec("b", 23)], ["a"], []),                  # a finished
+        ([dec("b", 24)], [], []),
+        ([], [], ["b"]),                               # b preempted
+        ([pre("b", [20, 21, 22, 23, 24, 25], [P, P, S, S, S, S],
+              [False, False, True, True, True, True])], [], []),  # recompute: capped offsets
+        ([dec("b", 26)], [], []),
+        ([dec("b", 27)], [], []),
+    ]
+    for it, (reqs, fin, pre_) in enumerate(sched, 1):
+        rt.begin_step(mf.StepPlan(it, reqs, fin, pre_), tick)
+        n = max(sum(r.num_tokens for r in reqs), 1)
+        logits = torch.randn(L_, n, E_, generator=g)
+        for layer in range(L_):
+            mgr.poll(tick, layer)
+            rt.capture_layer(layer, logits[layer], logits[layer].topk(8, -1).indices)
+            tick += 1
+        rt.drafter_buffer()[: len(reqs)] = torch.randn(len(reqs), card.k_draft, 4, generator=g)
+        rt.end_step(torch.randint(0, 1000, (max(len(reqs), 1), card.k_draft), generator=g)[: len(reqs)],
+                    tick, bool(reqs))
+    rt.flush_dump()
+    recs = gate3b.load_dump(str(tmp_path / "d"))
+    ref, real = gate3b.reference_inputs(recs, card)
+    fc = [(r, j) for r in recs for j in range(len(r.get("dec", [])))]
+    assert len(fc) == 8
+    for rec, j in fc:
+        for k, want in ref[(rec["it"], j)].items():
+            assert torch.equal(rec["inputs"][k][j].to(want.dtype), want), (rec["it"], k)
+        assert rec["graph_vs_eager_max_abs"] == 0.0
+    # the resumed request's recompute rows carry saturated offsets
+    last = [(r, j) for r, j in fc if r["it"] == 9][0]
+    assert last[0]["inputs"]["hist_offset"][last[1]].tolist() == [15, 15, 15]
+
+
+def test_gate3b_compare_topm_separates_tie_order_from_real_mismatches():
+    import gate3b
+    import torch
+
+    base_ids = torch.arange(32, dtype=torch.uint8)
+    base_p = torch.cat([torch.linspace(0.5, 0.1, 8), torch.full((24,), 0.01)]).half()
+    rows_l, rows_r = [], []
+    rows_l.append((base_ids, base_p)); rows_r.append((base_ids, base_p))              # exact
+    sw = base_ids.clone(); sw[[10, 11]] = sw[[11, 10]]
+    rows_l.append((base_ids, base_p)); rows_r.append((sw, base_p))                    # order (tied)
+    bd = base_ids.clone(); bd[31] = 200
+    rows_l.append((base_ids, base_p)); rows_r.append((bd, base_p))                    # boundary tie
+    bp = base_p.clone(); bp[3] = 0.2
+    rows_l.append((base_ids, base_p)); rows_r.append((base_ids, bp))                  # prob differs
+    mi = base_ids.clone(); mi[2] = 201
+    rows_l.append((base_ids, base_p)); rows_r.append((mi, base_p))                    # top id differs
+    st = lambda rows, i: torch.stack([r[i] for r in rows])  # noqa: E731
+    r = gate3b.compare_topm(st(rows_l, 0), st(rows_l, 1), st(rows_r, 0), st(rows_r, 1))
+    assert (r["exact"], r["order"], r["boundary"], r["mismatch"]) == (1, 1, 1, 2)
+
+
+def test_truth_table_and_runtime_build_a4_blocks(tmp_path):
+    """A4 end to end on CPU: fc_route records -> build_truth_table ->
+    TruthRuntime masks through the manager's install path. Depth d of a
+    request at position p is the logged top-8 of p+1+d, clipped at the end;
+    a token mismatch diverges the request (zeros from then on); unknown
+    tags contribute nothing."""
+    import build_truth_table as btt
+
+    mf = rf.mf
+    rng = np.random.default_rng(0)
+    P0, N = 30, 6
+    tops = {p: rng.integers(0, 256, (40, 8)).tolist() for p in range(P0, P0 + N)}
+    recs = [{"type": "fc_route", "iter": i, "req": "chatcmpl-hopt-3-abcd1234", "pos": p, "tok": 1000 + p,
+             "top8": tops[p]} for i, p in enumerate(range(P0, P0 + N))]
+    np.savez(tmp_path / "t.npz", **btt.build(btt.collect(recs)))
+    table = mf.TruthTable(str(tmp_path / "t.npz"))
+    card = mf.ForecastCard(model_dir="", h_model=2, n_hist=0, h_use=3)
+    got = []
+    sink = type("S", (), {"on_forecast": lambda self, m, t0, now: got.append(m.copy())})()
+    mgr = mf.ForecastManager(card, sink, mf.SlotPool(4))
+    rt = mf.TruthRuntime(card, mgr, table, max_num_seqs=2)
+    live = "chatcmpl-hopt-3-ffff0000"   # another run, same tag
+    S = mf.ROLE_SAMPLED
+
+    def step(it, reqs):
+        rt.begin_step(mf.StepPlan(it, reqs), it * 40)
+        mgr.poll(it * 40, 0)
+        rt.end_step(None, it * 40 + 40, False)
+
+    want = lambda p: mf.truth_mask([np.array(tops[q]) if q in tops else None  # noqa: E731
+                                    for q in range(p + 1, p + 4)], 3)
+    step(1, [mf.ReqStep(live, 1, True, [1000 + P0], [S], pos=P0)])
+    step(2, [mf.ReqStep(live, 1, True, [1000 + P0 + 3], [S], pos=P0 + 3),
+             mf.ReqStep("chatcmpl-other-1", 1, True, [5], [S], pos=7)])
+    assert np.array_equal(got[0], want(P0))
+    step(3, [mf.ReqStep(live, 1, True, [1000 + P0 + 4], [S], pos=P0 + 4)])
+    assert np.array_equal(got[1], want(P0 + 3))            # other-1 untracked: adds nothing
+    step(4, [mf.ReqStep(live, 1, True, [999], [S], pos=P0 + 5)])   # diverged
+    assert np.array_equal(got[2], want(P0 + 4))            # clipped: only p+1 = P0+5 exists
+    step(5, [mf.ReqStep(live, 1, True, [1000 + P0 + 5], [S], pos=P0 + 5)])
+    assert len(got) == 4 and not got[3].any()             # the diverged step's block is empty
+    st = mgr.stats
+    assert (st["truth_contributions"], st["truth_diverged"], st["truth_untracked"]) == (3, 1, 1)

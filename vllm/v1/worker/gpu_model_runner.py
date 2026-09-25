@@ -879,6 +879,9 @@ class GPUModelRunner(
         self._fc_iter = 0
         self._fc_active = False
         self._fc_drafted = False
+        # finished / preempted / resumed ids since the last forward step; the
+        # scheduler reports finishes in a token-less step that returns early.
+        self._fc_lifecycle: tuple[set[str], set[str], set[str]] = (set(), set(), set())
 
         # Cached outputs.
         self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
@@ -4317,6 +4320,8 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+            if self._fc_rt is not None:
+                self._fc_note_lifecycle(scheduler_output)
 
             if self.scheduler_config.enable_layered_prefill:
                 # Before any compute this step, so the decode pass's prefetch
@@ -4355,6 +4360,9 @@ class GPUModelRunner(
                     # dummy run to ensure coordinate_batch_across_dp
                     # is called into to avoid out of sync issues.
                     self._dummy_run(1)
+                flush = getattr(get_offloader(), "flush_outputs", None)
+                if flush is not None:
+                    flush()
                 if not has_kv_transfer_group():
                     # Return empty ModelRunnerOutput if no work to do.
                     return EMPTY_MODEL_RUNNER_OUTPUT
@@ -5036,7 +5044,11 @@ class GPUModelRunner(
 
         self._fc_active = True
         model_dir = os.environ.get("VLLM_MTP_FORECAST_MODEL", "")
+        truth = os.environ.get("VLLM_MTP_TRUTH_TABLE", "")
         offloader = get_offloader()
+        if truth:
+            self._fc_setup_truth(truth)
+            return
         if not model_dir:
             return
         if not self._mtp_draft_only or self.speculative_config is None:
@@ -5090,6 +5102,8 @@ class GPUModelRunner(
             timing=bool(trace),
             autocast_dtype=torch.bfloat16,
             use_graphs=env.get("VLLM_MTP_FORECAST_GRAPHS", "1") == "1",
+            dump_path=env.get("VLLM_MTP_FORECAST_DUMP", ""),
+            dump_iters=int(env.get("VLLM_MTP_FORECAST_DUMP_ITERS", "2000")),
         )
         self._fc_rt.capture_graphs()
         self._fc_rt.log_routes = bool(trace)
@@ -5098,6 +5112,28 @@ class GPUModelRunner(
             "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d",
             model_dir, card.h_model, card.n_hist, card.h_use, card.top_m,
         )
+
+    def _fc_setup_truth(self, table: str) -> None:
+        """A4 (PLAN D9): blocks from a truth-capture run's logged routing;
+        no drafter or predictor needed."""
+        from vllm.model_executor.offloader import mtp_forecast as mf
+
+        offloader = get_offloader()
+        sink = getattr(offloader, "forecast_sink", lambda: None)()
+        if sink is None:
+            raise ValueError("VLLM_MTP_TRUTH_TABLE needs a decode policy with on_forecast")
+        h_use = int(os.environ["VLLM_MTP_FORECAST_H_USE"])
+        card = mf.ForecastCard(model_dir="", h_model=max(h_use - 1, 0), n_hist=0, h_use=h_use)
+        max_seqs = self.scheduler_config.max_num_seqs
+        trace = os.environ.get("VLLM_EXPERT_CACHE_TRACE", "")
+        masks = os.environ.get("VLLM_MTP_FORECAST_MASKS", f"{trace}.fc_masks" if trace else "")
+        manager = mf.ForecastManager(
+            card, sink, mf.SlotPool(2 * max_seqs),
+            sidecar=mf.MaskSidecar(masks) if masks else None,
+        )
+        self._fc_rt = mf.TruthRuntime(card, manager, mf.TruthTable(table), max_seqs)
+        offloader.attach_forecast(self._fc_rt)
+        logger.info("MTP truth blocks (A4): %s H_use=%d", table, h_use)
 
     def _fc_begin_step(
         self, scheduler_output: "SchedulerOutput", num_scheduled: np.ndarray
@@ -5134,23 +5170,34 @@ class GPUModelRunner(
             ]
             roles = [mf.ROLE_PROMPT if p < n_prompt else mf.ROLE_SAMPLED for p in pos]
             capped = [p >= n_prompt and not is_decode for p in pos]
-            reqs.append(mf.ReqStep(req_id, n, is_decode, toks, roles, capped))
+            reqs.append(mf.ReqStep(req_id, n, is_decode, toks, roles, capped, done + n - 1))
         if note:
             offloader.note_batch(n_dec, n_pre)
         if rt is None:
             return
         self._fc_iter += 1
+        fin, pre, res = self._fc_lifecycle
+        self._fc_lifecycle = (set(), set(), set())
         plan = mf.StepPlan(
             iteration=self._fc_iter,
             reqs=reqs,
-            finished=sorted(scheduler_output.finished_req_ids),
-            preempted=sorted(getattr(scheduler_output, "preempted_req_ids", None) or ()),
-            resumed=sorted(scheduler_output.scheduled_cached_reqs.resumed_req_ids),
+            finished=sorted(fin),
+            preempted=sorted(pre),
+            resumed=sorted(res),
         )
         rt.begin_step(plan, offloader.forecast_tick())
         drafter = getattr(self, "drafter", None)
         if drafter is not None:
             drafter._fc_hidden_out = rt.drafter_buffer()
+
+    def _fc_note_lifecycle(self, scheduler_output: "SchedulerOutput") -> None:
+        fin, pre, res = self._fc_lifecycle
+        fin.update(scheduler_output.finished_req_ids)
+        pre.update(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        res.update(scheduler_output.scheduled_cached_reqs.resumed_req_ids)
+        # a request preempted and resumed before the next forward keeps its
+        # preemption (history is reset); one that finished cannot resume.
+        res -= fin
 
     def _fc_end_step(self) -> None:
         rt = self._fc_rt
@@ -7075,6 +7122,30 @@ class GPUModelRunner(
         return int(total_estimate)
 
     @instrument(span_name="Capture model")
+    def capture_drafter_graphs(self) -> None:
+        """Capture the drafter's piecewise CUDA graphs while the target stays
+        eager (`VLLM_MTP_DRAFTER_GRAPHS`, agents_horizon_opt_MTP Phase 5c):
+        every size 1..max_num_seqs, largest first so smaller graphs reuse the
+        pool; one eager warm-up per size, as capture_model does."""
+        drafter = getattr(self, "drafter", None)
+        if drafter is None:
+            return
+        sizes = sorted(range(1, self.scheduler_config.max_num_seqs + 1), reverse=True)
+        t0 = time.perf_counter()
+        free0 = torch.accelerator.get_memory_info()[0]
+        set_cudagraph_capturing_enabled(True)
+        with self._freeze_gc(), graph_capture(device=self.device):
+            for n in sizes:
+                drafter.dummy_run(n, use_cudagraphs=False)
+                drafter.dummy_run(n, use_cudagraphs=True, is_graph_capturing=True)
+            torch.accelerator.synchronize()
+        set_cudagraph_capturing_enabled(False)
+        logger.info(
+            "Drafter CUDA graphs (target eager): sizes %s in %.1f s, %s GiB",
+            sizes[::-1], time.perf_counter() - t0,
+            format_gib(free0 - torch.accelerator.get_memory_info()[0]),
+        )
+
     def capture_model(self) -> int:
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
             logger.warning(

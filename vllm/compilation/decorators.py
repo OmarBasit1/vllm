@@ -519,6 +519,12 @@ def _support_torch_compile(
             with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
                 return self.aot_compiled_fn(self, *args, **kwargs)
 
+        # The eager backend never AOT-compiles (see below), so aot_compiled_fn
+        # stays None; without this the AOT block recomputes the config hash
+        # on every call (~4 ms for Qwen3.5's MTP drafter).
+        if self.compiled and self.vllm_config.compilation_config.backend == "eager":
+            return TorchCompileWithNoGuardsWrapper.__call__(self, *args, **kwargs)  # type: ignore[arg-type]
+
         ds_type = self.compilation_config.dynamic_shapes_config.type
         cache_dir = None
         aot_compilation_path = None

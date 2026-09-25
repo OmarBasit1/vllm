@@ -782,6 +782,8 @@ class Worker(WorkerBase):
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             cuda_graph_memory_bytes = self.model_runner.capture_model()
+        elif os.environ.get("VLLM_MTP_DRAFTER_GRAPHS", "0") == "1":
+            self.model_runner.capture_drafter_graphs()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (

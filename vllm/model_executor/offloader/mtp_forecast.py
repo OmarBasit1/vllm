@@ -28,6 +28,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -704,6 +705,8 @@ class ReqStep:
         tail_role: Their roles (ROLE_PROMPT / ROLE_SAMPLED).
         tail_capped: True where the offset must saturate (re-seen generated
             tokens of a recompute prefill).
+        pos: Absolute position of the last processed token (-1 = unknown);
+            used by `fc_route` records and the A4 truth source.
     """
 
     req_id: str
@@ -712,6 +715,7 @@ class ReqStep:
     tail_tok: list[int]
     tail_role: list[int]
     tail_capped: list[bool] = field(default_factory=list)
+    pos: int = -1
 
 
 @dataclass
@@ -721,6 +725,36 @@ class StepPlan:
     finished: list[str] = field(default_factory=list)
     preempted: list[str] = field(default_factory=list)
     resumed: list[str] = field(default_factory=list)
+
+
+def apply_lifecycle(
+    mgr: ForecastManager, pool: SlotPool, plan: StepPlan, now_tick: int, last_done: EventLike
+) -> list[int]:
+    """D8 at an iteration start: the violation check against this schedule
+    (before removals change the contributor set), finish/preempt removal
+    (block rebuild; slot released into quarantine behind `last_done`, the
+    side stream's last use), violation rebuild + slot reset, and slots for
+    new requests. Returns the ring slots that need a reset."""
+    resets: list[int] = []
+    gone = list(plan.finished) + list(plan.preempted)
+    scheduled = {r.req_id: r.num_tokens for r in plan.reqs if r.is_decode}
+    violations = mgr.find_violations(scheduled, set(gone))
+    if gone:
+        mgr.invalidate(plan.finished, "finish", now_tick)
+        mgr.invalidate(plan.preempted, "preempt", now_tick)
+        for r in gone:
+            pool.release(r, last_done)
+    if violations:
+        mgr.stats["schedule_violations"] += len(violations)
+        mgr.invalidate(violations, "violation", now_tick)
+        for r in violations:
+            s = pool.reset(r)
+            if s is not None:
+                resets.append(s)
+    for r in plan.reqs:
+        if pool.slot_of(r.req_id) is None:
+            resets.append(pool.alloc(r.req_id))
+    return resets
 
 
 # --------------------------------------------------------------------------
@@ -754,6 +788,8 @@ class ForecastRuntime:
         timing: bool = False,
         autocast_dtype: torch.dtype | None = None,
         use_graphs: bool = False,
+        dump_path: str = "",
+        dump_iters: int = 0,
     ):
         self.card = card
         self.manager = manager
@@ -815,7 +851,17 @@ class ForecastRuntime:
         # iteration (`fc_route`) so replay can build truth blocks for the
         # same contributors. Costs a host sync per iteration.
         self.log_routes = False
-        self._route_rows: list[tuple[str, int]] = []
+        self._route_rows: list[tuple[str, int, int, int]] = []  # req, row, pos, token
+        # Gates 3-pre/3b (debug, host sync per iteration): the first
+        # `dump_iters` iterations' raw captures, live predictor inputs, graph
+        # and eager logits. Static logits outputs exist only when dumping.
+        self.dump_path, self.dump_iters = dump_path, dump_iters if dump_path else 0
+        self._dump_recs: list[dict] = []
+        self._dump_n = self._dump_part = 0
+        self._logits_out = {
+            (k, b): z(b, card.T, L, NUM_EXPERTS, dtype=torch.float32)
+            for k in range(n_buf) for b in self.buckets
+        } if self.dump_iters else {}
 
     # -- events ---------------------------------------------------------------
     def _record_side(self) -> EventLike:
@@ -865,29 +911,10 @@ class ForecastRuntime:
     def begin_step(self, plan: StepPlan, now_tick: int) -> torch.Tensor | None:
         """Lifecycle (D8) and capture staging. Returns the device tensor of
         forward-token row indices to capture (`None` if nothing to capture)."""
-        mgr, pool = self.manager, self.pool
+        pool = self.pool
         it = plan.iteration
-        gone = list(plan.finished) + list(plan.preempted)
-        # D8: violation check against this iteration's schedule, before the
-        # lifecycle removals below change the contributor set.
-        scheduled = {r.req_id: r.num_tokens for r in plan.reqs if r.is_decode}
-        violations = mgr.find_violations(scheduled, set(gone))
-        if gone:
-            mgr.invalidate(plan.finished, "finish", now_tick)
-            mgr.invalidate(plan.preempted, "preempt", now_tick)
-            last = self.ev_side_done.get(it - 1) or _DoneEvent()
-            for r in gone:
-                pool.release(r, last)
-        if violations:
-            mgr.stats["schedule_violations"] += len(violations)
-            mgr.invalidate(violations, "violation", now_tick)
-            for r in violations:
-                s = pool.reset(r)
-                if s is not None:
-                    self._pending_resets.append(s)
-        for r in plan.reqs:
-            if pool.slot_of(r.req_id) is None:
-                self._pending_resets.append(pool.alloc(r.req_id))
+        last = self.ev_side_done.get(it - 1) or _DoneEvent()
+        self._pending_resets += apply_lifecycle(self.manager, pool, plan, now_tick, last)
         self._step = plan
         k = self._set = it % self.n_buf
         self._stall_wait(it)
@@ -918,7 +945,7 @@ class ForecastRuntime:
             if r.is_decode:
                 self._decode_idx.append(i)
                 if n:
-                    self._route_rows.append((r.req_id, first + n - 1))
+                    self._route_rows.append((r.req_id, first + n - 1, r.pos, r.tail_tok[-1]))
         if len(rows) > self.max_rows:
             raise RuntimeError(f"{len(rows)} capture rows > {self.max_rows}")
         self._n_rows = len(rows)
@@ -966,13 +993,14 @@ class ForecastRuntime:
         mgr = self.manager
         if self.log_routes and self._route_rows and mgr.write_event is not None:
             top = self.cap_topk[k][:, : self._n_rows].to(torch.uint8).cpu()
-            for req_id, row in self._route_rows:
+            for req_id, row, pos, tok in self._route_rows:
                 mgr.write_event({
-                    "type": "fc_route", "iter": it, "req": req_id,
+                    "type": "fc_route", "iter": it, "req": req_id, "pos": pos, "tok": tok,
                     "top8": top[:, row].tolist(),
                 })
         if drafted and draft_token_ids is not None and len(plan.reqs):
             self.draft_ids[k][: draft_token_ids.shape[0]].copy_(draft_token_ids)
+        resets = list(self._pending_resets)
         dec = list(self._decode_idx) if drafted else []
         seq = d2h = None
         if dec:
@@ -1015,6 +1043,8 @@ class ForecastRuntime:
                 )
                 done = self._record_side()
             self.ev_side_done[it] = self._record_side()
+        if self._dump_n < self.dump_iters:
+            self._dump_step(plan, k, resets, dec if run_forecast else [], fb, drafted)
         if run_forecast:
             assert seq is not None and d2h is not None and done is not None
             mgr.stats["forecast_steps"] += 1
@@ -1064,6 +1094,70 @@ class ForecastRuntime:
         else:
             logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
         self._bits[(k, b)].copy_(depth_masks(logits.float(), card.top_m, card.h_use))
+        out = self._logits_out.get((k, b))
+        if out is not None:
+            out.copy_(logits.float())
+
+    # -- debug dump (Gates 3-pre / 3b) -----------------------------------------------
+    def _dump_step(
+        self, plan: StepPlan, k: int, resets: list[int], dec: list[int], fb: int,
+        drafted: bool,
+    ) -> None:
+        """Record iteration `plan.iteration` after its side-stream work: what
+        an offline re-assembly needs (raw captures, schedule, slots, resets)
+        and what it is compared with (live inputs, graph + eager logits)."""
+        if self.cuda:
+            torch.cuda.synchronize(self.device)
+        n, B = self._n_rows, len(plan.reqs)
+        rec: dict[str, Any] = {
+            "it": plan.iteration,
+            "finished": list(plan.finished), "preempted": list(plan.preempted),
+            "resumed": list(plan.resumed),
+            "reqs": [
+                (r.req_id, r.num_tokens, r.is_decode, list(r.tail_tok), list(r.tail_role),
+                 list(r.tail_capped or []))
+                for r in plan.reqs
+            ],
+            "slots": [self.pool.slot_of(r.req_id) for r in plan.reqs],
+            "resets": resets,
+            "hbucket": self._hbucket,
+            "hmeta": self._hmeta[(k, self._hbucket)].to("cpu", copy=True) if self._hbucket else None,
+            "cap_logits": self.cap_logits[k][:, :n].to("cpu", copy=True),
+            "cap_topk": self.cap_topk[k][:, :n].to(torch.uint8).to("cpu", copy=True),
+            "drafted": drafted,
+            "drafter_hidden": self.drafter_hidden[k][:B].to("cpu", copy=True),
+            "draft_ids": self.draft_ids[k][:B].to("cpu", copy=True),
+        }
+        if dec:
+            m = self._fmeta[(k, fb)]
+            nd = len(dec)
+            # the ring is unchanged since the forecast read it
+            inp = assemble_inputs(self.ring, m[fb : 2 * fb], m[2 * fb], self.card.n_hist, None)
+            rec.update(
+                dec=list(dec), fmeta=m.to("cpu", copy=True),
+                inputs={name: v[:nd].to("cpu", copy=True) for name, v in inp.items()},
+                logits_live=self._logits_out[(k, fb)][:nd].to("cpu", copy=True),
+                bits_live=self._bits[(k, fb)][:nd].to("cpu", copy=True),
+            )
+            ctx: Any = (torch.cuda.stream(self.side_stream) if self.cuda
+                        else contextlib.nullcontext())
+            with ctx:
+                self._forecast_impl(k, fb)  # eager, same static buffers
+            if self.cuda:
+                torch.cuda.synchronize(self.device)
+            eager = self._logits_out[(k, fb)][:nd]
+            rec["graph_vs_eager_max_abs"] = float((eager - rec["logits_live"].to(eager.device)).abs().max())
+        self._dump_recs.append(rec)
+        self._dump_n += 1
+        if len(self._dump_recs) >= 256 or self._dump_n >= self.dump_iters:
+            self.flush_dump()
+
+    def flush_dump(self) -> None:
+        if not self._dump_recs:
+            return
+        torch.save(self._dump_recs, f"{self.dump_path}.part{self._dump_part:04d}.pt")
+        self._dump_part += 1
+        self._dump_recs = []
 
     def capture_graphs(self) -> None:
         """Capture `hist` and `forecast` for every (buffer set, bucket), once,
@@ -1094,6 +1188,118 @@ class ForecastRuntime:
         torch.cuda.synchronize()
 
 
+# --------------------------------------------------------------------------
+# A4: truth blocks from a truth-capture run (PLAN D9)
+# --------------------------------------------------------------------------
+_TAG_RE = re.compile(r"(hoptw?-\d+)")
+
+
+def request_tag(req_id: str) -> str | None:
+    """The client tag (`hopt-<i>` / `hoptw-<i>`, sent as `X-Request-Id`)
+    inside an engine request id; it keys a request across runs."""
+    m = _TAG_RE.search(req_id)
+    return m.group(1) if m else None
+
+
+class TruthTable:
+    """Per request tag, the token id and real top-8 routing (40, 8) at every
+    decode position of a truth-capture run (`build_truth_table.py`)."""
+
+    def __init__(self, path: str):
+        z = np.load(path)
+        self.rows: dict[str, tuple[int, np.ndarray, np.ndarray]] = {}
+        for tag, start, n, off in zip(z["tags"], z["start"], z["count"], z["offset"]):
+            sl = slice(int(off), int(off) + int(n))
+            self.rows[str(tag)] = (int(start), z["tok"][sl], z["top8"][sl])
+
+    def lookup(self, tag: str, pos: int) -> tuple[int, np.ndarray] | None:
+        r = self.rows.get(tag)
+        if r is None or not 0 <= pos - r[0] < len(r[1]):
+            return None
+        return int(r[1][pos - r[0]]), r[2][pos - r[0]]
+
+
+class TruthRuntime:
+    """A4 (PLAN D9): each decode request at position `p` contributes depth
+    `d` = the logged real top-8 of position `p + 1 + d`, through the same
+    contributor / OR / install / rebuild path as predicted blocks. Masks are
+    built on the host and published complete (no drafter, predictor or side
+    stream). A request whose processed token differs from the capture's has
+    diverged: it contributes nothing from then on (counted)."""
+
+    def __init__(
+        self, card: ForecastCard, manager: ForecastManager, table: TruthTable, max_num_seqs: int
+    ):
+        self.card, self.manager, self.pool, self.table = card, manager, manager.pool, table
+        self.log_routes = False
+        self._step: StepPlan | None = None
+        self.d2h = [np.zeros((max_num_seqs, NUM_KEYS), np.uint16)
+                    for _ in range(len(manager._free_d2h))]
+        self.diverged: set[str] = set()
+        manager.stats.update(truth_contributions=0, truth_diverged=0, truth_untracked=0)
+
+    def begin_step(self, plan: StepPlan, now_tick: int) -> None:
+        apply_lifecycle(self.manager, self.pool, plan, now_tick, _DoneEvent())
+        for r in list(plan.finished) + list(plan.preempted):
+            self.diverged.discard(r)
+        self._step = plan
+
+    def capture_layer(self, *args: Any) -> None:
+        pass
+
+    def drafter_buffer(self) -> None:
+        return None
+
+    def capture_graphs(self) -> None:
+        pass
+
+    def drain_stall_timers(self) -> None:
+        pass
+
+    def flush_dump(self) -> None:
+        pass
+
+    def _mask(self, r: ReqStep) -> np.ndarray:
+        st = self.manager.stats
+        tag = request_tag(r.req_id)
+        got = self.table.lookup(tag, r.pos) if tag is not None else None
+        if got is None:
+            st["truth_untracked"] += 1
+            return np.zeros(NUM_KEYS, np.uint16)
+        if r.req_id in self.diverged or got[0] != r.tail_tok[-1]:
+            if r.req_id not in self.diverged:
+                self.diverged.add(r.req_id)
+                st["truth_diverged"] += 1
+            return np.zeros(NUM_KEYS, np.uint16)
+        st["truth_contributions"] += 1
+        rows = []
+        for d in range(self.card.h_use):
+            nxt = self.table.lookup(tag, r.pos + 1 + d)  # type: ignore[arg-type]
+            rows.append(None if nxt is None else nxt[1])  # None past the end: clip
+        return truth_mask(rows, self.card.h_use)
+
+    def end_step(self, draft_token_ids: Any, now_tick: int, drafted: bool) -> None:
+        plan, self._step = self._step, None
+        if plan is None:
+            return
+        mgr = self.manager
+        dec = [r for r in plan.reqs if r.is_decode and r.tail_tok]
+        if not dec:
+            return
+        seq = mgr.next_seq()
+        d2h = mgr.acquire_d2h()
+        if d2h is None:
+            mgr.drop(seq, plan.iteration)
+            return
+        buf = self.d2h[d2h]
+        for j, r in enumerate(dec):
+            buf[j] = self._mask(r)
+        contributors = [self.pool.identity(r.req_id) for r in dec]
+        mgr.stats["forecast_steps"] += 1
+        mgr.publish(seq, plan.iteration, now_tick, contributors,  # type: ignore[arg-type]
+                    len(dec), d2h, buf, _DoneEvent())
+
+
 def _buckets(max_num_seqs: int) -> list[int]:
     out, n = [], 1
     while n < max_num_seqs:
@@ -1118,5 +1324,9 @@ def forecast_env() -> dict[str, str]:
         "VLLM_MTP_FORECAST_TOP_M",
         "VLLM_MTP_FORECAST_NBUF",
         "VLLM_MTP_FORECAST_QUARANTINE",
+        "VLLM_MTP_FORECAST_GRAPHS",
+        "VLLM_MTP_FORECAST_MASKS",
+        "VLLM_MTP_FORECAST_DUMP",
+        "VLLM_MTP_FORECAST_DUMP_ITERS",
     )
     return {k: os.environ[k] for k in keys if k in os.environ}

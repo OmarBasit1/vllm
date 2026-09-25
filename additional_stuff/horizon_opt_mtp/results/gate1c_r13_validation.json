@@ -1,0 +1,37 @@
+{
+  "gate": "1c",
+  "model": "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/H6_per-token-routing_7-tokens-bonus+draft1-6__in-drafterhidden-6steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256-priors9s10-hist10",
+  "manifest": "manifests/do_twins_validation.jsonl",
+  "requests": 91,
+  "samples": 83445,
+  "recall_per_depth": {
+    "top8": [
+      0.7117,
+      0.6712,
+      0.6081,
+      0.5447,
+      0.4902,
+      0.4441,
+      0.4043
+    ],
+    "top16": [
+      0.8714,
+      0.8318,
+      0.7661,
+      0.698,
+      0.6382,
+      0.587,
+      0.543
+    ]
+  },
+  "demand_per_depth": [
+    26702400,
+    26673280,
+    26644160,
+    26615040,
+    26585920,
+    26556800,
+    26527680
+  ],
+  "definition": "sum over samples of |top-M predicted(depth d) & real top-8 of the token processed at s+1+d| / sum of real demand (40*8 per token), draft-only twins"
+}
