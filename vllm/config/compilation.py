@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import field, fields
@@ -1120,6 +1121,13 @@ class CompilationConfig:
                 # for details. Make a copy to avoid mutating the class-level
                 # list via reference.
                 self.splitting_ops = list(self._attention_ops)
+                if os.environ.get("VLLM_EC_TARGET_GRAPHS", "0") == "1":
+                    # agents_horizon_opt_MTP Phase 6 B5: keep the expert-cache
+                    # MoE op (host routing decisions) eager between graphs.
+                    self.splitting_ops += [
+                        "vllm::moe_forward_out",
+                        "vllm::moe_forward_shared_out",
+                    ]
 
                 # unified_kv_cache_update has a string param that prevents Inductor
                 # from reusing piecewise graphs. Remove it from the compiled graph.

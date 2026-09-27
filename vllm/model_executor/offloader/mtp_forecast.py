@@ -29,6 +29,7 @@ import functools
 import json
 import os
 import re
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -37,6 +38,16 @@ from typing import Any, Protocol
 
 import numpy as np
 import torch
+
+# NVTX ranges for nsys attribution (Phase 5d O0); vLLM's own switch, off by
+# default so L runs pay nothing.
+_NVTX = os.environ.get("VLLM_NVTX_SCOPES_FOR_PROFILING", "0") == "1"
+_S3_BEACONS = os.environ.get("VLLM_S3_BEACONS", "0") == "1"
+_RT_ROWS = 16384
+
+
+def nvtx_scope(name: str) -> contextlib.AbstractContextManager:
+    return torch.cuda.nvtx.range(name) if _NVTX else contextlib.nullcontext()
 
 NUM_LAYERS = 40
 NUM_EXPERTS = 256
@@ -468,6 +479,10 @@ class ForecastManager:
         self._free_d2h: deque[int] = deque(range(n_d2h))
         self.pending: deque[_Block] = deque()
         self.in_force: _Block | None = None
+        # Phase 5d O12: the previous iteration's block, which the next layer-0
+        # poll waits for (set by the runtime's begin_step), so an install that
+        # the host no longer waits for in bookkeeping still lands at layer 0.
+        self.wait_ev: Any = None
         self._seq = 0
         self._mask_id = 0
         self.stats: dict[str, Any] = {
@@ -484,6 +499,8 @@ class ForecastManager:
             "buffer_stalls": 0,
             "buffer_stall_ms": 0.0,
             "forecast_steps": 0,
+            "l0_waits": 0,
+            "l0_wait_ms": 0.0,
         }
 
     # -- events -------------------------------------------------------------
@@ -545,11 +562,24 @@ class ForecastManager:
     def poll(self, now_tick: int, layer_idx: int) -> bool:
         """Install the newest completed pending block; returns True if one
         was installed. Called before the layer-step's `bump`/eviction."""
+        w = self.wait_ev
+        if w is not None and layer_idx == 0:
+            self.wait_ev = None
+            if not w.query():
+                t = time.perf_counter()
+                with nvtx_scope("fc: l0_wait"):
+                    w.synchronize()
+                self.stats["l0_waits"] += 1
+                self.stats["l0_wait_ms"] += 1e3 * (time.perf_counter() - t)
         done: list[_Block] = []
         while self.pending and self.pending[0].done is not None and self.pending[0].done.query():
             done.append(self.pending.popleft())
         if not done:
             return False
+        with nvtx_scope("fc: install"):
+            return self._install(done, now_tick, layer_idx)
+
+    def _install(self, done: list[_Block], now_tick: int, layer_idx: int) -> bool:
         for old in done[:-1]:
             self._release_d2h(old)
             self.stats["superseded"] += 1
@@ -651,6 +681,9 @@ class ForecastManager:
                     med = lag
                     break
             s["install_lag_median"] = med
+        extra = getattr(self, "extra_stats", None)
+        if extra is not None:
+            s.update(extra())
         return s
 
 
@@ -681,6 +714,9 @@ class FakeSideStream:
         class _Ev:
             def query(_self) -> bool:  # noqa: N805
                 return self.completed >= ticket
+
+            def synchronize(_self) -> None:  # noqa: N805
+                self.completed = max(self.completed, ticket)
 
         return _Ev()
 
@@ -790,6 +826,10 @@ class ForecastRuntime:
         use_graphs: bool = False,
         dump_path: str = "",
         dump_iters: int = 0,
+        hist_active_rows: bool = False,
+        wait_l0: bool = False,
+        capture_staged: bool = False,
+        side_stream: torch.cuda.Stream | None = None,
     ):
         self.card = card
         self.manager = manager
@@ -804,6 +844,34 @@ class ForecastRuntime:
         self.autocast_dtype = autocast_dtype
         self.cuda = self.device.type == "cuda" and fake is None
         self.use_graphs = use_graphs and self.cuda
+        # Phase 5d O2: when a step's capture rows fit in its hist bucket
+        # (every pure-decode step), reduce only the first `b` capture rows
+        # instead of the whole prefill-sized buffer (`max_rows`).
+        self.hist_active_rows = hist_active_rows
+        self.wait_l0 = wait_l0
+        # Phase 5e S1: in small steps (<= max_rows tokens) `capture_layer` only
+        # keeps each layer's router logits / top-k tensors (fresh per layer,
+        # stream-ordered); `end_step` stacks all layers into the capture
+        # buffers with a few launches instead of ~6 host-side torch calls per
+        # layer on the host-bound forward.
+        self.capture_staged = capture_staged
+        # Phase 5e (S3 validation): sync-free per-iteration checksums of the
+        # drafter outputs and forecast bits, accumulated on the side stream and
+        # read once at exit (`write_checksum`). Equal across two runs of a
+        # deterministic schedule iff every forecast was computed identically.
+        self.checksum_path = os.environ.get("VLLM_MTP_FORECAST_CHECKSUM", "")
+        self._chk: torch.Tensor | None = None
+        self._chk_w: torch.Tensor | None = None
+        # Phase 5e race hunt: per-iteration sums (no syncs) of the drafter's
+        # inputs/outputs on its stream and of what the forecast reads on the
+        # side stream; `<path>.npy`, rows = iteration % _RT_ROWS.
+        self.race_path = os.environ.get("VLLM_MTP_RACE_TRACE", "")
+        self._rt_dev: torch.Tensor | None = None
+        self._rt_host: torch.Tensor | None = None
+        self._staged = False
+        self._stage_lg: list[torch.Tensor | None] = [None] * NUM_LAYERS
+        self._stage_tk: list[torch.Tensor | None] = [None] * NUM_LAYERS
+        self._rows_identity = False
         R = card.ring_len
         n_slots = max_num_seqs + quarantine
         # One extra ring slot that no request ever owns: bucket padding rows
@@ -838,7 +906,13 @@ class ForecastRuntime:
             for _ in range(n_d2h)
         ]
         self.d2h_np = [t.numpy().view(np.uint16) for t in self.d2h]
-        self.side_stream = torch.cuda.Stream(device=dev) if self.cuda else None
+        # S3 passes a unique stream: the side programs' graphs (captured on it)
+        # then run concurrently with the target without sharing its cuBLAS
+        # workspace, which a pooled stream could.
+        self.side_stream = (
+            side_stream if side_stream is not None
+            else torch.cuda.Stream(device=dev) if self.cuda else None
+        )
         self.ev_side_done: dict[int, EventLike] = {}
         self._step: StepPlan | None = None
         self._set = 0
@@ -916,6 +990,11 @@ class ForecastRuntime:
         last = self.ev_side_done.get(it - 1) or _DoneEvent()
         self._pending_resets += apply_lifecycle(self.manager, pool, plan, now_tick, last)
         self._step = plan
+        self._stage_lg = [None] * NUM_LAYERS
+        self._stage_tk = [None] * NUM_LAYERS
+        if self.wait_l0:
+            prev = [b for b in self.manager.pending if b.src_iter == it - 1]
+            self.manager.wait_ev = prev[-1].done if prev else None
         k = self._set = it % self.n_buf
         self._stall_wait(it)
         # capture rows: each request's last <= ring_len processed tokens
@@ -949,6 +1028,8 @@ class ForecastRuntime:
         if len(rows) > self.max_rows:
             raise RuntimeError(f"{len(rows)} capture rows > {self.max_rows}")
         self._n_rows = len(rows)
+        self._staged = self.capture_staged and bool(rows) and start <= self.max_rows
+        self._rows_identity = rows == list(range(start))
         b = self._hbucket = _bucket_of(len(meta), self.buckets) if meta else 0
         if b:
             meta += [[self.scratch_slot] + [0] * (1 + 4 * R)] * (b - len(meta))
@@ -964,6 +1045,10 @@ class ForecastRuntime:
         self, layer_idx: int, router_logits: torch.Tensor, topk_ids: torch.Tensor
     ) -> None:
         if self._step is None or self._n_rows == 0:
+            return
+        if self._staged:
+            self._stage_lg[layer_idx] = router_logits
+            self._stage_tk[layer_idx] = topk_ids
             return
         k, n = self._set, self._n_rows
         rows = self.cap_rows[k][:n]
@@ -991,6 +1076,8 @@ class ForecastRuntime:
         k = self._set
         it = plan.iteration
         mgr = self.manager
+        if self._staged:
+            self._flush_staged(k)
         if self.log_routes and self._route_rows and mgr.write_event is not None:
             top = self.cap_topk[k][:, : self._n_rows].to(torch.uint8).cpu()
             for req_id, row, pos, tok in self._route_rows:
@@ -1030,10 +1117,10 @@ class ForecastRuntime:
             ctx: Any = torch.cuda.stream(self.side_stream)
         else:
             ctx = contextlib.nullcontext()
-        with ctx:
+        with ctx, nvtx_scope("fc: side_enqueue"):
             self._apply_resets()
             if self._hbucket:
-                self._run("hist", k, self._hbucket)
+                self._run(self._hist_kind(), k, self._hbucket)
             done = None
             if run_forecast:
                 assert d2h is not None
@@ -1041,17 +1128,118 @@ class ForecastRuntime:
                 self.d2h[d2h][: len(dec)].copy_(
                     self._bits[(k, fb)][: len(dec)], non_blocking=self.cuda
                 )
+                if self.checksum_path and self.cuda:
+                    self._accumulate_checksum(k, fb, len(dec), len(plan.reqs), it)
+                if self.race_path and self.cuda:
+                    self._race_forecast(k, fb, len(dec), len(plan.reqs), it)
                 done = self._record_side()
             self.ev_side_done[it] = self._record_side()
+            if self.cuda and _S3_BEACONS:
+                from vllm.model_executor.offloader import s3_beacons
+
+                s3_beacons.name_stream(self.side_stream, "fc_side")
+                s3_beacons.beacon("fc.done")
         if self._dump_n < self.dump_iters:
             self._dump_step(plan, k, resets, dec if run_forecast else [], fb, drafted)
         if run_forecast:
             assert seq is not None and d2h is not None and done is not None
             mgr.stats["forecast_steps"] += 1
-            mgr.publish(
-                seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
-            )
+            with nvtx_scope("fc: publish"):
+                mgr.publish(
+                    seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
+                )
         self._step = None
+
+    def _accumulate_checksum(self, k: int, fb: int, nd: int, B: int, it: int) -> None:
+        if self._chk is None:
+            g = torch.Generator().manual_seed(0)
+            self._chk = torch.zeros(4, dtype=torch.float64, device=self.device)
+            self._chk_w = torch.rand(NUM_KEYS, generator=g, dtype=torch.float64).to(self.device)
+            self._chk_host = torch.zeros(4, dtype=torch.float64, pin_memory=True)
+            names = ("chk_bits", "chk_drafter_hidden", "chk_draft_ids", "chk_n")
+            self.manager.extra_stats = lambda: dict(zip(names, self._chk_host.tolist()))
+        assert self._chk_w is not None
+        w = float(it % 1009 + 1)
+        c = self._chk
+        c[0] += (self._bits[(k, fb)][:nd].to(torch.float64) * self._chk_w).sum() * w
+        c[1] += self.drafter_hidden[k][:B].to(torch.float64).sum() * w
+        c[2] += self.draft_ids[k][:B].to(torch.float64).sum() * w
+        c[3] += 1
+        # read by the basic-stats writer (survives the harness's SIGTERM)
+        self._chk_host.copy_(c, non_blocking=True)
+
+    def _race_rows(self) -> torch.Tensor:
+        if self._rt_dev is None:
+            self._rt_dev = torch.zeros(_RT_ROWS, 10, dtype=torch.float64, device=self.device)
+            self._rt_host = torch.zeros(_RT_ROWS, 10, dtype=torch.float64, pin_memory=True)
+        return self._rt_dev
+
+    def race_drafter(self, col: int, tensors: Sequence[torch.Tensor]) -> None:
+        """On the drafter's stream: sums of `tensors` into columns `col..` of
+        this iteration's row (4-7 inputs before the drafter, 8-9 outputs
+        right after it)."""
+        if not self.race_path or self._step is None:
+            return
+        row = self._race_rows()[self._step.iteration % _RT_ROWS]
+        for i, t in enumerate(tensors):
+            row[col + i] = t.to(torch.float64).sum()
+
+    def _race_forecast(self, k: int, fb: int, nd: int, B: int, it: int) -> None:
+        """On the side stream after the forecast: what it read and produced
+        (columns 0-3); every 256 iterations the table goes to disk."""
+        if self._chk_w is None:
+            g = torch.Generator().manual_seed(0)
+            self._chk_w = torch.rand(NUM_KEYS, generator=g, dtype=torch.float64).to(self.device)
+        row = self._race_rows()[it % _RT_ROWS]
+        n = self._n_rows
+        row[0] = (self._bits[(k, fb)][:nd].to(torch.float64) * self._chk_w).sum()
+        row[1] = self.drafter_hidden[k][:B].to(torch.float64).sum()
+        row[2] = self.draft_ids[k][:B].to(torch.float64).sum()
+        row[3] = (self.cap_logits[k][:, :n].to(torch.float64).sum()
+                  + self.cap_topk[k][:, :n].sum())
+        if it % 256 == 0:
+            assert self._rt_host is not None
+            # the previous copy (256 iterations old) has completed
+            np.save(self.race_path + ".tmp.npy", self._rt_host.numpy())
+            os.replace(self.race_path + ".tmp.npy", self.race_path + ".npy")
+            self._rt_host.copy_(self._race_rows(), non_blocking=True)
+
+    def write_checksum(self) -> None:
+        if not self.checksum_path or self._chk is None:
+            return
+        if self.cuda:
+            torch.cuda.synchronize(self.device)
+        with open(self.checksum_path, "w") as f:
+            json.dump(dict(zip(("bits", "drafter_hidden", "draft_ids", "n"), self._chk.tolist())), f)
+
+    def flush_capture(self) -> None:
+        """S3: move staged captures into the capture buffers now (main
+        stream, before the side-stream drafter waits on it)."""
+        if self._staged:
+            self._flush_staged(self._set)
+
+    def _flush_staged(self, k: int) -> None:
+        """S1: move this step's staged per-layer captures into buffer set `k`
+        (main stream, before the side stream is released). Same values and
+        row selection as the per-layer `index_select` path."""
+        lg, tk = self._stage_lg, self._stage_tk
+        missing = [i for i, t in enumerate(lg) if t is None]
+        if missing:
+            raise RuntimeError(f"S1 staged capture: layers {missing[:4]} not captured")
+        n = self._n_rows
+        with nvtx_scope("fc: capture_flush"):
+            lgs = torch.stack(lg)  # type: ignore[arg-type]
+            tks = torch.stack(tk)  # type: ignore[arg-type]
+            if self._rows_identity and lgs.shape[1] == n:
+                self.cap_logits[k][:, :n].copy_(lgs)
+                self.cap_topk[k][:, :n].copy_(tks)
+            else:
+                rows = self.cap_rows[k][:n]
+                self.cap_logits[k][:, :n].copy_(lgs.index_select(1, rows))
+                self.cap_topk[k][:, :n].copy_(tks.index_select(1, rows))
+        self._stage_lg = [None] * NUM_LAYERS
+        self._stage_tk = [None] * NUM_LAYERS
+        self._staged = False
 
     def _apply_resets(self) -> None:
         if self._pending_resets:
@@ -1060,19 +1248,27 @@ class ForecastRuntime:
             self._pending_resets = []
 
     # -- side-stream programs (eager or CUDA graph) ---------------------------------
+    def _hist_kind(self) -> str:
+        """`hist_b` reduces capture rows `[0, b)` only; valid when every row
+        index in the hist meta is below the bucket size."""
+        if self.hist_active_rows and self._n_rows <= self._hbucket:
+            return "hist_b"
+        return "hist"
+
     def _run(self, kind: str, k: int, b: int) -> None:
         g = self._graphs.get((kind, k, b))
         if g is not None:
             g.replay()
-        elif kind == "hist":
-            self._hist_impl(k, b)
-        else:
+        elif kind == "forecast":
             self._forecast_impl(k, b)
+        else:
+            self._hist_impl(k, b, b if kind == "hist_b" else self.max_rows)
 
-    def _hist_impl(self, k: int, b: int) -> None:
+    def _hist_impl(self, k: int, b: int, rows: int | None = None) -> None:
         R = self.card.ring_len
         m = self._hmeta[(k, b)]
-        ids, probs = reduce_router_rows(self.cap_logits[k], self.cap_topk[k])
+        n = self.max_rows if rows is None else rows
+        ids, probs = reduce_router_rows(self.cap_logits[k][:, :n], self.cap_topk[k][:, :n])
         ids, probs = ids.transpose(0, 1), probs.transpose(0, 1)  # (rows, L, 32)
         ri = m[:, 2 + 3 * R : 2 + 4 * R]
         self.ring.push(
@@ -1121,6 +1317,7 @@ class ForecastRuntime:
             "slots": [self.pool.slot_of(r.req_id) for r in plan.reqs],
             "resets": resets,
             "hbucket": self._hbucket,
+            "hist_kind": self._hist_kind() if self._hbucket else None,
             "hmeta": self._hmeta[(k, self._hbucket)].to("cpu", copy=True) if self._hbucket else None,
             "cap_logits": self.cap_logits[k][:, :n].to("cpu", copy=True),
             "cap_topk": self.cap_topk[k][:, :n].to(torch.uint8).to("cpu", copy=True),
@@ -1175,7 +1372,11 @@ class ForecastRuntime:
                 f = self._fmeta[(k, b)]
                 f.zero_()
                 f[b : 2 * b] = self.scratch_slot
-                for kind, fn in (("hist", self._hist_impl), ("forecast", self._forecast_impl)):
+                progs: list[tuple[str, Callable[[int, int], None]]] = [
+                    ("hist", self._hist_impl), ("forecast", self._forecast_impl)]
+                if self.hist_active_rows:
+                    progs.append(("hist_b", lambda k, b: self._hist_impl(k, b, b)))
+                for kind, fn in progs:
                     stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(stream):
                         for _ in range(2):
@@ -1245,6 +1446,12 @@ class TruthRuntime:
         self._step = plan
 
     def capture_layer(self, *args: Any) -> None:
+        pass
+
+    def flush_capture(self) -> None:
+        pass
+
+    def write_checksum(self) -> None:
         pass
 
     def drafter_buffer(self) -> None:
@@ -1328,5 +1535,16 @@ def forecast_env() -> dict[str, str]:
         "VLLM_MTP_FORECAST_MASKS",
         "VLLM_MTP_FORECAST_DUMP",
         "VLLM_MTP_FORECAST_DUMP_ITERS",
+        "VLLM_MTP_FORECAST_HIST_ACTIVE_ROWS",
+        "VLLM_MTP_DO_SKIP_DRAFT_D2H",
+        "VLLM_MTP_DO_EARLY_SAMPLED_D2H",
+        "VLLM_MTP_FORECAST_WAIT_L0",
+        "VLLM_MTP_CAPTURE_STAGED",
+        "VLLM_MTP_DRAFTER_SIDE_STREAM",
+        "VLLM_MTP_DRAFTER_LOOP_GRAPH",
+        "VLLM_MTP_STREAM_PRIORITY",
+        "VLLM_MTP_RACE_TRACE",
+        "VLLM_MTP_FORECAST_CHECKSUM",
+        "VLLM_MTP_DRAFTER_GRAPHS",
     )
     return {k: os.environ[k] for k in keys if k in os.environ}

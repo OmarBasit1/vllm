@@ -99,6 +99,8 @@ def main() -> None:
         if c["run_type"] == a.run_type:
             name = c["arm"] if c["arm"] not in ("A2f", "A3", "A2fg", "A3g") \
                 else f"{c['arm']}-H{c['h_use']}-M{c['top_m']}"
+            if c.get("label"):
+                name += f"[{c['label']}]"
             groups[(c["cap"], c["batch"], name)].append(c)
     rows = []
     for (cap, batch, name), cs in sorted(groups.items()):

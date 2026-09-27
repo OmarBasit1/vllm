@@ -965,10 +965,17 @@ class VllmConfig:
                 and self.offload_config.expert_cache.cache_capacity > 0
             )
         )
+        # agents_horizon_opt_MTP Phase 6 B5: piecewise graphs that split at the
+        # expert-cache MoE op (it stays eager) are the one allowed exception.
+        piecewise_moe_eager = (
+            os.environ.get("VLLM_EC_TARGET_GRAPHS", "0") == "1"
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+        )
         if (
             expert_cache_selected
             and self.model_config is not None
             and not self.model_config.enforce_eager
+            and not piecewise_moe_eager
         ):
             raise ValueError(
                 "offload_backend='expert_cache' requires --enforce-eager. "

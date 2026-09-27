@@ -20,6 +20,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.offloader import s3_beacons
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.fla.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
@@ -1276,6 +1277,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata_raw is None:
             self._warmup_prefill_kernels(mixed_qkv, 0)
             return
+        if s3_beacons.ENABLED:
+            s3_beacons.beacon(f"gdn:{self.prefix}")
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata = attn_metadata_raw[self.prefix]  # type: ignore[index]
@@ -1691,6 +1694,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             ssm_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],  # type: ignore[index]
             use_qk_l2norm_in_kernel=True,
         )
+        if s3_beacons.ENABLED:
+            s3_beacons.beacon("gdn.done")
         return
 
 

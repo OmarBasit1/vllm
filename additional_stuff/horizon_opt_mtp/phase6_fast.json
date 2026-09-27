@@ -1,0 +1,10 @@
+{
+  "env": {
+    "VLLM_EC_LEAN": "1",
+    "VLLM_EC_ROUTE_PINNED": "1",
+    "VLLM_EC_STATIC_MAP": "1",
+    "VLLM_EC_MOE_GRAPHS": "1"
+  },
+  "source": "/export3/obasit/ClusterMoE/horizon_opt_mtp/phase6/6e/b6_decision.json",
+  "components": "B1 B2 B3 B5 B5b"
+}

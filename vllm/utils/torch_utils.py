@@ -654,6 +654,27 @@ def _patched_set_stream(stream: torch.cuda.Stream) -> None:
 torch.cuda.set_stream = _patched_set_stream
 
 
+# agents_horizon_opt_MTP 5e: the per-process main stream (target model) gets
+# the greatest priority, so its kernels are scheduled ahead of side-stream
+# work (MTP drafter, forecast; default = least priority) when both are queued.
+_MAIN_STREAM_PRIORITY = os.environ.get("VLLM_MTP_STREAM_PRIORITY", "0") == "1"
+
+
+def _new_greatest_priority_stream() -> torch.cuda.Stream:
+    # a raw stream of its own (torch's per-priority pool repeats round-robin)
+    from cuda.bindings import runtime as cudart
+
+    _, greatest = torch.cuda.Stream.priority_range()
+    err, raw = cudart.cudaStreamCreateWithPriority(
+        cudart.cudaStreamNonBlocking, greatest
+    )
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaStreamCreateWithPriority failed: {err}")
+    stream = torch.cuda.ExternalStream(int(raw))
+    logger.info("Main stream created with priority %d (greatest)", greatest)
+    return stream
+
+
 class _StreamPlaceholder:
     def __init__(self):
         self.synchronize = lambda: None
@@ -684,7 +705,10 @@ def current_stream() -> torch.cuda.Stream:
         # for more details. Therefore, we create a dedicated stream per process.
         if current_platform.is_rocm() or current_platform.is_cuda():
             # torch.cuda.set_stream here is the alias of _pathed_set_stream
-            torch.cuda.set_stream(torch.cuda.Stream())
+            if _MAIN_STREAM_PRIORITY and current_platform.is_cuda():
+                torch.cuda.set_stream(_new_greatest_priority_stream())
+            else:
+                torch.cuda.set_stream(torch.cuda.Stream())
         elif current_platform.is_cpu():
             _current_stream_tls.value = _StreamPlaceholder()
         else:

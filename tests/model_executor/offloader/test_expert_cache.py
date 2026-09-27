@@ -90,9 +90,11 @@ def _wire(
     predict_k: int = 0,
     prefetch_horizon: int = 0,
     predictor: str = "first_k",
+    eviction: EvictionPolicy | None = None,
 ) -> tuple[ExpertCacheOffloader, _GlobalExpertCache, list[_FakeRoutedExperts]]:
     """Build an offloader + populated global cache over `num_layers` fake layers,
-    bypassing model discovery so `iter_expert_waves` can be driven directly."""
+    bypassing model discovery so `iter_expert_waves` can be driven directly.
+    `eviction` replaces the offloader's default decode policy."""
     off = ExpertCacheOffloader(
         pool_experts=pool_experts,
         waves=waves,
@@ -100,6 +102,8 @@ def _wire(
         prefetch_horizon=prefetch_horizon,
         predictor=predictor,
     )
+    if eviction is not None:
+        off.eviction = eviction
     cache = _GlobalExpertCache(
         param_names=["w13_weight"],
         pool_experts=pool_experts,
@@ -3485,3 +3489,132 @@ def test_horizon_opt_key_id_tiebreak_matches_simulator_with_ties(seed):
     ev = HorizonOPTEviction(tiebreak_key_id=True)
     got, _ = _fc_drive(_fc_cache(ev, L, E, pool), sched, installs)
     assert got == _ref_block_sim(routing, L, E, pool, blocks)
+
+
+def test_horizon_opt_recompute_bitwise_equals_int64_form():
+    """Phase 5d O3: the uint16/table `_recompute` equals the original int64
+    formula bit for bit (q1 and q2, NaN where no depth is left)."""
+    from vllm.model_executor.offloader.expert_cache import (
+        _FC_KEEP_BITS,
+        _FC_MAX_DEPTHS,
+        _LOWEST_BIT,
+    )
+
+    rng = np.random.default_rng(11)
+    L, E = 40, 256
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    for _ in range(20):
+        mask = rng.integers(0, 1 << 16, L * E).astype(np.uint16)
+        mask[rng.random(L * E) < 0.3] = 0
+        t0 = int(rng.integers(0, 10**6))
+        thr = t0 + 1 + int(rng.integers(0, 17 * L))
+        ev.on_forecast(mask, t0, thr - 1)
+        base = (t0 + 1 + np.arange(L, dtype=np.int64))[:, None]
+        dmin = np.clip(-((base - thr) // L), 0, _FC_MAX_DEPTHS)
+        m1 = mask.astype(np.int64).reshape(L, E) & _FC_KEEP_BITS[dmin]
+        m2 = m1 & (m1 - 1)
+        off = HorizonOPTEviction._OFF - base
+        for got, m in ((ev._q1, m1), (ev._q2, m2)):
+            want = (off - _LOWEST_BIT[m] * L).astype(np.float64)
+            want[m == 0] = np.nan
+            assert np.array_equal(got, want.reshape(-1), equal_nan=True)
+
+
+# ---------------------------------------------------------------------------
+# agents_horizon_opt_MTP Phase 6: fast paths must be observationally identical
+# ---------------------------------------------------------------------------
+
+
+def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
+                eviction=None, forecasts=None) -> dict:
+    """Drive `steps` (per step: one topk tensor per layer) through a fresh
+    cache (LRU decode unless `eviction`, MRU prefill, frequent eviction) and
+    record every published map, the pool weights behind it, and the residency
+    after each layer-step. `forecasts[(step, layer)] = mask` installs a
+    forecast block (T0 = the step's layer-0 tick) before that layer-step, as
+    `ForecastManager.poll` does."""
+    for k in ("VLLM_EC_LEAN", "VLLM_EC_ROUTE_PINNED", "VLLM_EC_STATIC_MAP",
+              "VLLM_EC_FOREACH_COPY"):
+        monkeypatch.setenv(k, knobs.get(k, "0"))
+    off, cache, mods = _wire(num_layers=4, E=16, pool_experts=20, waves=waves,
+                             eviction=eviction)
+    off._detailed_stats = False
+    cache.eviction_prefill = MRUEviction()
+    off._resolve_fast_paths()
+    maps, residency = [], []
+    for i, step in enumerate(steps):
+        t0 = cache._tick
+        for layer_idx, (m, topk) in enumerate(zip(mods, step)):
+            if forecasts and (i, layer_idx) in forecasts:
+                cache.eviction.on_forecast(forecasts[(i, layer_idx)], t0, cache._tick)
+            for _ in off.iter_expert_waves(m, topk.to(DEVICE)):
+                emap = m._expert_map.cpu()
+                maps.append(emap.tolist())
+                live = [g for g in range(16) if emap[g] >= 0]
+                _assert_resident_and_correct(m, cache, layer_idx, live)
+            residency.append(list(cache.slot_to_key))
+    return {
+        "maps": maps, "residency": residency, "lean": off._lean,
+        "gpu_paths": (off._route_bufs is not None, cache._static_map,
+                      cache._foreach_copy),
+        "counters": (off.hot_hits, off.cold_streamed, dict(off.bucket_stats),
+                     dict(cache.evictions_by_bucket), off._pass_count, cache._tick,
+                     dict(off.prefetch_budget_zero)),
+        "last_used": dict(cache.last_used.items()),
+    }
+
+
+@pytest.mark.parametrize("waves", [1, 2])
+def test_phase6_fast_paths_match_original(monkeypatch, waves):
+    """B1 lean, B2 pinned routing readback, B3 static map publication and B6
+    batched copy submission (Phase 6) change no hit/miss, victim, map, weight
+    or counter."""
+    g = torch.Generator().manual_seed(7)
+    steps = []
+    for i in range(30):
+        n_tok = 5 if i % 10 == 0 else 1  # a prefill-sized step every 10
+        steps.append([torch.randint(0, 16, (n_tok, 4), generator=g) for _ in range(4)])
+    base = _phase6_run(monkeypatch, waves, {}, steps)
+    fast = _phase6_run(monkeypatch, waves, {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1",
+                                            "VLLM_EC_STATIC_MAP": "1",
+                                            "VLLM_EC_FOREACH_COPY": "1"}, steps)
+    assert fast["lean"] and not base["lean"]
+    assert fast["gpu_paths"] == (
+        (True, True, True) if DEVICE.type == "cuda" else (False, False, False)
+    )
+    assert base["counters"][1] > 0 and sum(base["counters"][3].values()) > 0  # evicts
+    for key in ("maps", "residency", "counters", "last_used"):
+        assert fast[key] == base[key], key
+
+
+@pytest.mark.parametrize("policy", ["horizon_opt", "shadow"])
+def test_phase6_fast_paths_match_original_forecast_policy(monkeypatch, policy):
+    """Phase 5e: the Phase 6 paths (B1 lean included) under the stateful
+    forecast policies, with forecast installs at layer 0 and late (layer 2),
+    change no victim, map, weight or counter."""
+    L, E = 4, 16
+    g = torch.Generator().manual_seed(11)
+    rng = np.random.default_rng(11)
+    steps, forecasts = [], {}
+    for i in range(40):
+        n_tok = 5 if i % 10 == 0 else 1
+        steps.append([torch.randint(0, 16, (n_tok, 4), generator=g) for _ in range(L)])
+        if i % 10:  # decode steps get a block; some arrive late
+            mask = np.zeros(L * E, np.uint16)
+            for key in rng.choice(L * E, 24, replace=False):
+                mask[key] = rng.integers(1, 1 << 7)
+            forecasts[(i, 2 if i % 3 == 0 else 0)] = mask
+
+    def make():
+        return (HorizonOPTEviction() if policy == "horizon_opt"
+                else ShadowEviction(LRUEviction(), HorizonOPTEviction()))
+
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1"}
+    base = _phase6_run(monkeypatch, 1, {}, steps, make(), forecasts)
+    fast = _phase6_run(monkeypatch, 1, knobs, steps, make(), forecasts)
+    assert fast["lean"] and not base["lean"]
+    assert sum(base["counters"][3].values()) > 0  # evicts
+    for key in ("maps", "residency", "counters", "last_used"):
+        assert fast[key] == base[key], key

@@ -104,6 +104,22 @@ def test_empty_counterfactual_keeps_positions_and_is_lru():
     assert _victims(_log(), mode="empty") == [[], [], [], [(0, 0)], [(1, 0)], [(0, 1)], [(1, 1)], [(0, 2)]]
 
 
+@pytest.mark.parametrize("delay", [0, 1, 2, 5])
+def test_install_delay_applies_installs_n_layer_steps_late(delay):
+    """Phase 5e X1: installs/rebuilds keep their order and T0, and apply at
+    their live tick + N (never past the end of the trace)."""
+    er = rf.EngineReplay(CAP, L, E, rf.create_eviction("horizon_opt"), None)
+    applied = []
+    orig = er.install
+    er.install = lambda mask, t0: (applied.append((er.tick, t0)), orig(mask, t0))[1]
+    rf.replay_log(_log(), MASKS, CAP, L, E, replay=er, install_delay=delay)
+    live = [(3, 2), (4, 2), (6, 6)]  # install seq0, rebuild, install seq3
+    want = [(t + delay, t0) for t, t0 in live if t + delay < er.tick]
+    assert applied == want
+    if delay == 0:
+        assert _victims(_log()) == [[], [], [], [(0, 1)], [(1, 0)], [(0, 0)], [(0, 2)], [(1, 2)]]
+
+
 def test_tick_mismatch_is_caught():
     recs = _log()
     recs[5] = dict(recs[5], tick=2)

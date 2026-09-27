@@ -66,6 +66,7 @@ from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.gpu_sync_debug import enable_gpu_sync_check, with_gpu_sync_check
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
+from vllm.utils import torch_utils
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -359,6 +360,11 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            if torch_utils._MAIN_STREAM_PRIORITY:
+                # agents_horizon_opt_MTP 5e: create the per-process main
+                # stream now; the first `with torch.cuda.stream(...)` block
+                # would otherwise leave the legacy default stream current.
+                torch.cuda.set_stream(torch_utils._new_greatest_priority_stream())
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 

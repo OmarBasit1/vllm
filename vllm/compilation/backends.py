@@ -625,6 +625,17 @@ def split_graph(
 compilation_start_time = 0.0
 
 
+_DRAFTER_GRAPH_POOL: Any = None
+
+
+def _drafter_graph_pool() -> Any:
+    global _DRAFTER_GRAPH_POOL
+    if _DRAFTER_GRAPH_POOL is None:
+        _DRAFTER_GRAPH_POOL = current_platform.graph_pool_handle()
+        logger.info("S3: drafter piecewise CUDA graphs use their own memory pool")
+    return _DRAFTER_GRAPH_POOL
+
+
 def wrap_with_cudagraph_if_needed(
     piecewise_backend: Any,
     vllm_config: VllmConfig,
@@ -758,13 +769,23 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):  # type: ignore[misc]
                 submod_name=target,
             )
 
-            self.module.__dict__[target] = wrap_with_cudagraph_if_needed(
+            wrapped = wrap_with_cudagraph_if_needed(
                 piecewise_backend,
                 self.vllm_config,
                 self.compilation_config,
                 piecewise_backend.is_first_graph,
                 piecewise_backend.is_last_graph,
             )
+            if (
+                self.vllm_backend.prefix == "eagle_head"
+                and os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1"
+                and hasattr(wrapped, "graph_pool")
+            ):
+                # agents_horizon_opt_MTP 5e S3: the drafter's graphs replay on a
+                # side stream concurrently with the target's; a shared pool
+                # would let their intermediates alias.
+                wrapped.graph_pool = _drafter_graph_pool()
+            self.module.__dict__[target] = wrapped
 
             compilation_counter.num_piecewise_capturable_graphs_seen += 1
 

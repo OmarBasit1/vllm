@@ -14,7 +14,9 @@ at a time:
   5. quiet again, snapshot, diff = the cell's counters; stop the server.
 
 Run types: L (latency: basic stats only) and T (trace: + routing trace with
-forecast events, fc_route, detailed stats, mask sidecar).
+forecast events, fc_route, detailed stats, mask sidecar). `--profile-iters N`
+(Phase 5d O0, diagnostic only) runs the server under nsys with vLLM's NVTX
+scopes and captures N engine steps after the warm-up (`profile.nsys-rep`).
 
     python run_cell.py --arm A3 --cap 3072 --batch 1 --run-type L --repeat 0 \\
         --manifest manifests/validation.jsonl --n-requests 100 --gpu 0 --out cells/...
@@ -47,6 +49,19 @@ PREDICTOR = os.environ.get(
     "-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256"
     "-priors9s10-hist10",
 )  # r13, the study's predictor (PLAN D4); hist5 was the bring-up stand-in
+NSYS = "/usr/local/cuda-12.9/bin/nsys"
+PYSPY = "/home/obasit/miniconda3/bin/py-spy"
+# Phase 6: feature switches a parent shell may leave set; a cell's config
+# comes only from its arm and --env (PLAN Phase 6 "sanitize inherited env").
+# Phase 6 A1-fast (6e lock): exact execution knobs + target graphs (B5).
+PHASE6_FAST_ENV = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+                   "VLLM_EC_MOE_GRAPHS": "1"}
+# The 6e lock writes the final knob set here (e.g. + B6 if adopted).
+PHASE6_FAST_LOCK = HERE / "phase6_fast.json"
+if PHASE6_FAST_LOCK.exists():
+    PHASE6_FAST_ENV = json.loads(PHASE6_FAST_LOCK.read_text())["env"]
+INHERITED_FEATURE_PREFIXES = ("VLLM_MTP_", "VLLM_EXPERT_CACHE_", "VLLM_HB_", "VLLM_RGP_",
+                              "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_")
 EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
@@ -68,6 +83,11 @@ ARMS: dict[str, dict] = {
              "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1"}},
     "A3g": {"policy": "horizon_opt", "mtp": True, "forecast": True,
             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1"}},
+    # Phase 5e best-A3 lock (2026-09-27): A3g + S1 staged capture + S3 drafter
+    # and forecast beside the next step + S3-loop graph (S3: not exact)
+    "A3s3": {"policy": "horizon_opt", "mtp": True, "forecast": True,
+             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                     "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_DRAFTER_LOOP_GRAPH": "1"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
@@ -77,7 +97,7 @@ ARMS: dict[str, dict] = {
 def server_config(a) -> tuple[list[str], dict[str, str]]:
     arm = ARMS[a.arm]
     out = Path(a.out)
-    env = {k: v for k, v in os.environ.items()}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(INHERITED_FEATURE_PREFIXES)}
     env["PYTHONPATH"] = f"{HERE.parent / 'road_to_opt'}:{ROOT}:{env.get('PYTHONPATH', '')}"
     env["VLLM_ENGINE_READY_TIMEOUT_S"] = env.get("VLLM_ENGINE_READY_TIMEOUT_S", "1800")
     env.setdefault("HF_HOME", "/export3/obasit/hf_home")  # the Qwen3.5 weights live here
@@ -85,6 +105,10 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     env["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     env["VLLM_EXPERT_CACHE_BASIC_STATS_JSON"] = str(out / "basic_stats.json")
     env.update(arm.get("env", {}))
+    if a.phase6 == "fast":
+        env.update(PHASE6_FAST_ENV)
+        a.target_graphs = True
+    env.update(dict(kv.split("=", 1) for kv in a.env))
     if a.run_type == "T":
         env["VLLM_EXPERT_CACHE_TRACE"] = str(out / "trace.jsonl")
         env["VLLM_EXPERT_CACHE_TRACE_ROUTING"] = "1"
@@ -107,14 +131,36 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
         env["VLLM_MTP_FORECAST_TOP_M"] = str(a.top_m)
     budget = round(a.cap * EXPERT_BYTES / 1e9 * 1.02, 3)
+    nsys = []
+    if a.profile_iters:
+        env["VLLM_NVTX_SCOPES_FOR_PROFILING"] = "1"
+        # Phase 6 B0: `--nsys-graph-trace graph` for arms without per-node
+        # interest (node tracing inflated each graph launch ~50x in 5d O0).
+        nsys = [NSYS, "profile", "-t", "cuda,nvtx", "--sample=none", "--cpuctxsw=none",
+                f"--cuda-graph-trace={a.nsys_graph_trace}", "--capture-range=cudaProfilerApi",
+                "--capture-range-end=stop", "--force-overwrite=true", "-o", str(out / "profile")]
+    elif a.nsys_full:
+        # 5e S3 diagnosis: whole-run capture; a hang watchdog SIGINTs nsys, which
+        # stops collection and writes the report (the stuck kernel = the last
+        # main-stream launch without a GPU record)
+        env["VLLM_NVTX_SCOPES_FOR_PROFILING"] = "1"
+        nsys = [NSYS, "profile", "-t", "cuda,nvtx", "--sample=none", "--cpuctxsw=none",
+                "--cuda-graph-trace=graph", "--kill=sigkill", "--force-overwrite=true",
+                "-o", str(out / "profile")]
+    pyspy = []
+    if a.pyspy_rate:
+        # Phase 6 B0: py-spy must be the server's parent (ptrace scope 1).
+        pyspy = [PYSPY, "record", "--subprocesses", "--nonblocking", "--idle",
+                 "--rate", str(a.pyspy_rate), "--format", "raw", "-o", str(out / "pyspy.txt"), "--"]
     cmd = [
-        str(ENV_BIN / "numactl"), f"--cpunodebind={a.numa}", "--localalloc",
+        *pyspy, str(ENV_BIN / "numactl"), f"--cpunodebind={a.numa}", "--localalloc", *nsys,
         str(ENV_BIN / "vllm"), "serve", MODEL,
         "--port", str(a.port), "--dtype", "bfloat16",
         "--max-model-len", str(a.max_model_len),
         "--max-num-seqs", str(a.batch),
         "--gpu-memory-utilization", str(a.gpu_mem_util),
-        "--enforce-eager", "--no-enable-prefix-caching", "--no-async-scheduling",
+        *([] if a.target_graphs else ["--enforce-eager"]),
+        "--no-enable-prefix-caching", "--no-async-scheduling",
         "--offload-backend", "expert_cache",
         "--expert-cache-capacity", str(a.cap),
         "--expert-cache-budget-gb", str(budget),
@@ -128,6 +174,19 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     if arm.get("mtp"):
         cmd += ["--speculative-config",
                 json.dumps({"method": "qwen3_5_mtp", "num_speculative_tokens": a.k_draft})]
+    if a.profile_iters:
+        cmd += ["--profiler-config",
+                json.dumps({"profiler": "cuda", "max_iterations": a.profile_iters})]
+    if a.target_graphs:
+        # Phase 6 B5: piecewise CUDA graphs for the target, split at attention
+        # and the expert-cache MoE op; eager backend = same kernels (5c recipe).
+        env["VLLM_EC_TARGET_GRAPHS"] = "1"
+        env["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+        sizes = list(range(1, a.batch + 1))
+        cmd += ["--compilation-config", json.dumps({
+            "mode": 3, "backend": "eager", "cudagraph_mode": "PIECEWISE",
+            "cudagraph_capture_sizes": sizes, "max_cudagraph_capture_size": a.batch,
+            "compile_sizes": []})]
     cmd += shlex.split(a.extra_args)
     return cmd, env
 
@@ -283,6 +342,75 @@ def rederive(c: dict) -> dict:
     return c
 
 
+def engine_threads(root_pid: int) -> dict[int, str]:
+    """{tid: "<proc name>/<thread name>"} of every descendant of the server
+    process group's root (API server, EngineCore, workers)."""
+    import psutil
+
+    out = {}
+    try:
+        procs = [psutil.Process(root_pid), *psutil.Process(root_pid).children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return out
+    for p in procs:
+        try:
+            pname = p.name()
+            for t in p.threads():
+                try:
+                    comm = Path(f"/proc/{p.pid}/task/{t.id}/comm").read_text().strip()
+                except OSError:
+                    comm = "?"
+                out[t.id] = f"{p.pid}:{pname}/{comm}"
+        except psutil.Error:
+            continue
+    return out
+
+
+def sched_snapshot(root_pid: int) -> dict[int, tuple]:
+    """Per thread (/proc/<tid>/schedstat): ns on CPU, ns waiting on a run
+    queue (descheduled while runnable), timeslices; plus voluntary /
+    involuntary context switches. Phase 6 B0: CPU running vs descheduled."""
+    snap = {}
+    for tid, name in engine_threads(root_pid).items():
+        try:
+            on, wait, slices = map(int, Path(f"/proc/{tid}/schedstat").read_text().split())
+            st = Path(f"/proc/{tid}/status").read_text().splitlines()
+            vol = next(int(x.split()[1]) for x in st if x.startswith("voluntary_ctxt_switches"))
+            inv = next(int(x.split()[1]) for x in st if x.startswith("nonvoluntary_ctxt_switches"))
+        except (OSError, StopIteration, ValueError):
+            continue
+        snap[tid] = (name, on, wait, slices, vol, inv)
+    return snap
+
+
+def sched_diff(before: dict, after: dict, wall_s: float, top: int = 12) -> dict:
+    rows = []
+    for tid, (name, on, wait, sl, vol, inv) in after.items():
+        b = before.get(tid, (name, 0, 0, 0, 0, 0))
+        rows.append({"tid": tid, "name": name, "on_cpu_s": (on - b[1]) / 1e9,
+                     "runq_wait_s": (wait - b[2]) / 1e9, "timeslices": sl - b[3],
+                     "vol_cs": vol - b[4], "invol_cs": inv - b[5]})
+    rows.sort(key=lambda r: -r["on_cpu_s"])
+    tot_on = sum(r["on_cpu_s"] for r in rows)
+    return {"wall_s": wall_s, "total_on_cpu_s": tot_on, "n_threads": len(rows),
+            "cpu_util_cores": tot_on / wall_s if wall_s else None, "top_threads": rows[:top]}
+
+
+def code_identity() -> dict:
+    """Phase 6: commit + fingerprint of the uncommitted patch (5d work is
+    uncommitted, so the commit alone does not identify a baseline)."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True,
+                              text=True, check=False).stdout
+    patch = git("diff", "HEAD", "--", "vllm")
+    untracked = sorted(x for x in git("ls-files", "--others", "--exclude-standard", "--", "vllm").split() if x)
+    h = hashlib.sha1(patch.encode())
+    for f in untracked:
+        h.update(f.encode() + (ROOT / f).read_bytes())
+    return {"rev": git("rev-parse", "HEAD").strip(), "vllm_patch_sha1": h.hexdigest(),
+            "vllm_dirty_files": sorted(set(git("diff", "HEAD", "--name-only", "--", "vllm").split()) | set(untracked))}
+
+
 def load_manifest(path: str, n: int | None) -> list[dict]:
     rows = [json.loads(x) for x in open(path)]
     return rows[:n] if n else rows
@@ -293,7 +421,8 @@ def main() -> None:
     ap.add_argument("--arm", required=True, choices=sorted(ARMS))
     ap.add_argument("--cap", type=int, default=3072)
     ap.add_argument("--batch", type=int, default=1)
-    ap.add_argument("--run-type", choices=["L", "T"], default="L")
+    ap.add_argument("--run-type", choices=["L", "T", "P"], default="L",
+                    help="P = nsys profile (diagnostic; needs --profile-iters)")
     ap.add_argument("--repeat", type=int, default=0)
     ap.add_argument("--h-use", type=int, default=7)
     ap.add_argument("--top-m", type=int, default=8)
@@ -317,14 +446,35 @@ def main() -> None:
     ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--gpu-mem-util", type=float, default=0.90)
     ap.add_argument("--extra-args", default="")
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra server env (recorded in cell.json), e.g. a Phase 5d knob")
+    ap.add_argument("--label", default="", help="variant tag; report.py groups by arm[label]")
+    ap.add_argument("--profile-iters", type=int, default=0,
+                    help="diagnostic: nsys-capture this many engine steps after the warm-up")
+    ap.add_argument("--nsys-graph-trace", choices=["node", "graph"], default="node",
+                    help="P runs: CUDA-graph trace granularity (node inflates launches)")
+    ap.add_argument("--phase6", choices=["off", "fast"], default="off",
+                    help="Phase 6 preset: fast = A1-fast (PHASE6_FAST_ENV + --target-graphs)")
+    ap.add_argument("--target-graphs", action="store_true",
+                    help="Phase 6 B5: piecewise CUDA graphs for the target (MoE op eager)")
+    ap.add_argument("--pyspy-rate", type=int, default=0,
+                    help="diagnostic: run the server under py-spy record (raw stacks) at this rate")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--nsys-full", action="store_true",
+                    help="diagnostic: nsys over the whole run (hang hunting)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    if "test" in Path(a.manifest).name and not os.environ.get("HOPT_BEST_A3_LOCKED"):
-        raise SystemExit("test-split requests only after the best-A3 lock (set HOPT_BEST_A3_LOCKED=1)")
+    if (a.run_type == "P") != bool(a.profile_iters):
+        raise SystemExit("--run-type P and --profile-iters go together")
+    baseline_ok = os.environ.get("HOPT_TEST_BASELINES") == "1" and a.arm.startswith("A1-")
+    if ("test" in Path(a.manifest).name and not os.environ.get("HOPT_BEST_A3_LOCKED")
+            and not baseline_ok):
+        raise SystemExit("test-split requests only after the best-A3 lock (set HOPT_BEST_A3_LOCKED=1); "
+                         "training-free A1 baselines: HOPT_TEST_BASELINES=1 (user, 2026-09-26)")
     out = Path(a.out)
     cmd, env = server_config(a)
     changed = {k: v for k, v in env.items() if os.environ.get(k) != v}
+    changed.update(dict(kv.split("=", 1) for kv in a.env))
     if a.dry_run:
         print(json.dumps({"cmd": cmd, "env": changed}, indent=2))
         return
@@ -370,23 +520,39 @@ def main() -> None:
         if mem:
             mem.mark("warmup_done")
         before = quiet_snapshot(out / "basic_stats.json")
+        sched0 = sched_snapshot(proc.pid)
+        if a.profile_iters:
+            requests.post(f"http://localhost:{a.port}/start_profile", timeout=60).raise_for_status()
         t0 = time.time()
         res = run_closed_loop(a.port, reqs, a.batch, a.max_tokens, "hopt-")
         wall = time.time() - t0
+        sched = sched_diff(sched0, sched_snapshot(proc.pid), wall)
         after = quiet_snapshot(out / "basic_stats.json")
     finally:
+        if a.pyspy_rate:
+            # stop the server under py-spy, not py-spy: it writes on target exit
+            import psutil
+
+            for ch in psutil.Process(proc.pid).children():
+                ch.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                pass
         os.killpg(proc.pid, signal.SIGTERM)
         try:
-            proc.wait(timeout=300)
+            proc.wait(timeout=900 if a.profile_iters or a.nsys_full else 300)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
         log.close()
     rec = {
-        "arm": a.arm, "cap": a.cap, "batch": a.batch, "run_type": a.run_type, "repeat": a.repeat,
+        "arm": a.arm, "label": a.label, "cap": a.cap, "batch": a.batch, "run_type": a.run_type, "repeat": a.repeat,
         "h_use": a.h_use, "top_m": a.top_m, "k_draft": a.k_draft, "prefill_policy": a.prefill_policy,
-        "waves": a.waves, "predictor": a.predictor if ARMS[a.arm].get("forecast") else None,
+        "waves": a.waves, "profile_iters": a.profile_iters, "predictor": a.predictor if ARMS[a.arm].get("forecast") else None,
         "manifest": a.manifest, "n_requests": len(reqs), "cmd": cmd, "env": changed,
-        "startup_s": t_ready - t_start, "wall_s": wall,
+        "startup_s": t_ready - t_start, "wall_s": wall, "code": code_identity(),
+        "sched": sched, "pyspy_rate": a.pyspy_rate, "target_graphs": a.target_graphs,
+        "phase6": a.phase6, "nsys_graph_trace": a.nsys_graph_trace if a.profile_iters else None,
         "warmup_errors": sum("error" in r for r in warm_res),
         "warmup_max_tokens": a.warmup_max_tokens,
         "gpu_mem_mib": mem.summary() if mem else None,

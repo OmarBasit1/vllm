@@ -1,0 +1,75 @@
+{
+  "dump": "/export3/obasit/ClusterMoE/horizon_opt_mtp/phase5d/val/dump_on_b1/dump",
+  "model": "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/H6_per-token-routing_7-tokens-bonus+draft1-6__in-drafterhidden-6steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256-priors9s10-hist10",
+  "iterations": 1500,
+  "forecasts": 1493,
+  "gate3b": {
+    "field_mismatches": {
+      "hist_tok": 0,
+      "hist_role": 0,
+      "hist_offset": 0,
+      "hist_valid": 0
+    },
+    "top32_rows": {
+      "ctx": {
+        "rows": 59720,
+        "exact": 59720,
+        "order": 0,
+        "boundary": 0,
+        "mismatch": 0,
+        "max_prob_delta_same_id": 0.0
+      },
+      "hist": {
+        "rows": 597200,
+        "exact": 597200,
+        "order": 0,
+        "boundary": 0,
+        "mismatch": 0,
+        "max_prob_delta_same_id": 0.0
+      }
+    },
+    "ctx_top8_splice_mismatches": 0,
+    "nonfinite": 0,
+    "pass": true
+  },
+  "gate3pre": {
+    "graph_vs_eager_max_abs": 0.0,
+    "bits_mismatch_requests": 0,
+    "cpu_fp32_vs_live_bf16_top8_overlap": 0.99681,
+    "cpu_fp32_vs_live_max_abs_logit": 0.5538177490234375,
+    "cpu_forecasts": 1493,
+    "pass": true
+  },
+  "gate3c": {
+    "recall_per_depth": {
+      "top8": [
+        0.7253,
+        0.689,
+        0.6354,
+        0.5728,
+        0.5106,
+        0.4581,
+        0.4119
+      ],
+      "top16": [
+        0.8836,
+        0.8477,
+        0.7919,
+        0.7247,
+        0.6575,
+        0.5994,
+        0.5489
+      ]
+    },
+    "demand_per_depth": [
+      475520,
+      473280,
+      471040,
+      468800,
+      466560,
+      464320,
+      462080
+    ]
+  },
+  "elapsed_s": 24.8
+}

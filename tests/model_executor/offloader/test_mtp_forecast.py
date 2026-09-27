@@ -309,7 +309,8 @@ class _Sim:
     begin_step -> 40 capture_layer calls -> end_step, with ticks advancing by
     40 per forward."""
 
-    def __init__(self, card=None, n_d2h=2, auto=True, quarantine=2, max_seqs=4, n_buf=2):
+    def __init__(self, card=None, n_d2h=2, auto=True, quarantine=2, max_seqs=4, n_buf=2,
+                 hist_active_rows=False, capture_staged=False, topk_dtype=torch.int64):
         self.card = card or _card(h_model=2, n_hist=3, top_m=8)
         self.pool = mf.SlotPool(max_seqs + quarantine)
         self.sink = _Sink()
@@ -322,7 +323,9 @@ class _Sim:
             self.card, self.mgr, self.pred, self.emb, max_num_seqs=max_seqs,
             quarantine=quarantine, device="cpu", n_buf=n_buf, drafter_dim=4,
             hidden_dtype=torch.float32, logits_dtype=torch.float32, fake=self.fake,
+            hist_active_rows=hist_active_rows, capture_staged=capture_staged,
         )
+        self.topk_dtype = topk_dtype
         self.tick = 0
         self.it = 0
         self.g = torch.Generator().manual_seed(7)
@@ -336,9 +339,10 @@ class _Sim:
         n_tok = sum(r.num_tokens for r in reqs)
         logits = torch.randn(L, max(n_tok, 1), E, generator=self.g)
         topk = logits.topk(8, -1).indices
+        topk_in = topk.to(self.topk_dtype)
         for layer in range(L):
             self.mgr.poll(self.tick, layer)
-            self.rt.capture_layer(layer, logits[layer], topk[layer])
+            self.rt.capture_layer(layer, logits[layer], topk_in[layer])
             self.tick += 1
         # reference ring: each request's last <= R rows, reduced like live
         start = 0
@@ -535,3 +539,91 @@ def test_runtime_bucket_padding_uses_scratch_slot_only():
     blk = s.mgr.pending[-1]
     assert [c[0] for c in blk.contributors] == ["a", "b", "c"]
     assert mf._buckets(6) == [1, 2, 4, 6] and mf._bucket_of(5, [1, 2, 4, 6]) == 6
+
+
+def test_runtime_active_row_history_matches_full_reduction():
+    """Phase 5d O2: reducing only rows [0, b) on steps whose capture rows fit
+    in the hist bucket gives the same ring as reducing the whole buffer,
+    through prefill, mixed, reorder, finish and short-history steps."""
+    sims = [_Sim(hist_active_rows=on) for on in (False, True)]
+    kinds = []
+    orig = sims[1].rt._run
+    sims[1].rt._run = lambda kind, k, b: (kinds.append(kind), orig(kind, k, b))[1]
+    script = [
+        ([_prefill("a", 5)], ()),
+        ([_decode("a", 1), _prefill("b", 3, 200)], ()),
+        ([_decode("a", 2), _decode("b", 3)], ()),
+        ([_decode("b", 4), _decode("a", 5)], ()),
+        ([_decode("b", 6), _prefill("c", 1, 300)], ["a"]),
+        ([_decode("c", 7), _decode("b", 8)], ()),
+    ]
+    for s in sims:
+        for reqs, fin in script:
+            s.step(reqs, finished=fin)
+        s.check_ring()
+    a, b = sims[0].rt.ring, sims[1].rt.ring
+    for name in ("ids", "probs", "tok", "role", "it", "count"):
+        assert torch.equal(getattr(a, name), getattr(b, name)), name
+    # full reduction only where a prefill chunk overflows the bucket (steps 1-2)
+    assert kinds.count("hist") == 2 and kinds.count("hist_b") == 4
+
+
+def test_runtime_staged_capture_matches_per_layer():
+    """Phase 5e S1: staging the per-layer router logits / top-k and moving
+    them into the capture buffers once per step gives bit-identical capture
+    buffers, ring and predictor inputs, through prefill (identity and
+    non-identity rows), a prefill larger than `max_rows` (per-layer
+    fallback), mixed, reorder, finish and int32 top-k."""
+    sims = []
+    for on in (False, True):  # _Sim draws embeddings/drafts from the global RNG
+        torch.manual_seed(0)
+        sims.append(_Sim(capture_staged=on, topk_dtype=torch.int32))
+    staged = []
+    orig = sims[1].rt._flush_staged
+    sims[1].rt._flush_staged = lambda k: (staged.append(sims[1].it), orig(k))[1]
+    script = [
+        ([_prefill("a", 5)], ()),
+        ([_decode("a", 1), _prefill("b", 3, 200)], ()),
+        ([_decode("a", 2), _decode("b", 3)], ()),
+        # 22 tokens > max_rows (16): per-layer path; c's rows are not identity
+        ([_decode("a", 10), _decode("b", 11), _prefill("c", 20, 300)], ()),
+        ([_decode("b", 4), _decode("a", 5), _decode("c", 9)], ()),
+        ([_decode("b", 6), _decode("c", 12), _prefill("d", 1, 400)], ["a"]),
+        ([_decode("d", 7), _decode("c", 13), _decode("b", 8)], ()),
+    ]
+    caps = [[], []]
+    for i, s in enumerate(sims):
+        torch.manual_seed(1)
+        for reqs, fin in script:
+            s.step(reqs, finished=fin)
+            k, n = s.rt._set, s.rt._n_rows
+            caps[i].append((s.rt.cap_logits[k][:, :n].clone(), s.rt.cap_topk[k][:, :n].clone()))
+        s.check_ring()
+    for (la, ta), (lb, tb) in zip(*caps):
+        assert torch.equal(la, lb) and torch.equal(ta, tb)
+    a, b = sims[0].rt.ring, sims[1].rt.ring
+    for name in ("ids", "probs", "tok", "role", "it", "count"):
+        assert torch.equal(getattr(a, name), getattr(b, name)), name
+    for ca, cb in zip(sims[0].pred.calls, sims[1].pred.calls):
+        for key in ca:
+            assert torch.equal(ca[key], cb[key]), key
+    assert staged == [1, 2, 3, 5, 6, 7]  # step 4 (20-token prefill) fell back
+    assert sims[0].sink.calls and len(sims[0].sink.calls) == len(sims[1].sink.calls)
+
+
+@pytest.mark.parametrize("wait_l0", [False, True])
+def test_runtime_wait_l0_installs_previous_block_at_layer0(wait_l0):
+    """Phase 5d O12: with the host no longer waiting for the drafter in
+    bookkeeping, the next iteration's layer-0 poll waits for the previous
+    iteration's block, so it still installs at layer 0 (lag 0)."""
+    s = _Sim(auto=False)
+    s.rt.wait_l0 = wait_l0
+    s.step([_prefill("a", 3)])
+    s.step([_decode("a", 1)])  # publishes; its side work has not completed
+    s.step([_decode("a", 2)])
+    inst = [e for e in s.events if e["type"] == "fc_install"]
+    if not wait_l0:
+        assert not inst and s.mgr.stats["l0_waits"] == 0
+        return
+    assert [(e["layer_idx"], e["tick"] - e["t0"]) for e in inst] == [(0, 0)]
+    assert s.mgr.stats["l0_waits"] == 1

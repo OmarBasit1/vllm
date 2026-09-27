@@ -3,6 +3,8 @@
 import copy
 import dataclasses
 import os
+import time
+import types
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, cast
 
@@ -59,12 +61,60 @@ from vllm.v1.spec_decode.utils import (
     extend_all_queries_by_N,
     next_power_of_2,
 )
-from vllm.v1.utils import CpuGpuBuffer
+from vllm.model_executor.offloader import s3_beacons
+from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def drafter_side_stream_enabled() -> bool:
+    """`VLLM_MTP_DRAFTER_SIDE_STREAM=1` (draft-only): the drafter runs on its
+    own stream beside the next target step (agents_horizon_opt_MTP 5e S3)."""
+    return bool(os.environ.get("VLLM_MTP_DRAFT_ONLY")) and (
+        os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1"
+    )
+
+
+_DRAFTER_NO_GRAPHS = os.environ.get("VLLM_MTP_DRAFTER_NO_GRAPHS", "0") == "1"
+# 5e S3-loop: the whole draft-only proposal loop as one CUDA graph (S3 only)
+_LOOP_GRAPH = os.environ.get("VLLM_MTP_DRAFTER_LOOP_GRAPH", "0") == "1"
+
+
+@dataclasses.dataclass
+class _LoopGraph:
+    """One captured proposal loop for `b` decode requests: static inputs the
+    runner's values are copied into before each replay, and its outputs."""
+
+    k: int
+    tok: torch.Tensor
+    pos: torch.Tensor
+    hid: torch.Tensor
+    nxt: torch.Tensor
+    qsl: torch.Tensor
+    seq: torch.Tensor
+    bt: torch.Tensor
+    slot: torch.Tensor
+    fc_hidden: torch.Tensor
+    graph: torch.cuda.CUDAGraph | None = None
+    out: torch.Tensor | None = None
+
+
+def new_unique_stream(device: torch.device) -> torch.cuda.Stream:
+    """A fresh non-blocking CUDA stream that is not one of torch's pooled
+    streams (those are handed out round-robin, so two `torch.cuda.Stream()`
+    calls can return the same stream). cuBLAS workspaces are keyed by
+    (handle, stream) and baked into CUDA graphs at capture, so work that runs
+    concurrently must be issued, and captured, on distinct streams."""
+    from cuda.bindings import runtime as cudart
+
+    with torch.cuda.device(device):
+        err, raw = cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaStreamCreateWithFlags failed: {err}")
+    return torch.cuda.ExternalStream(int(raw), device=device)
 
 
 def drafter_graphs_enabled() -> bool:
@@ -87,6 +137,9 @@ class SpecDecodeBaseProposer:
         self.method = self.speculative_config.method
         self.pass_hidden_states_to_model = pass_hidden_states_to_model
         self._share_mtp_indices = False
+        self._loop_graphs: dict[int, _LoopGraph] = {}
+        self._loop_capturing = False
+        self.loop_stats = {"replays": 0, "fallbacks": 0}
 
         self.device = device
         self.dtype = vllm_config.model_config.dtype
@@ -328,6 +381,37 @@ class SpecDecodeBaseProposer:
 
             self.allowed_attn_types = tuple(rocm_types)
 
+        self.s3_stream: torch.cuda.Stream | None = None
+        if drafter_side_stream_enabled():
+            # agents_horizon_opt_MTP 5e S3: all drafter work, including its
+            # CUDA graph capture, uses its own MoE workspace (see workspace.py)
+            # and its own stream. The runner launches `propose` on `s3_stream`;
+            # warm-up and capture run there too, so the drafter's graphs bake
+            # in that stream's cuBLAS workspace instead of sharing the target's
+            # capture stream (and workspace) with graphs replayed concurrently.
+            from vllm.v1.worker.workspace import side_workspace
+
+            self.s3_stream = new_unique_stream(device)
+            ds = self.s3_stream
+
+            def wrapped_propose(*args, _fn=self.propose, **kwargs):
+                with side_workspace():
+                    return _fn(*args, **kwargs)
+
+            def wrapped_dummy_run(*args, _fn=self.dummy_run, **kwargs):
+                with side_workspace():
+                    cur = torch.cuda.current_stream()
+                    if cur == ds:
+                        return _fn(*args, **kwargs)
+                    ds.wait_stream(cur)
+                    with torch.cuda.stream(ds):
+                        out = _fn(*args, **kwargs)
+                    cur.wait_stream(ds)
+                    return out
+
+            self.propose = wrapped_propose
+            self.dummy_run = wrapped_dummy_run
+
     def _raise_if_padded_drafter_batch_disabled(self):
         if self.speculative_config.disable_padded_drafter_batch:
             raise NotImplementedError(
@@ -441,6 +525,190 @@ class SpecDecodeBaseProposer:
 
         self.cudagraph_dispatcher.initialize_cudagraph_keys(eagle_cudagraph_mode)
 
+    # -- 5e S3-loop: the whole draft-only proposal loop as one CUDA graph ----
+    def loop_graph_supported(self) -> bool:
+        if not _LOOP_GRAPH:
+            return False
+        checks = {
+            "s3_stream": self.s3_stream is not None,
+            "method=mtp": self.method == "mtp",
+            "no extra input slots": not self.needs_extra_input_slots,
+            "no xdrope": not self.uses_xdrope_dim,
+            "no heterogeneous vocab": not self.use_heterogeneous_vocab,
+            "no parallel drafting": not self.parallel_drafting,
+            "no shared mtp indices": not self._share_mtp_indices,
+            "no eplb": self.eplb_state is None,
+            "dp=1": self.vllm_config.parallel_config.data_parallel_size == 1,
+        }
+        failed = [k for k, ok in checks.items() if not ok]
+        if failed:
+            logger.warning("S3-loop: not supported here (%s)", ", ".join(failed))
+        return not failed
+
+    def capture_loop_graphs(
+        self, num_spec_tokens: int, max_batch: int, block_table_width: int
+    ) -> None:
+        """Capture one graph per decode batch size 1..max_batch on the drafter
+        stream (so it bakes in that stream's cuBLAS workspace), replaying
+        `propose` with piecewise graphs off: first pass + K-1 draft steps,
+        attention included. Dummy inputs address the null block (0) and the
+        padding slot; `max_seq_len` is baked at `max_model_len` (an upper
+        bound for FA2's `max_seqlen_k`; per-request lengths come from
+        `seq_lens`). Largest size first so smaller graphs reuse the pool."""
+        if not self.loop_graph_supported() or num_spec_tokens < 2:
+            return
+        ds = self.s3_stream
+        assert ds is not None
+        cur = torch.cuda.current_stream()
+        pool = torch.cuda.graph_pool_handle()
+        t0 = time.perf_counter()
+        free0 = torch.cuda.mem_get_info()[0]
+        ds.wait_stream(cur)
+        try:
+            # the drafter's buffers are inference tensors (created under the
+            # runner's inference mode); capture_model's hook runs outside it
+            with torch.inference_mode(), torch.cuda.stream(ds):
+                for b in range(max_batch, 0, -1):
+                    self._loop_graphs[b] = self._capture_loop_graph(
+                        b, num_spec_tokens, block_table_width, pool
+                    )
+        except Exception:
+            logger.exception("S3-loop: capture failed; using the per-step drafter")
+            self._loop_graphs.clear()
+        cur.wait_stream(ds)
+        torch.cuda.synchronize()
+        if self._loop_graphs:
+            logger.info(
+                "S3-loop: drafter proposal-loop graphs for batch 1..%d (K=%d) "
+                "in %.1f s, %.3f GiB",
+                max_batch, num_spec_tokens, time.perf_counter() - t0,
+                (free0 - torch.cuda.mem_get_info()[0]) / (1 << 30),
+            )
+
+    def _capture_loop_graph(
+        self, b: int, k: int, width: int, pool: Any
+    ) -> _LoopGraph:
+        dev = self.device
+        g = _LoopGraph(
+            k=k,
+            tok=torch.zeros(b, dtype=torch.int32, device=dev),
+            # the target's positions: (3, n) under M-RoPE (e.g. Qwen3.5);
+            # `_set_positions` adapts them to the drafter
+            pos=torch.zeros(
+                (3, b) if self.vllm_config.model_config.uses_mrope else (b,),
+                dtype=torch.int64,
+                device=dev,
+            ),
+            hid=torch.zeros(b, self.hidden_size, dtype=self.dtype, device=dev),
+            nxt=torch.zeros(b, dtype=torch.int32, device=dev),
+            qsl=torch.arange(b + 1, dtype=torch.int32, device=dev),
+            seq=torch.ones(b, dtype=torch.int32, device=dev),
+            bt=torch.zeros(b, width, dtype=torch.int32, device=dev),
+            slot=torch.full((b,), PADDING_SLOT_ID, dtype=torch.int64, device=dev),
+            fc_hidden=torch.zeros(b, k, self.hidden_size, dtype=self.dtype, device=dev),
+        )
+
+        def cam() -> CommonAttentionMetadata:
+            return CommonAttentionMetadata(
+                query_start_loc=g.qsl,
+                query_start_loc_cpu=torch.arange(b + 1, dtype=torch.int32),
+                seq_lens=g.seq,
+                num_reqs=b,
+                num_actual_tokens=b,
+                max_query_len=1,
+                max_seq_len=self.max_model_len,
+                block_table_tensor=g.bt,
+                slot_mapping=g.slot,
+            )
+
+        greedy = types.SimpleNamespace(all_greedy=True)
+
+        def run() -> torch.Tensor:
+            return self.propose(
+                num_speculative_tokens=k,
+                target_token_ids=g.tok,
+                target_positions=g.pos,
+                target_hidden_states=g.hid,
+                next_token_ids=g.nxt,
+                token_indices_to_sample=None,
+                common_attn_metadata=cam(),
+                sampling_metadata=greedy,  # type: ignore[arg-type]
+                mm_embed_inputs=None,
+            )
+
+        saved = self._fc_hidden_out
+        self._fc_hidden_out = g.fc_hidden
+        self._loop_capturing = True
+        try:
+            run()  # warm-up: lazy inits outside the capture
+            torch.cuda.current_stream().synchronize()
+            g.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                g.graph,
+                pool=pool,
+                stream=torch.cuda.current_stream(),
+                capture_error_mode="thread_local",
+            ):
+                g.out = run()
+        finally:
+            self._loop_capturing = False
+            self._fc_hidden_out = saved
+        return g
+
+    def propose_loop_graph(
+        self,
+        num_speculative_tokens: int,
+        target_token_ids: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        common_attn_metadata: CommonAttentionMetadata,
+        sampling_metadata: SamplingMetadata,
+        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor | None:
+        """Replay the captured loop for a decode-only step (one token per
+        request); None if this step needs the per-step path. The returned
+        tensor is the graph's static output: consumers must read it on this
+        stream before the next replay."""
+        if not self._loop_graphs:
+            return None
+        cam = common_attn_metadata
+        b = cam.num_reqs
+        g = self._loop_graphs.get(b)
+        if (
+            g is None
+            or num_speculative_tokens != g.k
+            or cam.num_actual_tokens != b
+            or cam.max_query_len != 1
+            or target_token_ids.shape[0] != b
+            or target_positions.shape != g.pos.shape
+            or cam.block_table_tensor.shape[1] != g.bt.shape[1]
+            or (mm_embed_inputs is not None and len(mm_embed_inputs[0]) > 0)
+            or (
+                self._enable_probabilistic_draft_probs
+                and not sampling_metadata.all_greedy
+            )
+        ):
+            self.loop_stats["fallbacks"] += 1
+            return None
+        self.loop_stats["replays"] += 1
+        if self.loop_stats["replays"] % 1000 == 0:
+            logger.info("S3-loop: %s", self.loop_stats)
+        g.tok.copy_(target_token_ids)
+        g.pos.copy_(target_positions)
+        g.hid.copy_(target_hidden_states)
+        g.nxt.copy_(next_token_ids[:b])
+        g.seq.copy_(cam.seq_lens[:b])
+        g.bt.copy_(cam.block_table_tensor[:b])
+        g.slot.copy_(cam.slot_mapping[:b])
+        assert g.graph is not None and g.out is not None
+        g.graph.replay()
+        if self._fc_hidden_out is not None:
+            self._fc_hidden_out[:b].copy_(g.fc_hidden)
+        self.num_speculative_tokens = num_speculative_tokens
+        self._last_draft_probs = None
+        return g.out
+
     def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy-sample draft tokens from hidden states."""
         if self.use_local_argmax_reduction:
@@ -487,7 +755,8 @@ class SpecDecodeBaseProposer:
         sampling_metadata: SamplingMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
-            return self._greedy_sample(hidden_states), None
+            with record_function_or_nullcontext("mtp: sample"):
+                return self._greedy_sample(hidden_states), None
         logits = self.model.compute_logits(hidden_states)
         if self.use_heterogeneous_vocab:
             assert self.vocab_mapping is not None
@@ -603,7 +872,8 @@ class SpecDecodeBaseProposer:
                 slot_mapping_size, common_attn_metadata.slot_mapping
             ),
         ):
-            ret_hidden_states = self.model(**model_kwargs)
+            with record_function_or_nullcontext("mtp: forward"):
+                ret_hidden_states = self.model(**model_kwargs)
             if not self.model_returns_tuple():
                 last_hidden_states = ret_hidden_states
                 hidden_states = last_hidden_states
@@ -618,6 +888,7 @@ class SpecDecodeBaseProposer:
             # batch. Compact the topk indices for each request's last token.
             self.model.model.compact_topk_indices(token_indices_to_sample)
 
+        s3_beacons.beacon("draft.first")
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         # No draft tokens requested (e.g. Dynamic SD decided K=0).
@@ -762,7 +1033,8 @@ class SpecDecodeBaseProposer:
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
                 slot_mapping=self._get_slot_mapping(input_batch_size),
             ):
-                ret_hidden_states = self.model(**model_kwargs)
+                with record_function_or_nullcontext("mtp: forward"):
+                    ret_hidden_states = self.model(**model_kwargs)
                 if not self.model_returns_tuple():
                     last_hidden_states = ret_hidden_states
                     hidden_states = ret_hidden_states
@@ -770,6 +1042,7 @@ class SpecDecodeBaseProposer:
                     last_hidden_states, hidden_states = ret_hidden_states
 
             hidden_states = hidden_states[:batch_size]
+            s3_beacons.beacon("draft.fwd")
             draft_token_ids, draft_probs = self._sample_draft_tokens(
                 last_hidden_states[:batch_size], sampling_metadata
             )
@@ -1825,6 +2098,8 @@ class SpecDecodeBaseProposer:
         num_tokens: int,
         use_cudagraphs: bool = True,
     ) -> tuple[CUDAGraphMode, int, torch.Tensor | None]:
+        # 5e S3 diagnosis: `VLLM_MTP_DRAFTER_NO_GRAPHS=1` replays no drafter graphs
+        use_cudagraphs = use_cudagraphs and not _DRAFTER_NO_GRAPHS and not self._loop_capturing
         cudagraph_mode, batch_desc = self.cudagraph_dispatcher.dispatch(
             num_tokens,
             valid_modes=({CUDAGraphMode.NONE} if not use_cudagraphs else None),

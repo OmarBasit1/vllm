@@ -50,6 +50,7 @@ import torch
 import torch.nn as nn
 
 from vllm.logger import init_logger
+from vllm.model_executor.offloader import s3_beacons
 from vllm.model_executor.offloader.base import BaseOffloader
 from vllm.model_executor.offloader.expert_predictor_mlp import ExpertPredictorMLP
 from vllm.model_executor.offloader.prefetch import _CpuParamOffloader
@@ -76,6 +77,12 @@ _COLD_START_WAVES = 2
 # allocates nothing per (layer, step). Never mutated -- `load`/
 # `_pick_victims_fast` only ever test membership and truthiness.
 _NO_HORIZON: frozenset = frozenset()
+
+# agents_horizon_opt_MTP Phase 6 B0: coarse `ec: *` NVTX ranges in the
+# per-layer control path, under vLLM's own profiling-scope switch.
+_NVTX = os.environ.get("VLLM_NVTX_SCOPES_FOR_PROFILING", "0") == "1"
+_nvtx_push = torch.cuda.nvtx.range_push
+_nvtx_pop = torch.cuda.nvtx.range_pop
 
 # (layer_name, global_expert_id) uniquely identifies a cached expert.
 Key = tuple[str, int]
@@ -992,6 +999,15 @@ _LOWEST_BIT = _lowest_bit_table()
 _FC_KEEP_BITS = np.array(
     [~((1 << d) - 1) & 0xFFFF for d in range(_FC_MAX_DEPTHS + 1)], dtype=np.int64
 )
+_FC_KEEP_BITS16 = _FC_KEEP_BITS.astype(np.uint16)
+
+
+def _lowest_bit_ticks(num_layers: int) -> np.ndarray:
+    """uint16 -> ticks to its lowest set depth (`lowest_bit * L`, float64),
+    NaN for 0 (no usable depth left)."""
+    t = _LOWEST_BIT.astype(np.float64) * num_layers
+    t[0] = np.nan
+    return t
 
 
 class HorizonOPTEviction(VectorizedEvictionPolicy):
@@ -1028,7 +1044,8 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         self.tiebreak_key_id = tiebreak_key_id
         self._num_experts: int | None = None
         self._num_layers: int | None = None
-        self._mask: np.ndarray | None = None  # (L, E) int64 copy of the block
+        self._mask: np.ndarray | None = None  # (L, E) uint16 copy of the block
+        self._lb_ticks: np.ndarray | None = None
         self._q1: np.ndarray | None = None
         self._q2: np.ndarray | None = None
         self._t0 = 0
@@ -1040,6 +1057,7 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
 
     def bind_num_layers(self, num_layers: int) -> None:
         self._num_layers = num_layers
+        self._lb_ticks = _lowest_bit_ticks(num_layers)
 
     @property
     def has_block(self) -> bool:
@@ -1054,7 +1072,7 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         assert E is not None and L is not None
         if mask.shape != (L * E,):
             raise ValueError(f"forecast mask shape {mask.shape} != ({L * E},)")
-        self._mask = mask.astype(np.int64).reshape(L, E)
+        self._mask = mask.astype(np.uint16).reshape(L, E)
         self._t0 = int(t0)
         self._recompute(now_tick + 1)
 
@@ -1063,18 +1081,17 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
 
     def _recompute(self, threshold: int) -> None:
         """q1/q2 := _OFF - (first/second depth tick >= threshold), NaN if none."""
-        L = self._num_layers
-        assert self._mask is not None and L is not None
+        L, lbt = self._num_layers, self._lb_ticks
+        assert self._mask is not None and L is not None and lbt is not None
         base = (self._t0 + 1 + np.arange(L, dtype=np.int64))[:, None]
         dmin = np.clip(-((base - threshold) // L), 0, _FC_MAX_DEPTHS)
-        m1 = self._mask & _FC_KEEP_BITS[dmin]
+        m1 = self._mask & _FC_KEEP_BITS16[dmin]
         m2 = m1 & (m1 - 1)
+        # Phase 5d O3: uint16 masks + a float64 tick table (NaN at 0) give the
+        # same exact integer-valued float64 as the int64 form, ~5x faster.
         off = self._OFF - base
-        q1 = (off - _LOWEST_BIT[m1] * L).astype(np.float64)
-        q2 = (off - _LOWEST_BIT[m2] * L).astype(np.float64)
-        q1[m1 == 0] = np.nan
-        q2[m2 == 0] = np.nan
-        self._q1, self._q2 = q1.reshape(-1), q2.reshape(-1)
+        self._q1 = (off - lbt[m1]).reshape(-1)
+        self._q2 = (off - lbt[m2]).reshape(-1)
         self._recomputed_at = threshold
 
     def on_step(self, layer: int, tick: int) -> None:
@@ -1671,6 +1688,62 @@ class _GlobalExpertCache:
         self._transfer_marginal_ms_ema: float | None = None
         self._transfer_fixed_ms_ema: float | None = None
 
+        # agents_horizon_opt_MTP Phase 6, set by the offloader (`set_lean`,
+        # `enable_static_map`); all False = the original path.
+        self._lean_timing = False  # B1: untimed, reused load-completion event
+        self._lean_stats = False  # B1: no stats-only provenance bookkeeping
+        self._lean_freq = False  # B1: no freq/_max_freq upkeep (no reader)
+        self._load_done_ev: torch.cuda.Event | None = None
+        self._static_map = False  # B3: pinned staging + one async map upload
+        self._map_stage: list[tuple[torch.Tensor, np.ndarray, torch.cuda.Event]] = []
+        self._map_stage_i = 0
+        self._bound_layers: set[str] = set()
+        self._foreach_copy = False  # B6: one `_foreach_copy_` per load
+        self._dst_views: list[tuple[torch.Tensor, ...]] = []
+        self._src_views: dict[Key, tuple[torch.Tensor, ...]] = {}
+
+    def enable_foreach_copy(self, on: bool) -> None:
+        """Phase 6 B6: submit a load's expert copies with one
+        `torch._foreach_copy_` over cached pool-slot / pinned-source views
+        (same pairs, order, stream and bytes; no per-copy Python)."""
+        self._foreach_copy = on and self._cuda
+        if self._foreach_copy and not self._dst_views:
+            self._dst_views = [
+                tuple(self.pool[n][slot] for n in self.param_names)
+                for slot in range(self.pool_experts)
+            ]
+
+    def set_lean(self, on: bool) -> None:
+        """Phase 6 B1. Only for configurations with no timing, prefetch or
+        detailed-stats consumer (the offloader decides). `freq` is skipped
+        only when no policy can read it."""
+        self._lean_timing = self._lean_stats = on
+        policies = [
+            ev for ev in (self.eviction, self.eviction_prefill,
+                          *self.eviction_by_btype.values()) if ev is not None
+        ]
+        self._lean_freq = (
+            on
+            and self.freq_decay == 1.0
+            and not self._stateful_policies
+            and all(
+                isinstance(ev, VectorizedEvictionPolicy) and "freq" not in ev.features
+                for ev in policies
+            )
+        )
+
+    def enable_static_map(self, on: bool, ring: int = 4) -> None:
+        """Phase 6 B3: `publish` fills a pinned host map and uploads it with
+        one async copy into the layer's persistent `_expert_map` (no fill/
+        scatter kernels, no pageable H2D + sync). A small ring of staging
+        buffers, each reused only after its previous upload completed."""
+        self._static_map = on and self._cuda
+        if self._static_map and not self._map_stage:
+            for _ in range(ring):
+                t = torch.empty(self.global_num_experts, dtype=torch.int32,
+                                pin_memory=True)
+                self._map_stage.append((t, t.numpy(), torch.cuda.Event()))
+
     # -- setup -------------------------------------------------------------
     def register_layer(
         self,
@@ -1748,13 +1821,18 @@ class _GlobalExpertCache:
             )
             for ev in stateful:
                 ev.on_reference(key_ids, hit_mask, ctx)
-        for g in gids:
-            key = (layer, g)
-            freq = self.freq.get(key, 0) + 1
-            self.freq[key] = freq
-            self.last_used[key] = self._tick
-            if freq > self._max_freq:
-                self._max_freq = freq
+        if self._lean_freq:
+            last_used, tick = self.last_used, self._tick
+            for g in gids:
+                last_used[(layer, g)] = tick
+        else:
+            for g in gids:
+                key = (layer, g)
+                freq = self.freq.get(key, 0) + 1
+                self.freq[key] = freq
+                self.last_used[key] = self._tick
+                if freq > self._max_freq:
+                    self._max_freq = freq
         self._advance_oracle(layer, gids)
 
     def _advance_oracle(self, layer: str, gids: list[int]) -> None:
@@ -2106,11 +2184,15 @@ class _GlobalExpertCache:
         cstats.free_slots_at_load_sum += len(free)
         cstats.free_slots_at_load_count += 1
         need_evict = max(0, len(to_load) - len(free))
+        if _NVTX:
+            _nvtx_push("ec: victims")
         victims = (
             self._pick_victims(need_evict, horizon, cur_layer_idx, bucket, btype)
             if need_evict
             else []
         )
+        if _NVTX:
+            _nvtx_pop()
         if len(free) + len(victims) < len(to_load):
             # Should not happen: pool_experts >= global_num_experts guarantees a
             # single layer fits, and prefetch is budgeted below that. Surface it.
@@ -2121,8 +2203,17 @@ class _GlobalExpertCache:
             )
         if victims:
             cstats.loads_with_eviction += 1
+        lean_stats = self._lean_stats
         for vkey in victims:
             vslot = self.key_to_slot.pop(vkey)
+            if lean_stats:
+                self.slot_to_key[vslot] = None
+                self._occupied_slots.discard(vslot)
+                self._occ_mask[vslot] = False
+                self._free_slots_set.add(vslot)
+                free.append(vslot)
+                cstats.evictions += 1
+                continue
             vsource = self.slot_source.pop(vslot, "demand")
             vhit = self.slot_episode_hit.pop(vslot, False)
             vload_tick = self.slot_load_tick.pop(vslot, self._tick)
@@ -2178,10 +2269,28 @@ class _GlobalExpertCache:
             fork = self._fork_event
             torch.cuda.current_stream().record_event(fork)
             self._copy_stream.wait_event(fork)
+            if self._lean_timing:
+                # B1: consumed by the caller's `wait_event` before the next
+                # `load()`, like `_fork_event`, so one untimed event suffices.
+                if _NVTX:
+                    _nvtx_push("ec: copy_submit")
+                with torch.cuda.stream(self._copy_stream):
+                    self._copy_into(to_load, free, source, btype, cstats)
+                if _NVTX:
+                    _nvtx_pop()
+                self._notify_admit(stateful, to_load, cur_layer_idx)
+                if self._load_done_ev is None:
+                    self._load_done_ev = torch.cuda.Event()
+                self._load_done_ev.record(self._copy_stream)
+                return self._load_done_ev
             xfer_start = torch.cuda.Event(enable_timing=True)
             xfer_start.record(self._copy_stream)
+            if _NVTX:
+                _nvtx_push("ec: copy_submit")
             with torch.cuda.stream(self._copy_stream):
                 self._copy_into(to_load, free, source, btype, cstats)
+            if _NVTX:
+                _nvtx_pop()
             self._notify_admit(stateful, to_load, cur_layer_idx)
             ev = torch.cuda.Event(enable_timing=True)
             ev.record(self._copy_stream)
@@ -2288,12 +2397,24 @@ class _GlobalExpertCache:
         btype: str = "unclassified",
         cstats: "_BTypeCacheStats | None" = None,
     ) -> None:
+        foreach = self._foreach_copy
+        dsts: list[torch.Tensor] = []
+        srcs: list[torch.Tensor] = []
         for (layer, gid), slot in zip(keys, free):
             key = (layer, gid)
-            for name in self.param_names:
-                self.pool[name][slot].copy_(
-                    self.layer_cpu[layer][name][gid], non_blocking=self._cuda
-                )
+            if foreach:
+                src = self._src_views.get(key)
+                if src is None:
+                    src = self._src_views[key] = tuple(
+                        self.layer_cpu[layer][n][gid] for n in self.param_names
+                    )
+                dsts.extend(self._dst_views[slot])
+                srcs.extend(src)
+            else:
+                for name in self.param_names:
+                    self.pool[name][slot].copy_(
+                        self.layer_cpu[layer][name][gid], non_blocking=self._cuda
+                    )
             self.slot_to_key[slot] = key
             self.key_to_slot[key] = slot
             self._free_slots_set.discard(slot)
@@ -2307,6 +2428,14 @@ class _GlobalExpertCache:
             if key in self._step_pinned:
                 self._pinned_mask[slot] = True
                 self._pinned_slots.append(slot)
+            if self._lean_stats:
+                self._slot_freq[slot] = self.freq.get(key, 0)
+                self._slot_last_used[slot] = self.last_used.get(key, 0)
+                layer_ord = self._layer_idx_of.get(layer, 0)
+                self._slot_layer_idx[slot] = layer_ord
+                self._slot_load_tick[slot] = self._tick
+                self._slot_key_id[slot] = layer_ord * self.global_num_experts + gid
+                continue
             # Phase 8 (stats-only): record provenance for hit attribution
             # (see `load()`'s eviction loop) and detect capacity misses /
             # thrash. Never affects residency or eviction.
@@ -2331,6 +2460,8 @@ class _GlobalExpertCache:
                 ):
                     cstats.refetch_within_pass += 1
             self._ever_loaded.add(key)
+        if dsts:
+            torch._foreach_copy_(dsts, srcs, non_blocking=True)
 
     def publish(self, layer: str, gids: list[int]) -> None:
         """Point the module's params at the shared pool directly and register
@@ -2365,6 +2496,22 @@ class _GlobalExpertCache:
         """
         module = self.layer_module[layer]
         expert_map = self._expert_map_buf[layer]
+        if self._static_map:
+            stage, host, ev = self._map_stage[self._map_stage_i]
+            self._map_stage_i = (self._map_stage_i + 1) % len(self._map_stage)
+            ev.synchronize()  # its previous upload; long done in practice
+            host.fill(-1)
+            k2s = self.key_to_slot
+            for g in gids:
+                host[g] = k2s[(layer, g)]
+            expert_map.copy_(stage, non_blocking=True)
+            ev.record()
+            if layer not in self._bound_layers:
+                for name in self.param_names:
+                    getattr(module, name).data = self.pool[name]
+                module.local_num_experts = self.pool_experts
+                self._bound_layers.add(layer)
+            return
         expert_map.fill_(-1)
         if gids:
             slots = torch.tensor(
@@ -2886,6 +3033,11 @@ class ExpertCacheOffloader(BaseOffloader):
         # Live MTP forecast runtime (`mtp_forecast.ForecastRuntime`), attached
         # by the model runner in draft-only mode; None = feature off.
         self._forecast_rt = None
+        # agents_horizon_opt_MTP Phase 6 knobs, resolved in `post_init`.
+        self._lean = False
+        self._route_bufs: dict[torch.dtype, torch.Tensor] | None = None
+        self._route_cap = 0
+        self._route_ev: torch.cuda.Event | None = None
 
     # -- module discovery (mirrors the prefetch/uva backends) --------------
     def wrap_modules(
@@ -2900,6 +3052,8 @@ class ExpertCacheOffloader(BaseOffloader):
             for _, submodule in module.named_modules():
                 if isinstance(submodule, MoERunner):
                     self._wrap_routed_experts(submodule.routed_experts)
+                    if submodule.routed_experts.layer_name in self._layer_index:
+                        submodule.enable_out_ops()
         return all_modules
 
     def _wrap_routed_experts(self, routed_experts: nn.Module) -> None:
@@ -3028,9 +3182,57 @@ class ExpertCacheOffloader(BaseOffloader):
                 self._fate_model,
                 self._fate_k,
             )
+        self._resolve_fast_paths()
         atexit.register(self._log_final_stats)
         if self._basic_stats_path:
             self._start_basic_stats_thread()
+
+    def _resolve_fast_paths(self) -> None:
+        """agents_horizon_opt_MTP Phase 6 knobs (default off = original path).
+
+        - `VLLM_EC_LEAN` (B1): drop timing events, prediction/prefetch
+          scaffolding and stats-only bookkeeping, only when nothing consumes
+          them (fixed waves, no prediction/prefetch, no detailed stats, no
+          Fate probe, a predictor with no device/observe work).
+        - `VLLM_EC_ROUTE_PINNED` (B2): read small routings (<=
+          `VLLM_EC_ROUTE_PINNED_MAX` ids) back through a persistent pinned
+          buffer and one event, deduplicated on the CPU (same ascending
+          order as `torch.unique`); larger ones keep `torch.unique`.
+        - `VLLM_EC_STATIC_MAP` (B3): see `_GlobalExpertCache.enable_static_map`.
+        """
+        cache = self._cache
+        env = os.environ.get
+        pred = type(self.predictor)
+        capable = (
+            self.waves in (1, 2)
+            and self.predict_k == 0
+            and self.prefetch_horizon == 0
+            and not self._detailed_stats
+            and self._fate is None
+            and pred.observe is ExpertPredictor.observe
+            and pred.predict_enqueue is ExpertPredictor.predict_enqueue
+        )
+        self._lean = env("VLLM_EC_LEAN", "0") == "1" and capable
+        cache.set_lean(self._lean)
+        if env("VLLM_EC_ROUTE_PINNED", "0") == "1" and cache._cuda:
+            self._route_bufs = {}
+            self._route_cap = int(env("VLLM_EC_ROUTE_PINNED_MAX", "512"))
+            self._route_ev = torch.cuda.Event()
+        cache.enable_static_map(env("VLLM_EC_STATIC_MAP", "0") == "1")
+        cache.enable_foreach_copy(env("VLLM_EC_FOREACH_COPY", "0") == "1")
+        logger.info(
+            "expert-cache Phase 6 paths: lean=%s (capable=%s, lean_freq=%s) "
+            "route_pinned=%s (max %d ids) static_map=%s foreach_copy=%s",
+            self._lean, capable, cache._lean_freq, self._route_bufs is not None,
+            self._route_cap, cache._static_map, cache._foreach_copy,
+        )
+
+    def _route_buffer(self, dtype: torch.dtype) -> torch.Tensor:
+        buf = self._route_bufs.get(dtype)  # type: ignore[union-attr]
+        if buf is None:
+            buf = torch.empty(self._route_cap, dtype=dtype, pin_memory=True)
+            self._route_bufs[dtype] = buf  # type: ignore[index]
+        return buf
 
     def _warm_always_on(self) -> None:
         """Pre-load architecturally always-activated routed experts (empty on
@@ -3572,12 +3774,23 @@ class ExpertCacheOffloader(BaseOffloader):
             return
 
         cuda = cache._cuda
-        self._consume_timing(layer)
-        self._consume_gap_timing()
-        self._consume_iter_timing()
-        self._consume_moe_timing()
-        if cuda:
-            cache.drain_transfer_timing()
+        lean = self._lean
+        if _NVTX:
+            _nvtx_push("ec: entry")
+        # B2: start the routing readback first; the host work below overlaps
+        # the router's tail on the GPU.
+        route_host = None
+        if self._route_bufs is not None and topk_ids.numel() <= self._route_cap:
+            route_host = self._route_buffer(topk_ids.dtype)[: topk_ids.numel()]
+            route_host.copy_(topk_ids.reshape(-1), non_blocking=True)
+            self._route_ev.record()  # type: ignore[union-attr]
+        if not lean:
+            self._consume_timing(layer)
+            self._consume_gap_timing()
+            self._consume_iter_timing()
+            self._consume_moe_timing()
+            if cuda:
+                cache.drain_transfer_timing()
 
         if cuda and self._last_step_done_ev is not None:
             gap_end_ev = torch.cuda.Event(enable_timing=True)
@@ -3588,6 +3801,8 @@ class ExpertCacheOffloader(BaseOffloader):
             self._last_step_done_ev = None
 
         cur_idx = self._layer_index[layer]
+        if s3_beacons.ENABLED:
+            s3_beacons.beacon(f"L{cur_idx}")
 
         rt = self._forecast_rt
         if rt is not None:
@@ -3647,7 +3862,8 @@ class ExpertCacheOffloader(BaseOffloader):
         # a second, separate wait. Uses last step's working-set EMA
         # (one-step-stale, as any EMA read inherently is) since this step's
         # `len(needed)` isn't known yet at this point.
-        self.predictor.observe(cur_idx, topk_ids, hidden_states)
+        if not lean:
+            self.predictor.observe(cur_idx, topk_ids, hidden_states)
         # Round 4: live Fate-probe signal, entirely opt-in (`self._fate` is
         # `None` unless `VLLM_EXPERT_CACHE_FATE_MODEL` is set -- zero cost
         # for every existing deployment). `record_behind` stays GPU-resident
@@ -3661,16 +3877,24 @@ class ExpertCacheOffloader(BaseOffloader):
                     ev.on_live_prediction(ahead_np, behind_np, live_pass_idx)
             if router_logits is not None:
                 self._fate.record_behind(cur_idx, router_logits)
-        predict_k = self._effective_predict_k(num_tokens, top_k, bucket)
-        needed_gpu = torch.unique(topk_ids)
-        needed = needed_gpu.tolist()
-        self._update_working_set_ema(bucket, len(needed))
+        predict_k = 0 if lean else self._effective_predict_k(num_tokens, top_k, bucket)
+        if _NVTX:
+            _nvtx_pop()
+            _nvtx_push("ec: route")
+        if route_host is not None:
+            self._route_ev.synchronize()  # type: ignore[union-attr]
+            needed = np.unique(route_host.numpy()).tolist()
+        else:
+            needed_gpu = torch.unique(topk_ids)
+            needed = needed_gpu.tolist()
+        if not lean:
+            self._update_working_set_ema(bucket, len(needed))
 
-        # Round 7 (P12e): start the predictor's device work HERE -- straight
-        # after the `tolist()` above, which is a sync this layer-step already
-        # had to pay, so the device is caught up and the replay starts at once.
-        # No-op unless the predictor implements `predict_enqueue`.
-        self._enqueue_prediction(cur_idx, predict_k, bucket)
+            # Round 7 (P12e): start the predictor's device work HERE -- straight
+            # after the `tolist()` above, which is a sync this layer-step already
+            # had to pay, so the device is caught up and the replay starts at
+            # once. No-op unless the predictor implements `predict_enqueue`.
+            self._enqueue_prediction(cur_idx, predict_k, bucket)
 
         # `horizon` is the eviction-protection tier. It is the ONLY reason the
         # prediction has to be resolved before `load()` rather than after the
@@ -3682,13 +3906,16 @@ class ExpertCacheOffloader(BaseOffloader):
         # (an empty horizon also takes `_pick_victims_fast`'s round-4b fast
         # path) and the prediction is deferred past both waves, where its
         # remaining latency hides behind real compute.
-        predicted: list[Key] | None = None
+        predicted: list[Key] | None = [] if lean else None
         horizon: set[Key] = _NO_HORIZON
-        if self.horizon_protect:
+        if self.horizon_protect and not lean:
             predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
             horizon = set(predicted)
             self._stash_prediction(predicted)
 
+        if _NVTX:
+            _nvtx_pop()
+            _nvtx_push("ec: control")
         # Phase 8: score the prediction a PRIOR layer-step made for THIS
         # layer, now that its true `needed` set is known. Independent of
         # whether the cache had budget/room to act on the prediction.
@@ -3707,7 +3934,7 @@ class ExpertCacheOffloader(BaseOffloader):
                 )
                 pstats.pred_count += 1
 
-        if cuda:
+        if cuda and (self._pending_prefetch or not lean):
             # P7.9: only wait for in-flight prefetch batches this step will
             # actually publish (read via a main-stream D2D copy) -- not a
             # blanket wait on every previous prefetch, which stalled the
@@ -3754,6 +3981,9 @@ class ExpertCacheOffloader(BaseOffloader):
 
         # Reserve the whole current-iteration working set before any eviction.
         cache.pin_step({(layer, g) for g in needed})
+        if _NVTX:
+            _nvtx_pop()
+            _nvtx_push("ec: load" if misses else "ec: load0")
         miss_event = cache.load(
             [(layer, g) for g in misses],
             horizon,
@@ -3765,6 +3995,9 @@ class ExpertCacheOffloader(BaseOffloader):
         nbytes_demand = len(misses) * cache.per_expert_bytes
         self.bytes_streamed += nbytes_demand
         self.btype_prefetch[btype].bytes_demand += nbytes_demand
+        if _NVTX:
+            _nvtx_pop()
+            _nvtx_push("ec: publish")
 
         # Each wave gets its own (start, end) event pair bracketing only its
         # compute kernel(s). Under waves=2 this deliberately excludes the
@@ -3776,7 +4009,7 @@ class ExpertCacheOffloader(BaseOffloader):
         compute_events: list[tuple] = []
 
         def _wave_events() -> tuple:
-            if not cuda:
+            if not cuda or lean:
                 return None, None
             return (self._get_pooled_event(), self._get_pooled_event())  # P7.12
 
@@ -3809,7 +4042,11 @@ class ExpertCacheOffloader(BaseOffloader):
             if start_ev is not None:
                 start_ev.record()
             self.wave_count += 1
+            if _NVTX:
+                _nvtx_pop()
             yield
+            if _NVTX:
+                _nvtx_push("ec: post")
             if end_ev is not None:
                 end_ev.record()
                 compute_events.append((start_ev, end_ev))
@@ -3819,7 +4056,11 @@ class ExpertCacheOffloader(BaseOffloader):
             if start_ev0 is not None:
                 start_ev0.record()
             self.wave_count += 1
+            if _NVTX:
+                _nvtx_pop()
             yield  # wave 0 (hits) overlaps the miss copy
+            if _NVTX:
+                _nvtx_push("ec: publish")
             if end_ev0 is not None:
                 end_ev0.record()
                 compute_events.append((start_ev0, end_ev0))
@@ -3830,7 +4071,11 @@ class ExpertCacheOffloader(BaseOffloader):
             if start_ev1 is not None:
                 start_ev1.record()
             self.wave_count += 1
+            if _NVTX:
+                _nvtx_pop()
             yield
+            if _NVTX:
+                _nvtx_push("ec: post")
             if end_ev1 is not None:
                 end_ev1.record()
                 compute_events.append((start_ev1, end_ev1))
@@ -3863,6 +4108,15 @@ class ExpertCacheOffloader(BaseOffloader):
         # therefore reached first in stream order -- has long completed; the
         # `Event.synchronize()` inside `predict()` waits only for that event,
         # never for the waves recorded after it.
+        if lean:
+            # `_issue_prefetch` with no prediction/prefetch: only this counter.
+            # No step record: a trace forces detailed stats, which rules out lean.
+            self.prefetch_budget_zero[bucket] += 1
+            cache.unpin_step()
+            self._maybe_log_stats(cur_idx)
+            if _NVTX:
+                _nvtx_pop()
+            return
         if predicted is None:
             predicted = self._predict_upcoming(cur_idx, predict_k, bucket)
             self._stash_prediction(predicted)
@@ -3893,6 +4147,8 @@ class ExpertCacheOffloader(BaseOffloader):
         if self._trace_routing:
             step_record["needed"] = needed
         self._trace_write(step_record)
+        if _NVTX:
+            _nvtx_pop()
 
     def _issue_prefetch(
         self,
@@ -4440,6 +4696,8 @@ class ExpertCacheOffloader(BaseOffloader):
             rt = self._forecast_rt
             if rt is not None and rt.manager.sidecar is not None:
                 rt.manager.sidecar.flush()
+            if rt is not None:
+                rt.write_checksum()
             self._flush_trace()
         except Exception:
             pass

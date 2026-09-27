@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
+import dataclasses
 import functools
 import gc
 import itertools
@@ -94,6 +96,7 @@ from vllm.model_executor.models.interfaces_base import (
     is_pooling_model,
     is_text_generation_model,
 )
+from vllm.model_executor.offloader import s3_beacons
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -190,6 +193,7 @@ from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.v1.spec_decode.draft_model import DraftModelProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
+from vllm.v1.spec_decode.llm_base_proposer import new_unique_stream
 from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
 from vllm.v1.spec_decode.medusa import MedusaProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -875,6 +879,47 @@ class GPUModelRunner(
         self._mtp_draft_only = bool(os.environ.get("VLLM_MTP_DRAFT_ONLY"))
         if self._mtp_draft_only and self.use_async_scheduling:
             raise ValueError("VLLM_MTP_DRAFT_ONLY requires --no-async-scheduling")
+        if self._mtp_draft_only and not self.model_config.enforce_eager:
+            # Phase 5e: draft-only target steps schedule one token per request
+            # (drafts are never verified), so target graph sizes and dummy
+            # decode batches use query length 1, not 1 + K (vLLM would round
+            # capture sizes to multiples of 1 + K).
+            self.uniform_decode_query_len = 1
+        # Phase 5d O1: nothing reads the host copy of draft-only drafts
+        # (`take_draft_token_ids` returns None; the async-scheduling reader
+        # cannot run), so skip its D2H, copy-stream wait and event.
+        self._mtp_skip_draft_d2h = self._mtp_draft_only and (
+            os.environ.get("VLLM_MTP_DO_SKIP_DRAFT_D2H", "1") == "1"
+        )
+        # Phase 5d O12: enqueue `_to_list`'s sampled-token D2H before the
+        # draft-only drafter, so bookkeeping waits for sampling, not drafting.
+        self._mtp_early_d2h = self._mtp_draft_only and (
+            os.environ.get("VLLM_MTP_DO_EARLY_SAMPLED_D2H", "1") == "1"
+        )
+        self._early_d2h_src: torch.Tensor | None = None
+        # Phase 5e S3: run the draft-only drafter (and the forecast after it)
+        # on a side stream so the next step does not wait for it; the
+        # forecast then installs mid-iteration. Inputs are snapshotted first
+        # (the next step rewrites the runner buffers they come from).
+        self._mtp_side_draft = self._mtp_draft_only and (
+            os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1"
+        )
+        if self._mtp_side_draft and not self._mtp_skip_draft_d2h:
+            raise ValueError("VLLM_MTP_DRAFTER_SIDE_STREAM needs VLLM_MTP_DO_SKIP_DRAFT_D2H=1")
+        self._draft_stream: torch.cuda.Stream | None = None
+        self._s3_blocks_freed = False
+        # S3 diagnosis: keep the side stream but make every step wait for it
+        # (no drafter/target overlap on the GPU).
+        self._s3_serial = self._mtp_side_draft and (
+            os.environ.get("VLLM_MTP_SIDE_SERIAL", "0") == "1"
+        )
+        if os.environ.get("VLLM_DEBUG_STACK_SIGNAL", "0") == "1":
+            # all threads' Python stacks to stderr on SIGUSR1 (a hung engine
+            # cannot be attached to under ptrace_scope=1)
+            import faulthandler
+            import signal
+
+            faulthandler.register(signal.SIGUSR1, all_threads=True)
         self._fc_rt = None
         self._fc_iter = 0
         self._fc_active = False
@@ -4322,6 +4367,11 @@ class GPUModelRunner(
             deferred_state_corrections_fn = self._update_states(scheduler_output)
             if self._fc_rt is not None:
                 self._fc_note_lifecycle(scheduler_output)
+            if self._mtp_side_draft and (
+                scheduler_output.finished_req_ids
+                or getattr(scheduler_output, "preempted_req_ids", None)
+            ):
+                self._s3_blocks_freed = True
 
             if self.scheduler_config.enable_layered_prefill:
                 # Before any compute this step, so the decode pass's prefetch
@@ -4382,6 +4432,17 @@ class GPUModelRunner(
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+            if s3_beacons.ENABLED:
+                s3_beacons.name_stream(torch.cuda.current_stream(), "main")
+                s3_beacons.next_step()
+                s3_beacons.beacon("step.start")
+            if (self._s3_blocks_freed or self._s3_serial) and self._draft_stream is not None:
+                # S3: KV blocks freed since the last drafter launch may be
+                # reallocated in this step while that drafter may still write
+                # its MTP KV into them (layers of different KV groups share
+                # the raw cache tensors).
+                torch.cuda.current_stream().wait_stream(self._draft_stream)
+                self._s3_blocks_freed = False
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
@@ -4598,6 +4659,7 @@ class GPUModelRunner(
                 # Common case.
                 hidden_states = model_output
                 aux_hidden_states = None
+            s3_beacons.beacon("fwd.done")
 
             if not self.broadcast_pp_output:
                 # Common case.
@@ -4758,18 +4820,36 @@ class GPUModelRunner(
         def propose_draft_token_ids(sampled_token_ids):
             assert spec_decode_common_attn_metadata is not None
             self._fc_drafted = True
+            if (
+                self._mtp_early_d2h
+                and not self.routed_experts_initialized
+                and sampled_token_ids is sampler_output.sampled_token_ids
+                and sampled_token_ids.shape[-1] == 1
+            ):
+                self._start_to_list(sampled_token_ids)
             with record_function_or_nullcontext("gpu_model_runner: draft"):
-                self._draft_token_ids = self.propose_draft_token_ids(
-                    scheduler_output,
-                    sampled_token_ids,
-                    self.input_batch.sampling_metadata,
-                    hidden_states,
-                    sample_hidden_states,
-                    aux_hidden_states,
-                    spec_decode_metadata,
-                    spec_decode_common_attn_metadata,
-                    slot_mappings,
-                )
+                if self._mtp_side_draft and spec_decode_metadata is None:
+                    self._draft_token_ids = self._propose_do_side_stream(
+                        scheduler_output,
+                        sampled_token_ids,
+                        self.input_batch.sampling_metadata,
+                        hidden_states,
+                        spec_decode_common_attn_metadata,
+                        slot_mappings,
+                    )
+                else:
+                    self._draft_token_ids = self.propose_draft_token_ids(
+                        scheduler_output,
+                        sampled_token_ids,
+                        self.input_batch.sampling_metadata,
+                        hidden_states,
+                        sample_hidden_states,
+                        aux_hidden_states,
+                        spec_decode_metadata,
+                        spec_decode_common_attn_metadata,
+                        slot_mappings,
+                    )
+            with record_function_or_nullcontext("gpu_model_runner: draft_ids_to_cpu"):
                 self._copy_draft_token_ids_to_cpu(scheduler_output)
 
         spec_config = self.speculative_config
@@ -5104,6 +5184,12 @@ class GPUModelRunner(
             use_graphs=env.get("VLLM_MTP_FORECAST_GRAPHS", "1") == "1",
             dump_path=env.get("VLLM_MTP_FORECAST_DUMP", ""),
             dump_iters=int(env.get("VLLM_MTP_FORECAST_DUMP_ITERS", "2000")),
+            hist_active_rows=env.get("VLLM_MTP_FORECAST_HIST_ACTIVE_ROWS", "1") == "1",
+            wait_l0=self._mtp_early_d2h
+            and not self._mtp_side_draft
+            and env.get("VLLM_MTP_FORECAST_WAIT_L0", "1") == "1",
+            capture_staged=env.get("VLLM_MTP_CAPTURE_STAGED", "0") == "1",
+            side_stream=new_unique_stream(self.device) if self._mtp_side_draft else None,
         )
         self._fc_rt.capture_graphs()
         self._fc_rt.log_routes = bool(trace)
@@ -5185,7 +5271,8 @@ class GPUModelRunner(
             preempted=sorted(pre),
             resumed=sorted(res),
         )
-        rt.begin_step(plan, offloader.forecast_tick())
+        with record_function_or_nullcontext("fc: begin_step"):
+            rt.begin_step(plan, offloader.forecast_tick())
         drafter = getattr(self, "drafter", None)
         if drafter is not None:
             drafter._fc_hidden_out = rt.drafter_buffer()
@@ -5204,7 +5291,136 @@ class GPUModelRunner(
         if rt is None:
             return
         drafts = self._draft_token_ids if torch.is_tensor(self._draft_token_ids) else None
-        rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
+        # S3: the forecast reads the drafter's outputs, so it is ordered after
+        # the side-stream drafter (end_step records its "main done" event on
+        # the current stream).
+        ctx = (
+            torch.cuda.stream(self._draft_stream)
+            if self._mtp_side_draft and self._fc_drafted and self._draft_stream is not None
+            else contextlib.nullcontext()
+        )
+        with ctx, record_function_or_nullcontext("fc: end_step"):
+            rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
+
+    def _propose_do_side_stream(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampled_token_ids: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        hidden_states: torch.Tensor,
+        common_attn_metadata: CommonAttentionMetadata,
+        slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None,
+    ) -> torch.Tensor:
+        """Phase 5e S3: the draft-only MTP proposal (the padded EAGLE path
+        with no scheduled drafts, as in `propose_draft_token_ids`) on a side
+        stream. Everything it reads that the next step rewrites -- token ids,
+        positions, target hidden states (graph-pool output under piecewise
+        graphs), attention metadata and slot mappings -- is cloned on the main
+        stream first; clones and the sampled ids are `record_stream`ed so the
+        allocator keeps them until the drafter is done. The drafter's CUDA
+        graphs use their own memory pool in this mode (compilation/backends)."""
+        assert isinstance(self.drafter, EagleProposer)
+        assert self.speculative_config is not None
+        assert not self.speculative_config.disable_padded_drafter_batch
+        assert not self.use_aux_hidden_state_outputs
+        if self._draft_stream is None:
+            # the stream the drafter's graphs were captured on (5e S3)
+            self._draft_stream = self.drafter.s3_stream
+            assert self._draft_stream is not None
+            logger.info(
+                "S3: main stream %#x priority %d, drafter stream priority %d",
+                torch.cuda.current_stream().cuda_stream,
+                torch.cuda.current_stream().priority, self._draft_stream.priority,
+            )
+        ds = self._draft_stream
+        if self._fc_rt is not None:
+            self._fc_rt.flush_capture()  # S1 staged captures, on the main stream
+        n = scheduler_output.total_num_scheduled_tokens
+        next_token_ids, valid_sampled_tokens_count = (
+            self.drafter.prepare_next_token_ids_padded(
+                sampled_token_ids,
+                self.requests,
+                self.input_batch,
+                self.discard_request_mask.gpu,
+            )
+        )
+        self._copy_valid_sampled_token_count(next_token_ids, valid_sampled_tokens_count)
+        keep: list[torch.Tensor] = [sampled_token_ids, next_token_ids]
+
+        def snap(t):
+            if isinstance(t, torch.Tensor):
+                c = t.clone()
+                if c.is_cuda:
+                    keep.append(c)
+                return c
+            if isinstance(t, np.ndarray):
+                return t.copy()
+            return t
+
+        target_token_ids = snap(self.input_ids.gpu[:n])
+        target_positions = snap(self._get_positions(n))
+        target_hidden_states = snap(hidden_states[:n])
+        cam = common_attn_metadata.replace(**{
+            f.name: snap(getattr(common_attn_metadata, f.name))
+            for f in dataclasses.fields(common_attn_metadata)
+            if isinstance(getattr(common_attn_metadata, f.name), (torch.Tensor, np.ndarray))
+        })
+        if isinstance(slot_mappings, dict):
+            slot_mappings = {k: snap(v) for k, v in slot_mappings.items()}
+        elif isinstance(slot_mappings, list):
+            slot_mappings = [{k: snap(v) for k, v in d.items()} for d in slot_mappings]
+        mm_embed_inputs = None
+        if self.supports_mm_inputs and self.drafter.supports_mm_inputs:
+            mm_embed_inputs = self._gather_mm_embeddings(
+                scheduler_output, shift_computed_tokens=1
+            )
+        s3_beacons.name_stream(ds, "draft")
+        s3_beacons.beacon("draft.launch")
+        ds.wait_stream(torch.cuda.current_stream())
+        for t in keep:
+            t.record_stream(ds)
+        rt = self._fc_rt
+        race = bool(getattr(rt, "race_path", ""))
+        with torch.cuda.stream(ds):
+            s3_beacons.beacon("draft.start")
+            if race:
+                rt.race_drafter(4, (
+                    target_hidden_states,
+                    target_token_ids.sum() + target_positions.sum() + next_token_ids.sum(),
+                    cam.seq_lens.sum() + cam.slot_mapping.sum(),
+                    cam.block_table_tensor,
+                ))
+            # S3-loop: decode-only steps replay the whole proposal loop
+            draft_token_ids = self.drafter.propose_loop_graph(
+                num_speculative_tokens=scheduler_output.num_spec_tokens_to_schedule,
+                target_token_ids=target_token_ids,
+                target_positions=target_positions,
+                target_hidden_states=target_hidden_states,
+                next_token_ids=next_token_ids,
+                common_attn_metadata=cam,
+                sampling_metadata=sampling_metadata,
+                mm_embed_inputs=mm_embed_inputs,
+            )
+            if draft_token_ids is None:
+                draft_token_ids = self.drafter.propose(
+                    num_speculative_tokens=scheduler_output.num_spec_tokens_to_schedule,
+                    target_token_ids=target_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    next_token_ids=next_token_ids,
+                    token_indices_to_sample=None,
+                    sampling_metadata=sampling_metadata,
+                    common_attn_metadata=cam,
+                    mm_embed_inputs=mm_embed_inputs,
+                    num_rejected_tokens_gpu=None,
+                    slot_mappings=slot_mappings,
+                )
+            if race:
+                fc_hidden = self.drafter._fc_hidden_out
+                rt.race_drafter(8, (fc_hidden if fc_hidden is not None else draft_token_ids,
+                                    draft_token_ids))
+            s3_beacons.beacon("draft.end")
+        return draft_token_ids
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._mtp_draft_only:
@@ -5222,6 +5438,8 @@ class GPUModelRunner(
         if torch.is_tensor(self._draft_token_ids):
             assert isinstance(self._draft_token_ids, torch.Tensor)
             self.prev_num_spec_tokens = self._draft_token_ids.shape[1]
+        if self._mtp_skip_draft_d2h:
+            return
         # Check if we need to copy draft tokens to CPU. In async scheduling,
         # we only copy when needed for structured output, penalties or bad_words.
         if self.use_async_scheduling and not (
@@ -7189,6 +7407,16 @@ class GPUModelRunner(
             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
         # Disable cudagraph capturing globally, so any unexpected cudagraph
+        if self._mtp_side_draft and isinstance(self.drafter, EagleProposer):
+            # 5e S3-loop (VLLM_MTP_DRAFTER_LOOP_GRAPH): whole proposal loop per
+            # decode batch size, on the drafter's own stream
+            gid = self.drafter.kv_cache_gid
+            self.drafter.capture_loop_graphs(
+                self.speculative_config.num_speculative_tokens,
+                self.scheduler_config.max_num_seqs,
+                self.input_batch.block_table[gid].get_device_tensor(1).shape[1],
+            )
+
         # capturing will be detected and raise an error after here.
         # Note: We don't put it into graph_capture context manager because
         # we may do lazy capturing in future that still allows capturing
@@ -8118,10 +8346,19 @@ class GPUModelRunner(
         # forward loop, this has caused perf issue for a disagg
         # setup.
         pinned = self.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[0]]
-        pinned.copy_(sampled_token_ids, non_blocking=True)
-        self.transfer_event.record()
+        if self._early_d2h_src is not sampled_token_ids:
+            pinned.copy_(sampled_token_ids, non_blocking=True)
+            self.transfer_event.record()
+        self._early_d2h_src = None
         self.transfer_event.synchronize()
         return pinned.tolist()
+
+    def _start_to_list(self, sampled_token_ids: torch.Tensor) -> None:
+        """`_to_list`'s D2H + event, issued early (Phase 5d O12)."""
+        pinned = self.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[0]]
+        pinned.copy_(sampled_token_ids, non_blocking=True)
+        self.transfer_event.record()
+        self._early_d2h_src = sampled_token_ids
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
         """

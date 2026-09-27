@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import inspect
 import os
 from itertools import accumulate
@@ -26,6 +27,21 @@ _GiB = 1024**3
 
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
+# agents_horizon_opt_MTP 5e S3: work issued inside `side_workspace()` (the
+# draft-only drafter on its own stream, including its CUDA graph capture)
+# gets a separate buffer; sharing one with the concurrently running target
+# would let the two streams overwrite each other's MoE scratch space.
+_side_active = False
+
+
+@contextlib.contextmanager
+def side_workspace(on: bool = True):
+    global _side_active
+    prev, _side_active = _side_active, on
+    try:
+        yield
+    finally:
+        _side_active = prev
 
 
 class WorkspaceManager:
@@ -39,9 +55,10 @@ class WorkspaceManager:
         self._device = device
         # Cache num ubatches at init based on configuration (default to 1)
         self._num_ubatches = num_ubatches if num_ubatches is not None else 1
+        # the last slot is the S3 side-stream workspace
         self._current_workspaces: list[torch.Tensor | None] = [
             None
-        ] * self._num_ubatches
+        ] * (self._num_ubatches + 1)
         self._locked: bool = False
 
     @staticmethod
@@ -125,7 +142,7 @@ class WorkspaceManager:
         Returns:
             The current workspace tensor.
         """
-        ubatch_id = dbo_current_ubatch_id()
+        ubatch_id = self._num_ubatches if _side_active else dbo_current_ubatch_id()
         current_workspace = self._current_workspaces[ubatch_id]
         current_size = self._workspace_size_bytes(current_workspace)
 

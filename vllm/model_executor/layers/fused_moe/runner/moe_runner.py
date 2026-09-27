@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
@@ -47,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
 )
+from vllm.model_executor.offloader import s3_beacons
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -56,6 +58,22 @@ from vllm.utils.torch_utils import (
 )
 
 logger = init_logger(__name__)
+
+# agents_horizon_opt_MTP Phase 6 B0: `moe: *` NVTX ranges (profiling only).
+_NVTX = os.environ.get("VLLM_NVTX_SCOPES_FOR_PROFILING", "0") == "1"
+# Phase 6 B5: route through `moe_forward(_shared)_out` so piecewise CUDA
+# graphs can split at the MoE op (see `_moe_forward_out`).
+_TARGET_GRAPHS = os.environ.get("VLLM_EC_TARGET_GRAPHS", "0") == "1"
+# Phase 6 B5b: CUDA graph per (layer, token count) of the routed + shared
+# expert compute that runs after the expert cache's host decisions.
+_MOE_GRAPHS = os.environ.get("VLLM_EC_MOE_GRAPHS", "0") == "1"
+_MOE_GRAPHS_MAX_TOKENS = int(os.environ.get("VLLM_EC_MOE_GRAPHS_MAX_TOKENS", "8"))
+
+
+class _ExpertGraph:
+    """Static inputs/outputs of one captured expert-compute graph."""
+
+    __slots__ = ("graph", "x", "tw", "ti", "sin", "fused", "shared")
 
 
 def register_layer_for_moe_forward_op(
@@ -210,6 +228,88 @@ direct_register_custom_op(
 )
 
 
+# agents_horizon_opt_MTP Phase 6 B5: the same ops writing into caller-owned
+# outputs. As piecewise-graph splitting ops (like attention's `output`), the
+# buffers are allocated inside the preceding captured piece, so the next piece
+# reads a stable address; a freshly returned eager tensor would not be.
+def _moe_forward_out(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+    fused_out: torch.Tensor,
+) -> None:
+    fused_out.copy_(
+        _moe_forward(
+            hidden_states, router_logits, shared_experts_input, input_ids,
+            layer_name, hidden_dim_unpadded,
+        )
+    )
+
+
+def _moe_forward_out_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+    fused_out: torch.Tensor,
+) -> None:
+    return None
+
+
+def _moe_forward_shared_out(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+    shared_out: torch.Tensor,
+    fused_out: torch.Tensor,
+) -> None:
+    shared, fused = _moe_forward_shared(
+        hidden_states, router_logits, shared_experts_input, input_ids,
+        layer_name, hidden_dim_unpadded,
+    )
+    shared_out.copy_(shared)
+    fused_out.copy_(fused)
+
+
+def _moe_forward_shared_out_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+    shared_out: torch.Tensor,
+    fused_out: torch.Tensor,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="moe_forward_out",
+    op_func=_moe_forward_out,
+    mutates_args=["hidden_states", "fused_out"],
+    fake_impl=_moe_forward_out_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+direct_register_custom_op(
+    op_name="moe_forward_shared_out",
+    op_func=_moe_forward_shared_out,
+    mutates_args=["shared_out", "fused_out"],
+    fake_impl=_moe_forward_shared_out_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 def _unpack(
     result: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
@@ -289,6 +389,11 @@ class MoERunner(MoERunnerInterface):
         self.layer_name = layer_name
 
         self._forward_entry = self._select_forward()
+        # Phase 6 B5: off until an offloader that drives this layer from the
+        # host enables it (`enable_out_ops`); other MoE layers (e.g. a resident
+        # MTP drafter's) keep the original op inside their CUDA graphs.
+        self._use_out_ops = False
+        self._expert_graphs: dict[int, _ExpertGraph] = {}
 
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
@@ -558,9 +663,15 @@ class MoERunner(MoERunnerInterface):
         via the router, and the actual fused MoE computation. Returns
         (shared_expert_output, fused_expert_output).
         """
-        self._maybe_apply_shared_experts(
-            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        if s3_beacons.ENABLED:
+            s3_beacons.beacon(f"moe_in:{self.routed_experts.layer_name}")
+        use_graph = _MOE_GRAPHS and self._expert_graph_eligible(
+            hidden_states, shared_experts_input
         )
+        if not use_graph:
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+            )
 
         if self.routed_experts.quant_method.is_monolithic:
             # Monolithic kernels: pass router_logits to routed_experts
@@ -571,12 +682,16 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             # Modular kernels: select experts first, then call routed_experts
+            if _NVTX:
+                torch.cuda.nvtx.range_push("moe: select")
             topk_weights, topk_ids = self.router.select_experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
                 input_ids=input_ids,
             )
+            if _NVTX:
+                torch.cuda.nvtx.range_pop()
 
             # Let the active offloader tile the expert compute into residency
             # "waves": it manages which experts are GPU-resident before each
@@ -592,16 +707,32 @@ class MoERunner(MoERunnerInterface):
                     self.routed_experts, topk_ids, hidden_states, router_logits
                 )
             ):
-                wave_out = self.routed_experts.forward_modular(
-                    x=hidden_states,
-                    topk_weights=topk_weights,
-                    topk_ids=topk_ids,
-                    shared_experts=self._shared_experts if wave_idx == 0 else None,
-                    shared_experts_input=(
-                        shared_experts_input if wave_idx == 0 else None
-                    ),
-                )
+                if _NVTX:
+                    torch.cuda.nvtx.range_push("moe: fused")
+                if use_graph:
+                    assert wave_idx == 0
+                    wave_out, graph_shared = self._replay_expert_graph(
+                        hidden_states, topk_weights, topk_ids, shared_experts_input
+                    )
+                else:
+                    wave_out = self.routed_experts.forward_modular(
+                        x=hidden_states,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        shared_experts=(
+                            self._shared_experts if wave_idx == 0 else None
+                        ),
+                        shared_experts_input=(
+                            shared_experts_input if wave_idx == 0 else None
+                        ),
+                    )
                 fused_out = wave_out if fused_out is None else fused_out.add_(wave_out)
+                if _NVTX:
+                    torch.cuda.nvtx.range_pop()
+            if s3_beacons.ENABLED:
+                s3_beacons.beacon(f"moe:{self.routed_experts.layer_name}")
+            if use_graph:
+                return graph_shared, fused_out
 
         self._maybe_apply_shared_experts(
             shared_experts_input,
@@ -612,6 +743,88 @@ class MoERunner(MoERunnerInterface):
             self._shared_experts.output if self._shared_experts is not None else None,
             fused_out,
         )
+
+    def enable_out_ops(self) -> None:
+        """Phase 6 B5 / 5e: split target piecewise graphs at this layer's MoE
+        (`vllm::moe_forward_out`), for layers the expert cache offloads."""
+        self._use_out_ops = _TARGET_GRAPHS and not (
+            current_platform.is_tpu() or current_platform.is_cpu()
+        )
+
+    def _expert_graph_eligible(
+        self,
+        hidden_states: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+    ) -> bool:
+        """B5b applies to decode-sized modular steps under the expert cache's
+        fixed single wave (weights = the persistent pool, `_expert_map` = a
+        persistent buffer updated on the stream before the replay). Shared
+        experts then run in the graph on the main stream (same kernels, no
+        aux-stream overlap); MK-internal shared overlap falls back."""
+        if (
+            self.routed_experts.quant_method.is_monolithic
+            or not hidden_states.is_cuda
+            or hidden_states.shape[0] > _MOE_GRAPHS_MAX_TOKENS
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        offloader = get_offloader()
+        if getattr(offloader, "waves", None) != 1 or getattr(
+            offloader, "_cache", None
+        ) is None:
+            return False
+        if self._shared_experts is not None:
+            if shared_experts_input is None:
+                return False
+            order = self._shared_experts._determine_shared_experts_order(
+                shared_experts_input
+            )
+            if order == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED:
+                return False
+        return True
+
+    def _run_experts(self, g: _ExpertGraph):
+        fused = self.routed_experts.forward_modular(
+            x=g.x, topk_weights=g.tw, topk_ids=g.ti
+        )
+        shared = self._shared_experts._layer(g.sin) if g.sin is not None else None
+        return fused, shared
+
+    def _replay_expert_graph(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        n = hidden_states.shape[0]
+        g = self._expert_graphs.get(n)
+        if g is None:
+            g = _ExpertGraph()
+            g.x, g.tw, g.ti = (
+                hidden_states.clone(), topk_weights.clone(), topk_ids.clone()
+            )
+            g.sin = (
+                shared_experts_input.clone()
+                if self._shared_experts is not None
+                else None
+            )
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                self._run_experts(g)  # lazy init (autotune, workspaces) off-capture
+            torch.cuda.current_stream().wait_stream(side)
+            g.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g.graph, capture_error_mode="thread_local"):
+                g.fused, g.shared = self._run_experts(g)
+            self._expert_graphs[n] = g
+        g.x.copy_(hidden_states)
+        g.tw.copy_(topk_weights)
+        g.ti.copy_(topk_ids)
+        if g.sin is not None:
+            g.sin.copy_(shared_experts_input)
+        g.graph.replay()
+        return g.fused, g.shared
 
     def _sequence_parallel_context(self):
         """Return a context manager for sequence-parallel token
@@ -700,16 +913,44 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
+        hidden_dim_unpadded = (
             self.moe_config.hidden_dim_unpadded
             if self._quant_method.has_unpadded_output
-            else 0,
+            else 0
         )
+        if self._use_out_ops:
+            fused_out = (
+                hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
+                if hidden_dim_unpadded > 0
+                else torch.empty_like(hidden_states)
+            )
+            if self._shared_experts is None:
+                torch.ops.vllm.moe_forward_out(
+                    hidden_states, router_logits, shared_experts_input, input_ids,
+                    self._encode_layer_name(), hidden_dim_unpadded, fused_out,
+                )
+                result = fused_out
+            else:
+                shared_out = torch.empty_like(
+                    shared_experts_input
+                    if shared_experts_input is not None
+                    else hidden_states
+                )
+                torch.ops.vllm.moe_forward_shared_out(
+                    hidden_states, router_logits, shared_experts_input, input_ids,
+                    self._encode_layer_name(), hidden_dim_unpadded,
+                    shared_out, fused_out,
+                )
+                result = (shared_out, fused_out)
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                hidden_dim_unpadded,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually

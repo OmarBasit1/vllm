@@ -12,6 +12,7 @@ from vllm import envs, ir
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.batch_invariant import rms_norm_batch_invariant
+from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
@@ -283,6 +284,16 @@ class RMSNormGated(CustomOp):
     def forward_cuda(
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if torch.compiler.is_compiling():
+            # agents_horizon_opt_MTP Phase 6 B5: Dynamo cannot trace FLA's
+            # launcher (`torch.accelerator.device_index`); an opaque op runs
+            # the same Triton kernel (only reached with custom ops enabled
+            # under compilation, i.e. the eager compile backend).
+            return torch.ops.vllm.rmsnorm_gated_fla(
+                x, self.weight, self.bias, z, self.eps,
+                self.group_size if self.group_size is not None else -1,
+                self.norm_before_gate, self.activation,
+            )
         from vllm.model_executor.layers.fla.ops.layernorm_guard import rmsnorm_fn
 
         return rmsnorm_fn(
@@ -318,3 +329,43 @@ class LayerNorm(nn.Module):
         return F.layer_norm(
             x.float(), (self.dim,), self.weight, self.bias, self.eps
         ).type_as(x)
+
+
+def _rmsnorm_gated_fla(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    z: torch.Tensor | None,
+    eps: float,
+    group_size: int,
+    norm_before_gate: bool,
+    activation: str,
+) -> torch.Tensor:
+    from vllm.model_executor.layers.fla.ops.layernorm_guard import rmsnorm_fn
+
+    return rmsnorm_fn(
+        x, weight, bias, z=z, eps=eps,
+        group_size=group_size if group_size > 0 else None,
+        norm_before_gate=norm_before_gate, activation=activation,
+    )
+
+
+def _rmsnorm_gated_fla_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    z: torch.Tensor | None,
+    eps: float,
+    group_size: int,
+    norm_before_gate: bool,
+    activation: str,
+) -> torch.Tensor:
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op(
+    op_name="rmsnorm_gated_fla",
+    op_func=_rmsnorm_gated_fla,
+    mutates_args=[],
+    fake_impl=_rmsnorm_gated_fla_fake,
+)

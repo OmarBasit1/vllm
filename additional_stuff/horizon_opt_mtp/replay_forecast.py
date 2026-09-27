@@ -21,6 +21,11 @@ mask contents, keeping every install/rebuild position:
              clipped at request end
   empty      all-zero masks (`horizon_opt` then orders as LRU)
 
+`install_delay` (Phase 5e X1) applies every install/rebuild N layer-steps
+after its live position (order kept; T0 unchanged; the previous block stays
+in force meanwhile): the hit cost of a forecast that lands mid-iteration,
+as with a drafter running beside the next step (PLAN 5e S3).
+
     python replay_forecast.py TRACE.jsonl --masks TRACE.jsonl.fc_masks \\
         --capacity 3072 --modes predicted truth empty --h-use 7
 """
@@ -28,6 +33,7 @@ mask contents, keeping every install/rebuild position:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import sys
 from collections.abc import Iterable
@@ -149,6 +155,7 @@ def replay_log(
     routes: dict[tuple[str, int], np.ndarray] | None = None,
     check_ticks: bool = True,
     replay: EngineReplay | None = None,
+    install_delay: int = 0,
 ) -> dict:
     """Replay `records`; pass `replay` to inspect it afterwards (tests)."""
     er = replay or EngineReplay(capacity, num_layers, num_experts, create_eviction(decode_policy),
@@ -177,9 +184,25 @@ def replay_log(
             m |= per_req[key]
         return m
 
+    delayed: deque[dict] = deque()
+
+    def apply(rec: dict) -> None:
+        nonlocal kept, t0, src
+        typ = rec["type"]
+        if typ == "fc_install":
+                kept = [list(c) for c in rec["kept"]]
+                t0 = rec["t0"]
+                src = publish[rec["seq"]]["src_iter"] if rec["seq"] in publish else rec.get("src_iter", 0)
+        else:
+            gone = {tuple(c) for c in rec["removed"]}
+            kept = [c for c in kept if tuple(c) not in gone]
+        er.install(block_mask(kept, rec), t0)
+
     for rec in records:
         typ = rec["type"]
         if typ == "step":
+            while delayed and delayed[0]["tick"] + install_delay <= er.tick:
+                apply(delayed.popleft())
             er.step(rec["layer_idx"], rec["needed"], rec["bucket"])
         elif typ == "fc_publish":
             publish[rec["seq"]] = rec
@@ -188,17 +211,13 @@ def replay_log(
                 tick_mismatch += 1
                 if check_ticks:
                     raise AssertionError(f"{typ} seq {rec['seq']} at live tick {rec['tick']}, replay {er.tick}")
-            if typ == "fc_install":
-                kept = [list(c) for c in rec["kept"]]
-                t0 = rec["t0"]
-                src = publish[rec["seq"]]["src_iter"] if rec["seq"] in publish else rec.get("src_iter", 0)
+            if install_delay:
+                delayed.append(rec)
             else:
-                gone = {tuple(c) for c in rec["removed"]}
-                kept = [c for c in kept if tuple(c) not in gone]
-            er.install(block_mask(kept, rec), t0)
+                apply(rec)
     out = er.summary()
     out.update(mode=mode, tick_mismatch=tick_mismatch, decode_policy=decode_policy,
-               prefill_policy=prefill_policy, capacity=capacity)
+               prefill_policy=prefill_policy, capacity=capacity, install_delay=install_delay)
     return out
 
 
@@ -211,14 +230,17 @@ def main() -> None:
     ap.add_argument("--prefill-policy", default="mru")
     ap.add_argument("--modes", nargs="+", default=["predicted", "truth", "empty"])
     ap.add_argument("--h-use", type=int, default=None)
+    ap.add_argument("--install-delay-layers", type=int, nargs="+", default=[0],
+                    help="Phase 5e X1: apply installs N layer-steps late (one replay per N)")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     records = list(read_trace(a.trace))
     masks = mf.load_mask_sidecar(a.masks or f"{a.trace}.fc_masks")
     routes = truth_routes(records)
     res = [replay_log(records, masks, a.capacity, decode_policy=a.decode_policy,
-                      prefill_policy=a.prefill_policy, mode=m, h_use=a.h_use, routes=routes)
-           for m in a.modes]
+                      prefill_policy=a.prefill_policy, mode=m, h_use=a.h_use, routes=routes,
+                      install_delay=n)
+           for m in a.modes for n in (a.install_delay_layers if m != "empty" else [0])]
     txt = json.dumps(res, indent=2)
     print(txt)
     if a.out:
