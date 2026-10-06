@@ -1,0 +1,159 @@
+{
+  "name": "H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx-plus-draftids-plus-prior__joint-transformer-d1024x4-h8-allmask-dec-grouped8x256",
+  "H": 8,
+  "tokens": [
+    "bonus",
+    "draft_1",
+    "draft_2",
+    "draft_3",
+    "draft_4",
+    "draft_5",
+    "draft_6",
+    "draft_7",
+    "draft_8"
+  ],
+  "task": "per-token top-8 expert-routing prediction for the 9 tokens of the next K=8 spec-decode chunk ['bonus', 'draft_1', 'draft_2', 'draft_3', 'draft_4', 'draft_5', 'draft_6', 'draft_7', 'draft_8'] (per token: multi-label over 40 layers x 256 experts), issued as ONE joint forward pass over the whole chunk",
+  "ground_truth": "every one of the 1+H rows the target model really executed, accepted or not -- a rejected draft's routing is real, trace-verified routing, it was executed before being rejected",
+  "inputs": {
+    "drafter_hidden": "float (B, 8, 2048): row t-1 = MTP drafter hidden state that produced draft_t (step t's input_hidden; for row 0 taken from step 0's output_hidden, use index num_accepted, NOT the last row). Raw; z-scored inside the model",
+    "ctx_prob_ids": "int (B, 40, 32): expert ids of the target model's top-32 router probabilities for the LAST ACCEPTED real token (prob_ids; ranks 0..7 are its real top-8)",
+    "ctx_probs": "float (B, 40, 32): the matching probabilities",
+    "draft_token_ids": "int (B, 8): the drafter's proposed token ids for this chunk"
+  },
+  "output": "logits (B, 9, 40, 256); axis 1 = ['bonus', 'draft_1', 'draft_2', 'draft_3', 'draft_4', 'draft_5', 'draft_6', 'draft_7', 'draft_8']. sigmoid -> per-expert probability (uncalibrated). topk per token/layer = predicted routing",
+  "arch": {
+    "type": "joint transformer over [ctx, bonus, d_1..d_H]",
+    "d_model": 1024,
+    "n_layers": 4,
+    "n_heads": 8,
+    "mask": "all",
+    "ctx": "top32",
+    "n_ctx": 1,
+    "bonus_slot": "ctx",
+    "ablate_input": "none",
+    "drop_draft_embed": true,
+    "decoder": "grouped",
+    "dec_hidden": 256,
+    "dec_groups": 8,
+    "head": "dense",
+    "loss": "bce",
+    "embed_init": "dropped",
+    "features": [
+      "draft_ids",
+      "prior",
+      "soft_w",
+      "top32"
+    ],
+    "n_params": 88693760,
+    "n_params_trainable": 88693760
+  },
+  "train_config": {
+    "hidden": 4096,
+    "depth": 3,
+    "dropout": 0.1,
+    "lr": 0.0003,
+    "batch_size": 512,
+    "weight_decay": 0.0,
+    "max_epochs": 80,
+    "patience": 3,
+    "best_epoch": 41,
+    "n_epochs_run": 44
+  },
+  "seed": 0,
+  "variant": "base+prior+draft_ids+soft_w",
+  "val_ap_mean_over_tokens": 0.7715168701663682,
+  "test_ap_per_token": {
+    "bonus": 0.8199902107335841,
+    "draft_1": 0.8011058580562949,
+    "draft_2": 0.78898491952836,
+    "draft_3": 0.7738820404876089,
+    "draft_4": 0.7556856992468605,
+    "draft_5": 0.7399153442820205,
+    "draft_6": 0.7207681434905797,
+    "draft_7": 0.7006600410933423,
+    "draft_8": 0.6621104053520399
+  },
+  "test_ap_mean_over_tokens": 0.7514558513634102,
+  "test_hit_rate_at_8_per_token": {
+    "bonus": 0.7303,
+    "draft_1": 0.7132,
+    "draft_2": 0.702,
+    "draft_3": 0.6887,
+    "draft_4": 0.673,
+    "draft_5": 0.6595,
+    "draft_6": 0.6438,
+    "draft_7": 0.6277,
+    "draft_8": 0.5971
+  },
+  "test_coverage_per_token": {
+    "bonus": {
+      "coverage_at_8_mean": 0.7303,
+      "coverage_at_16_mean": 0.8907,
+      "coverage_at_24_mean": 0.9363,
+      "coverage_at_32_mean": 0.9576
+    },
+    "draft_1": {
+      "coverage_at_8_mean": 0.7132,
+      "coverage_at_16_mean": 0.8752,
+      "coverage_at_24_mean": 0.925,
+      "coverage_at_32_mean": 0.9492
+    },
+    "draft_2": {
+      "coverage_at_8_mean": 0.702,
+      "coverage_at_16_mean": 0.8631,
+      "coverage_at_24_mean": 0.9152,
+      "coverage_at_32_mean": 0.9414
+    },
+    "draft_3": {
+      "coverage_at_8_mean": 0.6887,
+      "coverage_at_16_mean": 0.8498,
+      "coverage_at_24_mean": 0.9045,
+      "coverage_at_32_mean": 0.933
+    },
+    "draft_4": {
+      "coverage_at_8_mean": 0.673,
+      "coverage_at_16_mean": 0.8346,
+      "coverage_at_24_mean": 0.8923,
+      "coverage_at_32_mean": 0.9233
+    },
+    "draft_5": {
+      "coverage_at_8_mean": 0.6595,
+      "coverage_at_16_mean": 0.8214,
+      "coverage_at_24_mean": 0.8813,
+      "coverage_at_32_mean": 0.9142
+    },
+    "draft_6": {
+      "coverage_at_8_mean": 0.6438,
+      "coverage_at_16_mean": 0.8068,
+      "coverage_at_24_mean": 0.8697,
+      "coverage_at_32_mean": 0.9053
+    },
+    "draft_7": {
+      "coverage_at_8_mean": 0.6277,
+      "coverage_at_16_mean": 0.7909,
+      "coverage_at_24_mean": 0.857,
+      "coverage_at_32_mean": 0.8949
+    },
+    "draft_8": {
+      "coverage_at_8_mean": 0.5971,
+      "coverage_at_16_mean": 0.7602,
+      "coverage_at_24_mean": 0.8296,
+      "coverage_at_32_mean": 0.8709
+    }
+  },
+  "prior_lookup_hit_frac": 0.9218,
+  "data": {
+    "corpus": "Stage 9 traces (Qwen3.5-35B-A3B, K=8 MTP, bs=1; codegen/sharegpt/wildchat)",
+    "cache": "/export3/obasit/ClusterMoE/mtp_pred/horizon_cache_s9",
+    "split": "request-grouped 70/15/15, seed 0",
+    "train": 1348646,
+    "val": 285873,
+    "test": 290483,
+    "test_sets": {
+      "horizon_cache_s9": 107878,
+      "horizon_cache_s10": 182605,
+      "all": 290483
+    },
+    "n_samples": 1925002
+  }
+}

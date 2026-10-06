@@ -40,7 +40,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-ENV_BIN = Path("/home/obasit/miniconda3/envs/vllm-moe-expert-cache/bin")
+ENV_BIN = Path(os.environ.get("HOPT_ENV_BIN") or Path(sys.executable).parent)  # bin dir of the vllm-MoE environment
 MODEL = "Qwen/Qwen3.5-35B-A3B"
 PREDICTOR = os.environ.get(
     "HOPT_PREDICTOR",
@@ -53,9 +53,8 @@ PREDICTOR = os.environ.get(
 # a verify arm runs its first K+1 depths with drafter rows K..7 left zero
 PREDICTOR_VERIFY = os.environ.get(
     "HOPT_PREDICTOR_VERIFY",
-    "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/"
-    "H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx"
-    "-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256",
+    str(HERE / "assets/forecasters" / "H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx"
+        "-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256"),  # model.pt: setup/stage_forecaster.sh
 )
 NSYS = "/usr/local/cuda-12.9/bin/nsys"
 PYSPY = "/home/obasit/miniconda3/bin/py-spy"
@@ -150,7 +149,8 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(INHERITED_FEATURE_PREFIXES)}
     env["PYTHONPATH"] = f"{HERE.parent / 'road_to_opt'}:{ROOT}:{env.get('PYTHONPATH', '')}"
     env["VLLM_ENGINE_READY_TIMEOUT_S"] = env.get("VLLM_ENGINE_READY_TIMEOUT_S", "1800")
-    env.setdefault("HF_HOME", "/export3/obasit/hf_home")  # the Qwen3.5 weights live here
+    if os.path.isdir("/export3/obasit/hf_home"):  # this machine; elsewhere set HF_HOME to the cache that holds Qwen3.5-35B-A3B
+        env.setdefault("HF_HOME", "/export3/obasit/hf_home")
     env.setdefault("HF_HUB_OFFLINE", "1")
     env["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     env["VLLM_EXPERT_CACHE_BASIC_STATS_JSON"] = str(out / "basic_stats.json")
