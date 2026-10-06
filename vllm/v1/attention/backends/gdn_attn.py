@@ -190,10 +190,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if (
             not self.use_spec_decode
             or num_decode_draft_tokens_cpu is None
-            or num_decode_draft_tokens_cpu[num_decode_draft_tokens_cpu >= 0]
-            .sum()
-            .item()
-            == 0
+            # a request marked 0 (all drafts gated off after a verify step)
+            # still needs the spec path's accepted-token state slot
+            or not bool((num_decode_draft_tokens_cpu >= 0).any())
         ):
             spec_sequence_masks = None
             num_spec_decodes = 0

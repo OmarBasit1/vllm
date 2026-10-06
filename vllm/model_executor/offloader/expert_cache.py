@@ -1149,6 +1149,163 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         return np.fmax(self._q1[kid], unpred)
 
 
+def fc_prefetch_candidates(
+    q1: np.ndarray,
+    now_tick: int,
+    resident: np.ndarray,
+    limit: int,
+    max_tick: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """agents_horizon_opt_MTP 7G: key ids (`layer * E + gid`) the in-force
+    forecast expects after `now_tick` (every drafted step's layers, up to
+    `max_tick` if given), not `resident` (bool per key id), nearest tick
+    first (ties: lower key id), at most `limit`; returns (key ids, ticks).
+    `q1` is `HorizonOPTEviction._q1` (`_OFF - next predicted tick`, NaN if
+    none)."""
+    t = HorizonOPTEviction._OFF - q1
+    ok = t > now_tick  # NaN: unpredicted
+    if max_tick is not None:
+        ok &= t <= max_tick
+    ok &= ~resident
+    kid = np.flatnonzero(ok)
+    tk = t[kid]
+    order = tk * 16384.0 + kid  # exact in float64; 2**14 > any key id
+    if len(kid) > limit:
+        part = np.argpartition(order, limit - 1)[:limit]
+        kid, tk, order = kid[part], tk[part], order[part]
+    o = np.argsort(order, kind="stable")
+    return kid[o], tk[o].astype(np.int64)
+
+
+def fc_prefetch_victim_floor(
+    ticks: np.ndarray, now_tick: int, cur_layer: int, num_layers: int
+) -> np.ndarray:
+    """7G victim rule: a prefetch for a key used in (relative) iteration `s`
+    may evict a predicted expert only if that expert's next predicted tick
+    falls in iteration `s + 1` or later; returns that first allowed tick per
+    target tick. Iteration 0 is the current one (its layer 0 ran at tick
+    `now_tick - cur_layer`)."""
+    base = now_tick - cur_layer
+    return base + ((ticks - base) // num_layers + 1) * num_layers
+
+
+class _FcPrefetchState:
+    """agents_horizon_opt_MTP 7G: prefetch budget per decode layer-step.
+
+    Prefetches issued at layer l run on the copy stream behind l's demand
+    copies and must finish before layer l+1's demand copies arrive (one copy
+    stream, FIFO, no preemption). The host meets every layer at its routing
+    readback, so the copy engine's idle window after layer l is measured as
+    (entry of l+1 - entry of l) - l's demand copies; EMA per layer index,
+    decode-to-decode transitions only (layer L-1 -> 0 spans the step's tail:
+    sampling, drafter, scheduler). Budget = `s * window / ms_per_expert`.
+    AIMD guard: a prefetch batch still in flight at the next layer's entry
+    means the estimate overshot -> `s *= 0.8` (floor 0.2) and no prefetch at
+    that layer; every clean layer-step `s += 0.01` up to its start value."""
+
+    EMA_ALPHA = 0.1
+    WARM = 3
+
+    def __init__(
+        self,
+        num_layers: int,
+        ms_per_expert: float,
+        safety: float = 0.95,
+        ahead: int = 0,
+        next_min_ratio: float = 0.0,
+    ) -> None:
+        self.num_layers = num_layers
+        self.ms_per_expert = ms_per_expert
+        self.ms_per_expert_startup = ms_per_expert
+        self.s_max = safety
+        self.s = safety
+        self.ahead = ahead
+        self.next_min_ratio = next_min_ratio
+        self.window = np.full(num_layers, np.nan)
+        self.samples = np.zeros(num_layers, np.int64)
+        self._prev: tuple[int, float, bool] | None = None
+        self._prev_misses = 0
+        self._step_refs = 0
+        self.refs_per_step: float | None = None
+        self.stats: dict[str, float] = defaultdict(float)
+
+    def on_entry(self, idx: int, t_now: float, decode: bool) -> None:
+        """Layer entry (routing known): closes the previous layer's window."""
+        p = self._prev
+        if p is not None and decode and p[2] and idx == (p[0] + 1) % self.num_layers:
+            w = (t_now - p[1]) * 1e3 - self._prev_misses * self.ms_per_expert
+            i = p[0]
+            self.window[i] = w if self.samples[i] == 0 else (
+                self.window[i] + self.EMA_ALPHA * (w - self.window[i])
+            )
+            self.samples[i] += 1
+        self._prev = (idx, t_now, decode)
+        self._prev_misses = 0
+
+    def on_copy_sample(self, n: int, ms: float) -> None:
+        """Measured demand copy batch: `n` experts in `ms` on the copy
+        stream. Replaces the start-up calibration (first sample) and then
+        tracks it (EMA): the calibration times cold first copies (A10: 1.1 vs
+        0.25 ms/expert measured), which zeroes the window when copy-bound."""
+        if n <= 0 or ms <= 0:
+            return
+        per = ms / n
+        k = self.stats["copy_samples"]
+        self.ms_per_expert = per if k == 0 else (
+            self.ms_per_expert + self.EMA_ALPHA * (per - self.ms_per_expert)
+        )
+        self.stats["copy_samples"] = k + 1
+
+    def on_layer(self, idx: int, n_needed: int, n_misses: int) -> None:
+        """Decode layer-step: demand misses (for the window) and the distinct
+        experts per step (for `allow_next`)."""
+        self._prev_misses = n_misses
+        self._step_refs += n_needed
+        if idx == self.num_layers - 1:
+            r = self._step_refs
+            self.refs_per_step = r if self.refs_per_step is None else (
+                self.refs_per_step + self.EMA_ALPHA * (r - self.refs_per_step)
+            )
+            self._step_refs = 0
+        elif idx == 0:
+            self._step_refs = n_needed
+
+    def on_inflight(self, overshot: bool, has_misses: bool) -> bool:
+        """AIMD; returns True if prefetch is allowed at this layer-step."""
+        st = self.stats
+        if overshot:
+            st["inflight_at_entry"] += 1
+            if has_misses:
+                st["demand_blocked"] += 1
+            self.s = max(0.2, self.s * 0.8)
+            return False
+        self.s = min(self.s_max, self.s + 0.01)
+        return True
+
+    def budget(self, idx: int) -> int:
+        if self.samples[idx] < self.WARM or self.ms_per_expert <= 0:
+            return 0
+        w = self.window[idx]
+        return max(0, int(self.s * w / self.ms_per_expert + 1e-6))
+
+    def allow_next(self, capacity: int) -> bool:
+        """Next-iteration targets only while the cache holds >= next_min_ratio
+        steps of demand (7F: below ~0.5 a 2-step look-ahead churns the cache)."""
+        r = self.refs_per_step
+        return r is None or r <= 0 or capacity / r >= self.next_min_ratio
+
+    def summary(self) -> dict:
+        st = dict(self.stats)
+        ok = self.samples > 0
+        st["s"] = self.s
+        st["ms_per_expert"] = self.ms_per_expert
+        st["ms_per_expert_startup"] = self.ms_per_expert_startup
+        st["window_ms_mean"] = float(self.window[ok].mean()) if ok.any() else 0.0
+        st["window_ms_last_layer"] = float(self.window[-1]) if ok[-1] else 0.0
+        st["refs_per_step"] = self.refs_per_step or 0.0
+        return st
+
+
 class HorizonOPTLFUEviction(HorizonOPTEviction):
     """`horizon_opt_lfu`: as `HorizonOPTEviction`, but the unpredicted tier is
     least-frequently-used first, ties least-recently-used (the simulator's
@@ -1610,6 +1767,14 @@ class _GlobalExpertCache:
         self.freq: MutableMapping = _SlotMirrorMap(self, self._slot_freq)
         self.last_used: MutableMapping = _SlotMirrorMap(self, self._slot_last_used)
         self._tick = 0  # monotonic, bumped once per `bump()` call; "now" for LRU/MRU
+        # 7G: forecast-prefetched keys not hit yet; evicting one counts wasted
+        self.fc_prefetch_unused: set[Key] = set()
+        self.fc_prefetch_wasted = 0
+        self.fc_prefetch_copy_ms = 0.0
+        # 7G: the next lean `load()` brackets its copies with timing events
+        # (appended as (n_experts, start, end)) for the live ms/expert
+        self.copy_sample_next = False
+        self.copy_samples: list = []
         self._max_freq = 0.0  # running max, for normalizing freq into [0, 1]
         self._step_pinned: set[Key] = set()  # current step's working set --
         # the ONLY eviction restriction; no separate "always-on" protection tier.
@@ -2161,9 +2326,22 @@ class _GlobalExpertCache:
         bucket: str = "decode",
         source: str = "demand",
         btype: str = "unclassified",
+        spare_until: "dict[Key, int] | None" = None,
+        done_event: "torch.cuda.Event | None" = None,
+        fork_event: "torch.cuda.Event | None" = None,
     ) -> "torch.cuda.Event | None":
         """Make ``keys`` resident, evicting as needed, and return a completion
         event (None on CPU / when nothing to load).
+
+        7G prefetch: ``spare_until`` maps each key to the first predicted tick
+        its victim may have (`fc_prefetch_victim_floor`): unpredicted victims
+        go first, then predicted ones farthest first while they clear the
+        floor of the key (in order) they make room for; ``keys`` is truncated
+        at the first key without a victim, instead of raising; ``done_event`` is recorded instead of
+        the shared lean event (a demand load's caller still waits on that);
+        ``fork_event``, recorded by the caller earlier on the compute stream,
+        orders the copies instead of a fork recorded now (a prefetch issued
+        after the layer's compute launch must not wait for that compute).
 
         Victims are drawn only from non-current-step slots (``_step_pinned``)
         — so a load can never evict an expert the current step needs; every
@@ -2193,6 +2371,27 @@ class _GlobalExpertCache:
         )
         if _NVTX:
             _nvtx_pop()
+        if spare_until is not None:
+            if victims:
+                ids = np.fromiter(
+                    (self._layer_idx_of[k[0]] * self.global_num_experts + k[1]
+                     for k in victims),
+                    np.int64,
+                    len(victims),
+                )
+                nt = self.eviction.next_tick(ids, self._tick)  # type: ignore[attr-defined]
+                o = np.argsort(-nt, kind="stable")  # unpredicted (_FC_NEVER) first
+                keep = 0
+                for j in o.tolist():
+                    i = len(free) + keep
+                    if i >= len(to_load) or nt[j] < spare_until[to_load[i]]:
+                        break
+                    keep += 1
+                self.evictions_by_bucket[bucket] -= len(victims) - keep
+                victims = [victims[j] for j in o[:keep].tolist()]
+            to_load = to_load[: len(free) + len(victims)]
+            if not to_load:
+                return None
         if len(free) + len(victims) < len(to_load):
             # Should not happen: pool_experts >= global_num_experts guarantees a
             # single layer fits, and prefetch is budgeted below that. Surface it.
@@ -2204,8 +2403,12 @@ class _GlobalExpertCache:
         if victims:
             cstats.loads_with_eviction += 1
         lean_stats = self._lean_stats
+        fc_unused = self.fc_prefetch_unused
         for vkey in victims:
             vslot = self.key_to_slot.pop(vkey)
+            if fc_unused and vkey in fc_unused:
+                fc_unused.discard(vkey)
+                self.fc_prefetch_wasted += 1
             if lean_stats:
                 self.slot_to_key[vslot] = None
                 self._occupied_slots.discard(vslot)
@@ -2264,21 +2467,38 @@ class _GlobalExpertCache:
             # within this same call; nothing holds a reference to it across
             # calls the way `_transfer_timing_pending` does for the timing
             # events below.
-            if self._fork_event is None:
-                self._fork_event = torch.cuda.Event()
-            fork = self._fork_event
-            torch.cuda.current_stream().record_event(fork)
+            if fork_event is not None:
+                fork = fork_event
+            else:
+                if self._fork_event is None:
+                    self._fork_event = torch.cuda.Event()
+                fork = self._fork_event
+                torch.cuda.current_stream().record_event(fork)
             self._copy_stream.wait_event(fork)
             if self._lean_timing:
                 # B1: consumed by the caller's `wait_event` before the next
                 # `load()`, like `_fork_event`, so one untimed event suffices.
                 if _NVTX:
                     _nvtx_push("ec: copy_submit")
+                sample = self.copy_sample_next
+                if sample:
+                    # fires once the stream is free and the fork is met:
+                    # end - start is these copies alone
+                    self.copy_sample_next = False
+                    t0 = torch.cuda.Event(enable_timing=True)
+                    t0.record(self._copy_stream)
                 with torch.cuda.stream(self._copy_stream):
                     self._copy_into(to_load, free, source, btype, cstats)
+                if sample:
+                    t1 = torch.cuda.Event(enable_timing=True)
+                    t1.record(self._copy_stream)
+                    self.copy_samples.append((len(to_load), t0, t1))
                 if _NVTX:
                     _nvtx_pop()
                 self._notify_admit(stateful, to_load, cur_layer_idx)
+                if done_event is not None:
+                    done_event.record(self._copy_stream)
+                    return done_event
                 if self._load_done_ev is None:
                     self._load_done_ev = torch.cuda.Event()
                 self._load_done_ev.record(self._copy_stream)
@@ -2299,6 +2519,54 @@ class _GlobalExpertCache:
         self._copy_into(to_load, free, source, btype, cstats)
         self._notify_admit(stateful, to_load, cur_layer_idx)
         return None
+
+    def fc_prefetch_load(
+        self,
+        keys: list[Key],
+        victim_floor: list[int],
+        next_victim,
+        fork_event: "torch.cuda.Event",
+        done_event: "torch.cuda.Event",
+    ) -> list[Key]:
+        """7G, lean stats only: admit `keys` (in order) into free slots, then
+        into slots `next_victim(victim_floor[i])` returns (-1 = no victim the
+        rule allows: stop), with `load()`'s lean eviction bookkeeping but no
+        victim scoring. Copies are ordered after `fork_event` and completed by
+        `done_event`. Returns the keys admitted."""
+        free = self._free_slots()
+        fc_unused = self.fc_prefetch_unused
+        cstats = self.btype_cache_stats["unclassified"]
+        slots: list[int] = []
+        for floor in victim_floor:
+            if free:
+                slots.append(free.pop())
+                continue
+            vslot = next_victim(floor)
+            if vslot < 0:
+                break
+            vkey = self.slot_to_key[vslot]
+            del self.key_to_slot[vkey]
+            if vkey in fc_unused:
+                fc_unused.discard(vkey)
+                self.fc_prefetch_wasted += 1
+            self.slot_to_key[vslot] = None
+            self._occupied_slots.discard(vslot)
+            self._occ_mask[vslot] = False
+            self._free_slots_set.add(vslot)
+            cstats.evictions += 1
+            self.evictions_by_bucket["decode"] += 1
+            slots.append(vslot)
+        if not slots:
+            return []
+        loaded = keys[: len(slots)]
+        t_copy = time.perf_counter()
+        self._copy_stream.wait_event(fork_event)
+        with torch.cuda.stream(self._copy_stream):
+            # one `_foreach_copy_` launch (small batches: per-copy Python dominates)
+            self._copy_into(loaded, slots, "prefetch", "unclassified", cstats, foreach=True)
+        done_event.record(self._copy_stream)
+        self.fc_prefetch_copy_ms += 1e3 * (time.perf_counter() - t_copy)
+        return loaded
 
     def _notify_admit(
         self,
@@ -2396,8 +2664,15 @@ class _GlobalExpertCache:
         source: str = "demand",
         btype: str = "unclassified",
         cstats: "_BTypeCacheStats | None" = None,
+        foreach: bool | None = None,
     ) -> None:
-        foreach = self._foreach_copy
+        if foreach is None:
+            foreach = self._foreach_copy
+        elif foreach and not self._dst_views:
+            self._dst_views = [
+                tuple(self.pool[n][slot] for n in self.param_names)
+                for slot in range(self.pool_experts)
+            ]
         dsts: list[torch.Tensor] = []
         srcs: list[torch.Tensor] = []
         for (layer, gid), slot in zip(keys, free):
@@ -2815,6 +3090,19 @@ class ExpertCacheOffloader(BaseOffloader):
         # force-waited on and not silently dropped either; see
         # `_wait_for_pending_prefetch`.
         self._pending_prefetch: deque[tuple[torch.cuda.Event, frozenset]] = deque()
+        # 7G forecast-driven prefetch (`VLLM_EC_FC_PREFETCH`, set in
+        # `_resolve_fast_paths`) and its last issued batch's event
+        self._fcp: _FcPrefetchState | None = None
+        self._fcp_last_ev: "torch.cuda.Event | None" = None
+        self._fcp_fork: "torch.cuda.Event | None" = None
+        self._fcp_post = False  # VLLM_EC_FC_PREFETCH_POST: plan after the compute launch
+        # victim queue: oldest unpredicted unpinned residents, rebuilt when
+        # spent or one iteration old
+        self._fcp_vq_tick = 0
+        self._fcp_vq: list[tuple[int, int, float]] = []
+        self._fcp_vq_i = 0
+        self._fcp_done_ring: list = []
+        self._fcp_done_i = 0
 
         # P7.12: free-list of reusable wave-compute timing Events (the
         # highest-volume Event-creation site: up to 2/wave, 2 waves/layer,
@@ -2846,6 +3134,9 @@ class ExpertCacheOffloader(BaseOffloader):
         self._pending_gap_timing: deque[tuple] = deque()
         self._last_step_done_ev: torch.cuda.Event | None = None
         self._last_step_bucket: str | None = None
+        # Phase 7 (verified drafts): the runner's prefill/decode split for
+        # the current step; None = infer it from the attention metadata.
+        self._runner_has_prefill: bool | None = None
         self._gap_resolved_count: dict[str, int] = {"prefill": 0, "decode": 0}
 
         # Last-wave compute EMA: the copy engine is free for prefetch only
@@ -3219,6 +3510,27 @@ class ExpertCacheOffloader(BaseOffloader):
             self._route_cap = int(env("VLLM_EC_ROUTE_PINNED_MAX", "512"))
             self._route_ev = torch.cuda.Event()
         cache.enable_static_map(env("VLLM_EC_STATIC_MAP", "0") == "1")
+        if env("VLLM_EC_FC_PREFETCH", "0") == "1" and cache._cuda:
+            self._fcp = _FcPrefetchState(
+                len(self._layer_order),
+                self._t_per_expert_ms,
+                safety=float(env("VLLM_EC_FC_PREFETCH_SAFETY", "0.95")),
+                # 0: every layer-step the forecast covers
+                ahead=int(env("VLLM_EC_FC_PREFETCH_AHEAD", "0")),
+                next_min_ratio=float(env("VLLM_EC_FC_PREFETCH_NEXT_MIN_RATIO", "0")),
+            )
+            self._fcp_post = env("VLLM_EC_FC_PREFETCH_POST", "0") == "1"
+            if not cache._dst_views:  # prefetch copies use `_foreach_copy_` views
+                cache._dst_views = [
+                    tuple(cache.pool[n][slot] for n in cache.param_names)
+                    for slot in range(cache.pool_experts)
+                ]
+            logger.info(
+                "expert-cache 7G forecast prefetch: %.3f ms/expert, safety %.2f, "
+                "ahead %d (0 = whole forecast), next-iteration min ratio %.2f",
+                self._t_per_expert_ms, self._fcp.s_max, self._fcp.ahead,
+                self._fcp.next_min_ratio,
+            )
         cache.enable_foreach_copy(env("VLLM_EC_FOREACH_COPY", "0") == "1")
         logger.info(
             "expert-cache Phase 6 paths: lean=%s (capable=%s, lean_freq=%s) "
@@ -3341,6 +3653,8 @@ class ExpertCacheOffloader(BaseOffloader):
         field is only populated under decode-context-parallelism and
         otherwise silently stays 0, which reads as "no prefill" and
         misclassified every step as decode."""
+        if self._runner_has_prefill is not None:
+            return "prefill" if self._runner_has_prefill else "decode"
         num_tokens = topk_ids.shape[0]
         md = self._resolve_attn_metadata()
         mql = getattr(md, "max_query_len", None)
@@ -3756,6 +4070,8 @@ class ExpertCacheOffloader(BaseOffloader):
                 match_idx = i
         if match_idx < 0:
             return
+        if self._fcp is not None and not pending[match_idx][0].query():
+            self._fcp.stats["late_layer_steps"] += 1
         torch.cuda.current_stream().wait_event(pending[match_idx][0])
         for _ in range(match_idx + 1):
             pending.popleft()
@@ -3887,6 +4203,9 @@ class ExpertCacheOffloader(BaseOffloader):
         else:
             needed_gpu = torch.unique(topk_ids)
             needed = needed_gpu.tolist()
+        fcp = self._fcp
+        if fcp is not None:
+            fcp.on_entry(cur_idx, time.perf_counter(), bucket == "decode")
         if not lean:
             self._update_working_set_ema(bucket, len(needed))
 
@@ -3981,6 +4300,32 @@ class ExpertCacheOffloader(BaseOffloader):
 
         # Reserve the whole current-iteration working set before any eviction.
         cache.pin_step({(layer, g) for g in needed})
+        fcp_ok = False
+        if fcp is not None and bucket == "decode":
+            t_guard = time.perf_counter()
+            unused = cache.fc_prefetch_unused
+            if unused:
+                for g in hits:
+                    if (layer, g) in unused:
+                        unused.discard((layer, g))
+                        fcp.stats["used"] += 1
+            fcp.on_layer(cur_idx, len(needed), len(misses))
+            samples = cache.copy_samples
+            while samples and samples[0][2].query():
+                n, t0, t1 = samples.pop(0)
+                fcp.on_copy_sample(n, t0.elapsed_time(t1))
+            if (misses and not samples and fcp.stats["decode_layer_steps"] % 32 == 0
+                    and cuda and not torch.cuda.is_current_stream_capturing()):
+                cache.copy_sample_next = True
+            # 7G guard: a prefetch batch still on the copy stream now puts
+            # this layer's demand copies behind it
+            last = self._fcp_last_ev
+            inflight = last is not None and not last.query()
+            if last is not None and not inflight:
+                self._fcp_last_ev = None
+            fcp_ok = fcp.on_inflight(inflight, bool(misses))
+            fcp.stats["guard_ms"] += 1e3 * (time.perf_counter() - t_guard)
+            fcp.stats["decode_layer_steps"] += 1
         if _NVTX:
             _nvtx_pop()
             _nvtx_push("ec: load" if misses else "ec: load0")
@@ -3992,6 +4337,19 @@ class ExpertCacheOffloader(BaseOffloader):
             source="demand",
             btype=btype,
         )
+        fc_fork = None
+        if fcp_ok and cuda and not torch.cuda.is_current_stream_capturing():
+            # 7G: queued behind this layer's demand copies and ordered only
+            # after kernels launched before now (not this layer's compute);
+            # planned here, or after the compute launch with
+            # VLLM_EC_FC_PREFETCH_POST
+            fc_fork = self._fcp_fork
+            if fc_fork is None:
+                fc_fork = self._fcp_fork = torch.cuda.Event()
+            fc_fork.record()
+            if not self._fcp_post:
+                self._fc_prefetch(cur_idx, fcp, fc_fork)
+                fc_fork = None
         nbytes_demand = len(misses) * cache.per_expert_bytes
         self.bytes_streamed += nbytes_demand
         self.btype_prefetch[btype].bytes_demand += nbytes_demand
@@ -4108,6 +4466,8 @@ class ExpertCacheOffloader(BaseOffloader):
         # therefore reached first in stream order -- has long completed; the
         # `Event.synchronize()` inside `predict()` waits only for that event,
         # never for the waves recorded after it.
+        if fc_fork is not None:
+            self._fc_prefetch(cur_idx, fcp, fc_fork)  # this layer's keys still pinned
         if lean:
             # `_issue_prefetch` with no prediction/prefetch: only this counter.
             # No step record: a trace forces detailed stats, which rules out lean.
@@ -4246,6 +4606,166 @@ class ExpertCacheOffloader(BaseOffloader):
                 if r >= 0.5:
                     pstats.sat_ge_half += 1
         return pf_proposed, pf_fetchable, pf_issued, budget
+
+    def _fc_prefetch(
+        self, cur_idx: int, fcp: _FcPrefetchState, fork: "torch.cuda.Event"
+    ) -> None:
+        """7G: prefetch what the in-force forecast expects (every drafted
+        step, or the next `fcp.ahead` layer-steps), nearest first, up to this
+        layer-step's copy budget; victims: unpredicted experts (LRU), then
+        experts predicted for a later iteration than the target's, farthest
+        first, else stop. Own event per batch (compute waits on it only
+        through `_wait_for_pending_prefetch`, for keys it uses)."""
+        cache = self._cache
+        assert cache is not None
+        q1 = getattr(cache.eviction, "_q1", None)
+        if q1 is None:
+            return
+        st = fcp.stats
+        t_host = time.perf_counter()
+        if _NVTX:
+            _nvtx_push("ec: fc_prefetch")
+        try:
+            self._fc_prefetch_issue(cur_idx, fcp, cache, q1, st, fork)
+        finally:
+            if _NVTX:
+                _nvtx_pop()
+            st["host_ms"] += 1e3 * (time.perf_counter() - t_host)
+
+    def _fc_prefetch_issue(self, cur_idx, fcp, cache, q1, st, fork) -> None:
+        budget = fcp.budget(cur_idx)
+        if budget <= 0:
+            st["zero_budget"] += 1
+            return
+        order, E, now = self._layer_order, cache.global_num_experts, cache._tick
+        L = len(order)
+        resident = np.zeros(L * E, dtype=bool)
+        resident[cache._slot_key_id[cache._occ_mask]] = True
+        max_tick = None
+        if not fcp.allow_next(cache.pool_experts):
+            max_tick = now - cur_idx + L - 1  # this iteration's last layer
+        if fcp.ahead > 0:
+            max_tick = min(now + fcp.ahead, max_tick if max_tick is not None else now + fcp.ahead)
+        kid, tk = fc_prefetch_candidates(q1, now, resident, budget, max_tick)
+        st["budget_sum"] += budget
+        st["budget_layer_steps"] += 1
+        st["candidates"] += len(kid)
+        if not len(kid):
+            return
+        keys = [(order[k // E], k % E) for k in kid.tolist()]
+        floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
+        st["ahead_ticks_sum"] += int(tk.sum()) - now * len(tk)
+        t_load = time.perf_counter()
+        ev = self._fcp_next_done_event()
+        if cache._lean_stats and not cache._stateful_policies:
+            if (self._fcp_vq_i >= len(self._fcp_vq)
+                    or cache._tick - self._fcp_vq_tick >= L):
+                self._fcp_build_victims(q1)
+            loaded = cache.fc_prefetch_load(
+                keys, floor, lambda f: self._fcp_next_victim(q1, f), fork, ev
+            )
+        else:
+            got = cache.load(
+                keys, _NO_HORIZON, cur_idx, "decode", source="prefetch",
+                spare_until=dict(zip(keys, floor)), done_event=ev, fork_event=fork,
+            )
+            # non-lean `load()` records its own (timing) event: track that one
+            loaded = [] if got is None else [k for k in keys if k in k2s]
+            ev = got
+        st["load_ms"] += 1e3 * (time.perf_counter() - t_load)
+        if not loaded:
+            st["truncated"] += len(keys)
+            return
+        st["truncated"] += len(keys) - len(loaded)
+        st["issued"] += len(loaded)
+        cache.fc_prefetch_unused.update(loaded)
+        self._pending_prefetch.append((ev, frozenset(loaded)))
+        self._fcp_last_ev = ev
+
+    _FCP_VQ_LEN = 128
+
+    def _fcp_build_victims(self, q1: np.ndarray) -> None:
+        """Prefetch victim queue over unpinned residents: the `_FCP_VQ_LEN`
+        least recently used unpredicted ones, oldest first, then -- only when
+        that covers every unpredicted one -- the `_FCP_VQ_LEN` predicted ones
+        with the farthest next tick, farthest first. `_fcp_next_victim`
+        re-checks each against the live state, so a stale queue is safe."""
+        c = self._cache
+        assert c is not None
+        t_vq = time.perf_counter()
+        n = self._FCP_VQ_LEN
+        slots = np.flatnonzero(c._occ_mask & ~c._pinned_mask)
+        kid = c._slot_key_id[slots]
+        q = q1[kid]
+        un = np.isnan(q)
+        us, uk = slots[un], kid[un]
+        lu = c._slot_last_used[us]
+        if len(lu) > n:
+            part = np.argpartition(lu, n - 1)[:n]
+            us, uk, lu = us[part], uk[part], lu[part]
+        o = np.argsort(lu, kind="stable")
+        nan = float("nan")
+        vq = [(s, k, u, nan) for s, k, u in zip(us[o].tolist(), uk[o].tolist(), lu[o].tolist())]
+        if un.sum() <= n:
+            ps, pk, pq = slots[~un], kid[~un], q[~un]  # smaller q = farther tick
+            if len(pq) > n:
+                part = np.argpartition(pq, n - 1)[:n]
+                ps, pk, pq = ps[part], pk[part], pq[part]
+            o = np.argsort(pq, kind="stable")
+            vq += [(s, k, -1.0, x) for s, k, x in zip(ps[o].tolist(), pk[o].tolist(), pq[o].tolist())]
+        self._fcp_vq = vq
+        self._fcp_vq_i = 0
+        self._fcp_vq_tick = c._tick
+        if self._fcp is not None:
+            self._fcp.stats["victim_queue_builds"] += 1
+            self._fcp.stats["vq_ms"] += 1e3 * (time.perf_counter() - t_vq)
+
+    def _fcp_next_victim(self, q1: np.ndarray, floor: int) -> int:
+        """Next queued slot still holding the same unpinned key, which is
+        unpredicted and unused since the build, or predicted for the same
+        tick >= `floor` (the 7G victim rule); -1 when the next predicted
+        entry is below `floor` (so is every later one: stop) or the queue is
+        spent after one rebuild at this layer-step."""
+        c = self._cache
+        assert c is not None
+        st = self._fcp.stats if self._fcp is not None else defaultdict(float)
+        off = HorizonOPTEviction._OFF
+        while True:
+            vq, i = self._fcp_vq, self._fcp_vq_i
+            while i < len(vq):
+                slot, kid, lu, q = vq[i]
+                if q == q and off - q < floor:
+                    self._fcp_vq_i = i
+                    st["stop_no_victim"] += 1
+                    return -1
+                i += 1
+                if not (c._occ_mask[slot] and not c._pinned_mask[slot]
+                        and c._slot_key_id[slot] == kid):
+                    continue
+                if q != q:  # unpredicted when queued
+                    if c._slot_last_used[slot] == lu and q1[kid] != q1[kid]:
+                        self._fcp_vq_i = i
+                        st["evict_unpredicted"] += 1
+                        return slot
+                elif q1[kid] == q:
+                    self._fcp_vq_i = i
+                    st["evict_predicted"] += 1
+                    return slot
+            self._fcp_vq_i = i
+            if self._fcp_vq_tick == c._tick:
+                st["stop_no_victim"] += 1
+                return -1
+            self._fcp_build_victims(q1)
+
+    def _fcp_next_done_event(self) -> "torch.cuda.Event":
+        """Ring of completion events for prefetch batches (one per layer-step
+        at most; a batch completes within about a layer, far inside the ring)."""
+        ring = self._fcp_done_ring
+        if len(ring) < 256:
+            ring.append(torch.cuda.Event())
+            return ring[-1]
+        self._fcp_done_i = (self._fcp_done_i + 1) % len(ring)
+        return ring[self._fcp_done_i]
 
     def _bucket_metrics(self, bucket: str) -> dict[str, float]:
         s = self.bucket_stats[bucket]
@@ -4499,6 +5019,21 @@ class ExpertCacheOffloader(BaseOffloader):
     def forecast_tick(self) -> int:
         return self._cache._tick if self._cache is not None else 0
 
+    def resident_key_mask(self) -> np.ndarray:
+        """Phase 7B gate: bool per key id (`layer * E + expert`, the forecast
+        key layout) -- True iff the expert is resident in the GPU pool now."""
+        c = self._cache
+        assert c is not None
+        m = np.zeros(len(c._layer_idx_of) * c.global_num_experts, dtype=bool)
+        m[c._slot_key_id[c._occ_mask]] = True
+        return m
+
+    def set_step_has_prefill(self, has_prefill: bool) -> None:
+        """Phase 7: with verified drafts every decode request runs 1 + K
+        rows, so `max_query_len > 1` no longer marks a prefill; the runner
+        sets the real split before each forward."""
+        self._runner_has_prefill = has_prefill
+
     def note_batch(self, num_decode: int, num_prefill: int) -> None:
         """Per-iteration batch composition from the runner (PLAN D10)."""
         if num_prefill == 0:
@@ -4524,6 +5059,13 @@ class ExpertCacheOffloader(BaseOffloader):
             "decode_batch_hist": dict(sorted(self._decode_batch_hist.items())),
             "step_kinds": dict(self._step_kinds),
         }
+        if self._fcp is not None and cache is not None:
+            out["fc_prefetch"] = {
+                **self._fcp.summary(),
+                "wasted": cache.fc_prefetch_wasted,
+                "copy_ms": cache.fc_prefetch_copy_ms,
+                "unused_resident": len(cache.fc_prefetch_unused),
+            }
         ev = cache.eviction if cache is not None else None
         if hasattr(ev, "shadow_calls"):
             out["shadow_calls"] = ev.shadow_calls

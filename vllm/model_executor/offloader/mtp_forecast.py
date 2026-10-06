@@ -287,6 +287,19 @@ def depth_masks(logits: torch.Tensor, top_m: int, h_use: int) -> torch.Tensor:
     return (sel << shifts).sum(1, dtype=torch.int32)
 
 
+def verify_step_masks(masks: np.ndarray, verify_k: int | None) -> np.ndarray:
+    """Verified drafts: depth bits (one per forecast token) -> step bits (one
+    per upcoming verify step). With `verify_k` = k, step j runs depths
+    j(k+1) .. j(k+1)+k (its base token + k drafts, if the chain is accepted);
+    None puts every depth in the next step."""
+    if verify_k is None:
+        return (masks != 0).astype(np.uint16)
+    out = np.zeros_like(masks, dtype=np.uint16)
+    for d in range(MAX_DEPTHS):
+        out |= (((masks >> d) & 1) << (d // (verify_k + 1))).astype(np.uint16)
+    return out
+
+
 def or_masks(masks: np.ndarray, keep: np.ndarray) -> np.ndarray:
     """OR the per-request uint16 masks of the kept contributors."""
     if not keep.any():
@@ -474,6 +487,15 @@ class ForecastManager:
         self.sink = sink
         self.pool = pool
         self.num_layers = num_layers
+        # Phase 7B V1 (verified drafts): the forecast covers the next step's
+        # bonus + K draft rows, which all run in ONE forward, so every depth
+        # bit maps to depth 0 (the next iteration) at install, and a live
+        # contributor may be scheduled with any token count (1 + drafts).
+        self.verify = False
+        # 7B V4: only the first `verify_k` drafts are verified per step, so
+        # depths 0..k (base + verified drafts) are the next step, the next
+        # k+1 depths the step after, ... (None: every depth is the next step)
+        self.verify_k: int | None = None
         self.write_event = write_event
         self.sidecar = sidecar
         self._free_d2h: deque[int] = deque(range(n_d2h))
@@ -587,6 +609,8 @@ class ForecastManager:
         b = done[-1]
         assert b.host_masks is not None
         b.masks = np.array(b.host_masks[: len(b.contributors)], dtype=np.uint16)
+        if self.verify:
+            b.masks = verify_step_masks(b.masks, self.verify_k)
         self._release_d2h(b)
         b.keep = np.fromiter(
             (self.pool.is_current(c) for c in b.contributors), bool, len(b.contributors)
@@ -657,11 +681,13 @@ class ForecastManager:
         self, scheduled: dict[str, int], finished: set[str]
     ) -> list[str]:
         """D8 depth-to-tick check: every live contributor must be scheduled
-        with exactly one token this iteration, or have finished."""
+        with exactly one token this iteration (verify mode: scheduled at all),
+        or have finished."""
         return sorted(
             r
             for r in self.live_contributors()
-            if r not in finished and scheduled.get(r) != 1
+            if r not in finished
+            and (r not in scheduled if self.verify else scheduled.get(r) != 1)
         )
 
     def summary(self) -> dict[str, Any]:
@@ -743,6 +769,9 @@ class ReqStep:
             tokens of a recompute prefill).
         pos: Absolute position of the last processed token (-1 = unknown);
             used by `fc_route` records and the A4 truth source.
+        tail_offset: Rows after the tail in this step (verify: the K draft
+            rows, whose ids are not known tokens yet); the tail's capture rows
+            end that many rows before the request's last row.
     """
 
     req_id: str
@@ -752,6 +781,7 @@ class ReqStep:
     tail_role: list[int]
     tail_capped: list[bool] = field(default_factory=list)
     pos: int = -1
+    tail_offset: int = 0
 
 
 @dataclass
@@ -830,6 +860,7 @@ class ForecastRuntime:
         wait_l0: bool = False,
         capture_staged: bool = False,
         side_stream: torch.cuda.Stream | None = None,
+        stage_max_tokens: int | None = None,
     ):
         self.card = card
         self.manager = manager
@@ -855,6 +886,10 @@ class ForecastRuntime:
         # buffers with a few launches instead of ~6 host-side torch calls per
         # layer on the host-bound forward.
         self.capture_staged = capture_staged
+        # Phase 7B: verify steps run B(1+K) tokens with one capture row per
+        # request, chosen only after sampling (`set_ctx_rows`), so they must
+        # take the staged path although they exceed `max_rows`.
+        self.stage_max_tokens = stage_max_tokens
         # Phase 5e (S3 validation): sync-free per-iteration checksums of the
         # drafter outputs and forecast bits, accumulated on the side stream and
         # read once at exit (`write_checksum`). Equal across two runs of a
@@ -920,6 +955,7 @@ class ForecastRuntime:
         self._hbucket = 0
         self._pending_resets: list[int] = []
         self._decode_idx: list[int] = []  # input-batch indices of decode reqs
+        self._gate_src: tuple[int, list[int]] | None = None  # (iteration, dec)
         self._stall_timers: list[tuple[Any, Any]] = []
         # T runs (PLAN D9/D11): log each decode request's real top-8 per
         # iteration (`fc_route`) so replay can build truth blocks for the
@@ -1007,7 +1043,8 @@ class ForecastRuntime:
         for i, r in enumerate(plan.reqs):
             n = min(r.num_tokens, R, len(r.tail_tok))
             first = len(rows)
-            rows.extend(range(start + r.num_tokens - n, start + r.num_tokens))
+            end = start + r.num_tokens - r.tail_offset
+            rows.extend(range(end - n, end))
             start += r.num_tokens
             slot = pool.slot_of(r.req_id)
             assert slot is not None
@@ -1028,7 +1065,9 @@ class ForecastRuntime:
         if len(rows) > self.max_rows:
             raise RuntimeError(f"{len(rows)} capture rows > {self.max_rows}")
         self._n_rows = len(rows)
-        self._staged = self.capture_staged and bool(rows) and start <= self.max_rows
+        self._staged = self.capture_staged and bool(rows) and start <= (
+            self.stage_max_tokens or self.max_rows
+        )
         self._rows_identity = rows == list(range(start))
         b = self._hbucket = _bucket_of(len(meta), self.buckets) if meta else 0
         if b:
@@ -1059,6 +1098,28 @@ class ForecastRuntime:
         """The proposer writes `(B, K, drafter_dim)` step hiddens here (D6)."""
         return self.drafter_hidden[self._set]
 
+    def set_ctx_rows(self, rows: torch.Tensor | None) -> None:
+        """Phase 7B (verified drafts, ring_len 1): the ctx row of each request
+        is its last ACCEPTED token (`token_indices_to_sample`, input-batch
+        order, one per request), known only after sampling. Overwrites this
+        step's capture rows on the main stream before the staged flush."""
+        if rows is None or self._step is None or self._n_rows == 0:
+            return
+        if self.card.ring_len != 1:
+            raise RuntimeError("set_ctx_rows needs ring_len 1")
+        if not self._staged:
+            # captured per layer during the forward (a mixed step over
+            # `stage_max_tokens`): ctx stays the bonus row (`tail_offset`)
+            self.manager.stats["ctx_rows_unstaged"] = (
+                self.manager.stats.get("ctx_rows_unstaged", 0) + 1
+            )
+            return
+        n = self._n_rows
+        if rows.shape[0] < n:
+            raise RuntimeError(f"{rows.shape[0]} ctx rows < {n} capture rows")
+        self.cap_rows[self._set][:n].copy_(rows[:n])
+        self._rows_identity = False
+
     # -- step end (side stream) -----------------------------------------------------
     def end_step(
         self,
@@ -1086,7 +1147,10 @@ class ForecastRuntime:
                     "top8": top[:, row].tolist(),
                 })
         if drafted and draft_token_ids is not None and len(plan.reqs):
-            self.draft_ids[k][: draft_token_ids.shape[0]].copy_(draft_token_ids)
+            # verify mode may run K < H_model drafts: later columns stay 0
+            self.draft_ids[k][: draft_token_ids.shape[0], : draft_token_ids.shape[1]].copy_(
+                draft_token_ids
+            )
         resets = list(self._pending_resets)
         dec = list(self._decode_idx) if drafted else []
         seq = d2h = None
@@ -1141,6 +1205,7 @@ class ForecastRuntime:
                 s3_beacons.beacon("fc.done")
         if self._dump_n < self.dump_iters:
             self._dump_step(plan, k, resets, dec if run_forecast else [], fb, drafted)
+        self._gate_src = (it, dec) if run_forecast else None
         if run_forecast:
             assert seq is not None and d2h is not None and done is not None
             mgr.stats["forecast_steps"] += 1
@@ -1149,6 +1214,59 @@ class ForecastRuntime:
                     seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
                 )
         self._step = None
+
+    def gate_drafts(
+        self, resident: np.ndarray, threshold: float | Sequence[float],
+        count_base: bool = False,
+    ) -> list[tuple[int, int]]:
+        """Phase 7B gate (verify mode): after `end_step`, wait for the forecast
+        just published and, per decode request, keep drafts 1..i-1 where i is
+        the first draft whose predicted experts (depth-i bits) are less than
+        `threshold` available (a sequence gives one threshold per draft depth
+        1, 2, ...; its last value covers deeper drafts). Available = resident
+        now, plus (`count_base`)
+        the experts predicted for every decode request's base token (depth 0),
+        which the next step loads anyway. Clears the dropped depths in the
+        block's masks (they will not run). Returns (input-batch index, drafts
+        kept)."""
+        src = self._gate_src
+        self._gate_src = None
+        mgr = self.manager
+        if src is None or not mgr.pending or mgr.pending[-1].src_iter != src[0]:
+            return []
+        b = mgr.pending[-1]
+        assert b.done is not None and b.host_masks is not None
+        sync = getattr(b.done, "synchronize", None)
+        if sync is not None:
+            sync()
+        else:
+            while not b.done.query():
+                pass
+        dec = src[1]
+        K = self.card.h_use - 1
+        masks = b.host_masks[: len(dec)]
+        depth = np.arange(1, K + 1, dtype=np.uint16)[None, :, None]
+        pred = ((masks[:, None, :] >> depth) & 1).astype(bool)  # (nd, K, keys)
+        n_pred = pred.sum(-1)
+        avail = resident
+        if count_base:
+            avail = resident | np.bitwise_or.reduce(masks & 1, axis=0).astype(bool)
+        frac = (pred & avail[None, None, :]).sum(-1) / np.maximum(n_pred, 1)
+        thr = np.atleast_1d(np.asarray(threshold, dtype=np.float64))
+        thr = np.concatenate([thr, np.repeat(thr[-1:], max(K - len(thr), 0))])[:K]
+        low = frac < thr[None, :]
+        keep = np.where(low.any(1), low.argmax(1), K)
+        masks &= ((1 << (keep + 1)) - 1).astype(np.uint16)[:, None]
+        st = mgr.stats
+        st["gate_steps"] = st.get("gate_steps", 0) + 1
+        hist = st.setdefault("gate_kept_hist", {})
+        for n in keep.tolist():
+            hist[n] = hist.get(n, 0) + 1
+        fs = st.setdefault("gate_frac_sum", [0.0] * K)
+        for d in range(K):
+            fs[d] += float(frac[:, d].sum())
+        st["gate_frac_n"] = st.get("gate_frac_n", 0) + len(dec)
+        return list(zip(dec, keep.tolist()))
 
     def _accumulate_checksum(self, k: int, fb: int, nd: int, B: int, it: int) -> None:
         if self._chk is None:

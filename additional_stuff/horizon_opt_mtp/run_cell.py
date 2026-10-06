@@ -49,6 +49,14 @@ PREDICTOR = os.environ.get(
     "-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256"
     "-priors9s10-hist10",
 )  # r13, the study's predictor (PLAN D4); hist5 was the bring-up stand-in
+# Phase 7B: verify-trained H8 baseline (agents_MTP_pred, no history input);
+# a verify arm runs its first K+1 depths with drafter rows K..7 left zero
+PREDICTOR_VERIFY = os.environ.get(
+    "HOPT_PREDICTOR_VERIFY",
+    "/export2/obasit/ClusterMoE/agents/agents_MTP_pred/models/"
+    "H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx"
+    "-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256",
+)
 NSYS = "/usr/local/cuda-12.9/bin/nsys"
 PYSPY = "/home/obasit/miniconda3/bin/py-spy"
 # Phase 6: feature switches a parent shell may leave set; a cell's config
@@ -88,6 +96,42 @@ ARMS: dict[str, dict] = {
     "A3s3": {"policy": "horizon_opt", "mtp": True, "forecast": True,
              "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
                      "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_DRAFTER_LOOP_GRAPH": "1"}},
+    # Phase 7A: MTP speculative decoding, drafts verified by the target
+    # (--k-draft = drafts per step), LRU cache
+    "V1-lru": {"policy": "lru", "mtp": True, "verify": True,
+               "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1"}},
+    # Phase 7B V1: verified drafts + horizon-OPT; the forecast after step s
+    # covers step s+1's bonus + K draft rows (H8 verify predictor)
+    "V3": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+           "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1"}},
+    # 7B gate (user 2026-09-28): V3, but a request verifies only drafts
+    # before the first one whose forecast experts are < 75% resident
+    "V3g": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+            "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                    "VLLM_MTP_VERIFY_GATE": "0.75"}},
+    # V3g + the base tokens' predicted experts count as available (user)
+    "V3gb": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                     "VLLM_MTP_VERIFY_GATE": "0.75", "VLLM_MTP_VERIFY_GATE_BASE": "1"}},
+    # V3gb with per-depth thresholds: 50% for drafts 1-2, 75% after (user)
+    "V3gb2": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+              "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                      "VLLM_MTP_VERIFY_GATE": "0.5,0.5,0.75",
+                      "VLLM_MTP_VERIFY_GATE_BASE": "1"}},
+    # 7B V4 (user 2026-09-29): draft --k-draft (6) per step, verify the
+    # first `verify_k` (2); the other drafts + the forecast run on the side
+    # stream while the next target step runs
+    "V4": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+           "verify_k": 2,
+           "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                   "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2"}},
+    # 7G (user 2026-09-30): V4 + forecast-driven prefetch (budgeted to the
+    # copy engine's idle window, behind demand copies; evicts unpredicted only)
+    "V4p": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+            "verify_k": 2,
+            "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                    "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                    "VLLM_EC_FC_PREFETCH": "1"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
@@ -96,6 +140,12 @@ ARMS: dict[str, dict] = {
 
 def server_config(a) -> tuple[list[str], dict[str, str]]:
     arm = ARMS[a.arm]
+    if a.verify_k:
+        # 7E: a V4-style arm at another K (verify --verify-k, draft --k-draft)
+        if "verify_k" not in arm:
+            raise SystemExit(f"--verify-k needs a background-verify arm (V4), not {a.arm}")
+        arm = {**arm, "verify_k": a.verify_k,
+               "env": {**arm.get("env", {}), "VLLM_MTP_VERIFY_BG_K": str(a.verify_k)}}
     out = Path(a.out)
     env = {k: v for k, v in os.environ.items() if not k.startswith(INHERITED_FEATURE_PREFIXES)}
     env["PYTHONPATH"] = f"{HERE.parent / 'road_to_opt'}:{ROOT}:{env.get('PYTHONPATH', '')}"
@@ -124,9 +174,16 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
             raise SystemExit("A4 needs --truth-table (build_truth_table.py on an A2f T run)")
         env["VLLM_MTP_TRUTH_TABLE"] = a.truth_table
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
-    if arm.get("mtp"):
+    if arm.get("mtp") and not arm.get("verify"):
         env["VLLM_MTP_DRAFT_ONLY"] = "1"
+    if arm.get("verify") and a.phase6 == "fast":
+        # B5b MoE graphs must cover a verify step's B(1+K) rows
+        env["VLLM_EC_MOE_GRAPHS_MAX_TOKENS"] = str(a.batch * (1 + arm.get("verify_k", a.k_draft)))
     if arm.get("forecast"):
+        if arm.get("verify"):
+            a.h_use = a.k_draft + 1
+            if a.predictor == PREDICTOR:
+                a.predictor = PREDICTOR_VERIFY
         env["VLLM_MTP_FORECAST_MODEL"] = a.predictor
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
         env["VLLM_MTP_FORECAST_TOP_M"] = str(a.top_m)
@@ -153,7 +210,9 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         pyspy = [PYSPY, "record", "--subprocesses", "--nonblocking", "--idle",
                  "--rate", str(a.pyspy_rate), "--format", "raw", "-o", str(out / "pyspy.txt"), "--"]
     cmd = [
-        *pyspy, str(ENV_BIN / "numactl"), f"--cpunodebind={a.numa}", "--localalloc", *nsys,
+        *pyspy, str(ENV_BIN / "numactl"), f"--cpunodebind={a.numa}",
+        {"local": "--localalloc", "preferred": f"--preferred={a.numa}",
+         "interleave": "--interleave=all"}[a.numa_mem], *nsys,
         str(ENV_BIN / "vllm"), "serve", MODEL,
         "--port", str(a.port), "--dtype", "bfloat16",
         "--max-model-len", str(a.max_model_len),
@@ -183,15 +242,22 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         env["VLLM_EC_TARGET_GRAPHS"] = "1"
         env["VLLM_DISABLE_COMPILE_CACHE"] = "1"
         sizes = list(range(1, a.batch + 1))
+        if arm.get("verify"):
+            # Phase 7A: a verify step runs 1 + K rows per decode request
+            vk = arm.get("verify_k", a.k_draft)  # rows per request = 1 + verified drafts
+            sizes = sorted(set(sizes) | {n * (1 + vk) for n in range(1, a.batch + 1)})
         cmd += ["--compilation-config", json.dumps({
             "mode": 3, "backend": "eager", "cudagraph_mode": "PIECEWISE",
-            "cudagraph_capture_sizes": sizes, "max_cudagraph_capture_size": a.batch,
+            "cudagraph_capture_sizes": sizes, "max_cudagraph_capture_size": max(sizes),
             "compile_sizes": []})]
     cmd += shlex.split(a.extra_args)
     return cmd, env
 
 
 # -- client ---------------------------------------------------------------------
+SAVE_TEXT = False  # --save-text (Phase 7: first-divergence position vs AR)
+
+
 def stream_one(port: int, req: dict, max_tokens: int, tag: str) -> dict:
     """`tag` becomes the engine request id (`chatcmpl-<tag>-<suffix>`), so
     T-run traces map back to manifest positions."""
@@ -241,7 +307,7 @@ def stream_one(port: int, req: dict, max_tokens: int, tag: str) -> dict:
         "tpot_s": ((last - first) / (n_out - 1)) if first and n_out > 1 else None,
         "e2e_s": t_end - t0,
         "text_sha1": hashlib.sha1(text.encode()).hexdigest(),
-    }
+    } | ({"text": text} if SAVE_TEXT else {})
 
 
 def run_closed_loop(
@@ -426,7 +492,11 @@ def main() -> None:
     ap.add_argument("--repeat", type=int, default=0)
     ap.add_argument("--h-use", type=int, default=7)
     ap.add_argument("--top-m", type=int, default=8)
-    ap.add_argument("--k-draft", type=int, default=6, help="= the predictor's H_model (r13: 6)")
+    ap.add_argument("--k-draft", type=int, default=6,
+                    help="drafts per step: the predictor's H_model (r13: 6); V1 arms: verified drafts K")
+    ap.add_argument("--verify-k", type=int, default=0,
+                    help="V4 arms: verified drafts per step (default: the arm's, 2)")
+    ap.add_argument("--save-text", action="store_true", help="keep each request's output text in cell.json")
     ap.add_argument("--predictor", default=PREDICTOR)
     ap.add_argument("--prefill-policy", default="mru")
     ap.add_argument("--waves", type=int, default=1)
@@ -442,6 +512,9 @@ def main() -> None:
                     help="Gate M: poll nvidia-smi memory.used at 1 Hz (not for latency cells)")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--numa", type=int, default=1)
+    ap.add_argument("--numa-mem", choices=["local", "preferred", "interleave"], default="local",
+                    help="host memory placement; preferred spills past a small NUMA node "
+                         "(Gilbreth A10 nodes: 8 x 64 GB, the pinned experts alone are ~60 GB)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--gpu-mem-util", type=float, default=0.90)
@@ -464,9 +537,11 @@ def main() -> None:
                     help="diagnostic: nsys over the whole run (hang hunting)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    global SAVE_TEXT
+    SAVE_TEXT = a.save_text
     if (a.run_type == "P") != bool(a.profile_iters):
         raise SystemExit("--run-type P and --profile-iters go together")
-    baseline_ok = os.environ.get("HOPT_TEST_BASELINES") == "1" and a.arm.startswith("A1-")
+    baseline_ok = os.environ.get("HOPT_TEST_BASELINES") == "1" and a.arm.startswith(("A1-", "V1-"))
     if ("test" in Path(a.manifest).name and not os.environ.get("HOPT_BEST_A3_LOCKED")
             and not baseline_ok):
         raise SystemExit("test-split requests only after the best-A3 lock (set HOPT_BEST_A3_LOCKED=1); "
@@ -547,7 +622,7 @@ def main() -> None:
         log.close()
     rec = {
         "arm": a.arm, "label": a.label, "cap": a.cap, "batch": a.batch, "run_type": a.run_type, "repeat": a.repeat,
-        "h_use": a.h_use, "top_m": a.top_m, "k_draft": a.k_draft, "prefill_policy": a.prefill_policy,
+        "h_use": a.h_use, "top_m": a.top_m, "k_draft": a.k_draft, "verify_k": a.verify_k, "prefill_policy": a.prefill_policy,
         "waves": a.waves, "profile_iters": a.profile_iters, "predictor": a.predictor if ARMS[a.arm].get("forecast") else None,
         "manifest": a.manifest, "n_requests": len(reqs), "cmd": cmd, "env": changed,
         "startup_s": t_ready - t_start, "wall_s": wall, "code": code_identity(),

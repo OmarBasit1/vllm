@@ -449,6 +449,80 @@ class ExecuteModelState(NamedTuple):
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
 
 
+class _StepLog:
+    """agents_horizon_opt_MTP_varying_bs_workload (telemetry contract):
+    VLLM_EC_STEP_LOG=<path> writes one JSON line per engine step from a
+    background thread (sync scheduling only). Per request
+    [id, phase, rows, drafts, committed, computed_before]: phase "d" =
+    decode (only the last sampled token + its drafts are new), "p" = prompt
+    or recompute chunk. t0/m0 = execute_model entry (wall / monotonic),
+    t1/m1 = committed tokens known on the host; ov_us = time spent in
+    begin() + end() on the step's critical path."""
+
+    def __init__(self, path: str):
+        import json
+        import queue
+
+        self._dumps = json.dumps
+        self._q: queue.SimpleQueue = queue.SimpleQueue()
+        self._f = open(path, "a", buffering=1 << 16)  # noqa: SIM115
+        self.step = 0
+        self.t0 = self.m0 = 0.0
+        self.reqs: list[list] = []
+        self.cost = 0.0
+        threading.Thread(target=self._loop, daemon=True, name="ec-step-log").start()
+        self._q.put({"header": 1, "pid": os.getpid(), "t": time.time(),
+                     "m": time.monotonic()})
+
+    def _loop(self) -> None:
+        while True:
+            rec = self._q.get()
+            self._f.write(self._dumps(rec, separators=(",", ":")) + "\n")
+            if self._q.empty():
+                self._f.flush()
+
+    def begin(self, scheduler_output: "SchedulerOutput", requests: dict) -> None:
+        c0 = time.perf_counter()
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        self.reqs = []
+        for rid, n in scheduler_output.num_scheduled_tokens.items():
+            st = requests[rid]
+            done = st.num_computed_tokens
+            n_out = len(st.output_token_ids)
+            k = len(spec.get(rid) or ())
+            dec = n_out > 0 and done == st.num_prompt_tokens + n_out - 1 and n == 1 + k
+            self.reqs.append([rid, "d" if dec else "p", n, k, 0, done])
+        self.cost = time.perf_counter() - c0
+
+    def end(self, scheduler_output: "SchedulerOutput", req_ids: list[str],
+            sampled: list[list[int]]) -> None:
+        t1, m1 = time.time(), time.monotonic()
+        c0 = time.perf_counter()
+        committed = {rid: len(t) for rid, t in zip(req_ids, sampled)}
+        b = rows_d = tok_p = c_d = c_p = 0
+        for r in self.reqs:
+            r[4] = c = committed.get(r[0], 0)
+            if r[1] == "d":
+                b += 1
+                rows_d += r[2]
+                c_d += c
+            else:
+                tok_p += r[2]
+                c_p += c
+        rec = {"s": self.step, "t0": self.t0, "t1": t1, "m0": self.m0, "m1": m1,
+               "kind": "prefill" if not b else ("mixed" if tok_p else "decode"),
+               "B": b, "rows_d": rows_d, "tok_p": tok_p, "commit_d": c_d,
+               "commit_p": c_p, "r": self.reqs}
+        if scheduler_output.finished_req_ids:
+            rec["fin"] = sorted(scheduler_output.finished_req_ids)
+        if getattr(scheduler_output, "preempted_req_ids", None):
+            rec["pre"] = sorted(scheduler_output.preempted_req_ids)
+        rec["ov_us"] = round(1e6 * (self.cost + time.perf_counter() - c0), 1)
+        self._q.put(rec)
+        self.step += 1
+        self.reqs = []
+
+
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
@@ -877,6 +951,27 @@ class GPUModelRunner(
         # drafter every step but never hands its drafts to the scheduler; the
         # forecast runtime turns them into routing forecasts for eviction.
         self._mtp_draft_only = bool(os.environ.get("VLLM_MTP_DRAFT_ONLY"))
+        # Phase 7: verified drafts; a decode request then schedules 1 + K
+        # tokens, so decode/prefill is told apart by prompt progress.
+        self._spec_verify = (
+            self.speculative_config is not None and not self._mtp_draft_only
+        )
+        # 7B gate: verify only drafts whose predicted experts are >= this
+        # fraction resident (first failing draft and later ones dropped)
+        # (comma list: one threshold per draft depth 1, 2, ...; last repeats)
+        gate = [float(x) for x in os.environ.get("VLLM_MTP_VERIFY_GATE", "").split(",") if x]
+        self._verify_gate: list[float] | None = (
+            gate if self._spec_verify and any(gate) else None
+        )
+        self._draft_keep: dict[str, int] = {}
+        # 7B V4: verify only the first K drafts; the rest + the forecast run on
+        # the side stream beside the next target step (VLLM_MTP_VERIFY_BG_K)
+        self._verify_bg_k = (
+            int(os.environ.get("VLLM_MTP_VERIFY_BG_K", "0") or 0) if self._spec_verify else 0
+        )
+        self._bg_req_ids: list[str] | None = None
+        # count the next step's base-token experts (predicted) as available
+        self._verify_gate_base = os.environ.get("VLLM_MTP_VERIFY_GATE_BASE", "0") == "1"
         if self._mtp_draft_only and self.use_async_scheduling:
             raise ValueError("VLLM_MTP_DRAFT_ONLY requires --no-async-scheduling")
         if self._mtp_draft_only and not self.model_config.enforce_eager:
@@ -885,10 +980,13 @@ class GPUModelRunner(
             # decode batches use query length 1, not 1 + K (vLLM would round
             # capture sizes to multiples of 1 + K).
             self.uniform_decode_query_len = 1
+        if self._verify_bg_k and not self.model_config.enforce_eager:
+            # 7B V4: verify steps run 1 + K_verify rows per decode request
+            self.uniform_decode_query_len = 1 + self._verify_bg_k
         # Phase 5d O1: nothing reads the host copy of draft-only drafts
         # (`take_draft_token_ids` returns None; the async-scheduling reader
         # cannot run), so skip its D2H, copy-stream wait and event.
-        self._mtp_skip_draft_d2h = self._mtp_draft_only and (
+        self._mtp_skip_draft_d2h = (self._mtp_draft_only or bool(self._verify_bg_k)) and (
             os.environ.get("VLLM_MTP_DO_SKIP_DRAFT_D2H", "1") == "1"
         )
         # Phase 5d O12: enqueue `_to_list`'s sampled-token D2H before the
@@ -901,9 +999,11 @@ class GPUModelRunner(
         # on a side stream so the next step does not wait for it; the
         # forecast then installs mid-iteration. Inputs are snapshotted first
         # (the next step rewrites the runner buffers they come from).
-        self._mtp_side_draft = self._mtp_draft_only and (
+        self._mtp_side_draft = (self._mtp_draft_only or bool(self._verify_bg_k)) and (
             os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1"
         )
+        if self._verify_bg_k and not self._mtp_side_draft:
+            raise ValueError("VLLM_MTP_VERIFY_BG_K needs VLLM_MTP_DRAFTER_SIDE_STREAM=1")
         if self._mtp_side_draft and not self._mtp_skip_draft_d2h:
             raise ValueError("VLLM_MTP_DRAFTER_SIDE_STREAM needs VLLM_MTP_DO_SKIP_DRAFT_D2H=1")
         self._draft_stream: torch.cuda.Stream | None = None
@@ -920,6 +1020,10 @@ class GPUModelRunner(
             import signal
 
             faulthandler.register(signal.SIGUSR1, all_threads=True)
+        step_log = os.environ.get("VLLM_EC_STEP_LOG", "")
+        if step_log and self.use_async_scheduling:
+            raise ValueError("VLLM_EC_STEP_LOG needs --no-async-scheduling")
+        self._step_log = _StepLog(step_log) if step_log else None
         self._fc_rt = None
         self._fc_iter = 0
         self._fc_active = False
@@ -2286,6 +2390,14 @@ class GPUModelRunner(
             logits_indices = query_start_loc[1:] - 1
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
+            if self._verify_gate or self._verify_bg_k:
+                # every draft was gated off: decodes still take the linear-
+                # attention spec path (state slot from num_accepted_tokens)
+                ndd = np.full(num_reqs, -1, dtype=np.int32)
+                self._mark_zero_draft_decodes(ndd, num_scheduled_tokens)
+                self.num_decode_draft_tokens.np[:num_reqs] = ndd
+                self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
+                self.num_decode_draft_tokens.copy_to_gpu()
         else:
             # Get the number of draft tokens for each request.
             # Iterate over the dictionary rather than all requests since not all
@@ -2308,6 +2420,8 @@ class GPUModelRunner(
             )
             logits_indices = spec_decode_metadata.logits_indices
             num_sampled_tokens = num_draft_tokens + 1
+            if self._verify_gate or self._verify_bg_k:
+                self._mark_zero_draft_decodes(num_decode_draft_tokens, num_scheduled_tokens)
             # For DECODE only cuda graph of some attention backends (e.g., GDN).
             self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
             self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
@@ -2538,7 +2652,9 @@ class GPUModelRunner(
             )
 
             extra_attn_metadata_args = {}
-            if use_spec_decode and isinstance(
+            # 7B gate: a step whose drafts were all gated off still needs the
+            # accepted-token state slots of the previous verify step
+            if (use_spec_decode or self._verify_gate or self._verify_bg_k) and isinstance(
                 builder,
                 (
                     Mamba2AttentionMetadataBuilder,
@@ -4332,6 +4448,8 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if self._step_log is not None:
+            self._step_log.t0, self._step_log.m0 = time.time(), time.monotonic()
 
         if self.routed_experts_initialized:
             self.routed_experts_capturer.clear_buffer()
@@ -4785,6 +4903,8 @@ class GPUModelRunner(
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
+        if self._step_log is not None:
+            self._step_log.begin(scheduler_output, self.requests)
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
@@ -4820,6 +4940,9 @@ class GPUModelRunner(
         def propose_draft_token_ids(sampled_token_ids):
             assert spec_decode_common_attn_metadata is not None
             self._fc_drafted = True
+            if self._verify_bg_k:
+                # V4: whichever side path drafts, its first drafts go out early
+                self._bg_req_ids = self.input_batch.req_ids.copy()
             if (
                 self._mtp_early_d2h
                 and not self.routed_experts_initialized
@@ -4956,6 +5079,10 @@ class GPUModelRunner(
                 logits,
                 hidden_states,
                 scheduler_output.total_num_scheduled_tokens,
+            )
+        if self._step_log is not None:
+            self._step_log.end(
+                scheduler_output, req_ids_output_copy, valid_sampled_token_ids
             )
 
         if draft_after_bookkeeping:
@@ -5117,6 +5244,20 @@ class GPUModelRunner(
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
 
     # -- agents_horizon_opt_MTP: draft-only forecasts -------------------------
+    def _mark_zero_draft_decodes(
+        self, num_decode_draft_tokens: np.ndarray, num_scheduled_tokens: np.ndarray
+    ) -> None:
+        """7B gate: a decode request whose drafts were all gated off runs one
+        row with no drafts. Mark it 0 (not -1) so hybrid linear-attention
+        layers keep it on the spec path, which reads the state slot of the
+        last accepted token; the non-spec path would read slot 0 (stale
+        after a verify step with accepted drafts)."""
+        n = len(num_decode_draft_tokens)
+        ib = self.input_batch
+        past_prompt = ib.num_computed_tokens_cpu[:n] >= ib.num_prompt_tokens[:n]
+        zero = (num_decode_draft_tokens < 0) & (num_scheduled_tokens[:n] == 1) & past_prompt
+        num_decode_draft_tokens[zero] = 0
+
     def _fc_setup(self) -> None:
         """Build the forecast runtime on first use (the model is loaded by
         then). Off unless VLLM_MTP_FORECAST_MODEL is set."""
@@ -5131,8 +5272,13 @@ class GPUModelRunner(
             return
         if not model_dir:
             return
-        if not self._mtp_draft_only or self.speculative_config is None:
-            raise ValueError("VLLM_MTP_FORECAST_MODEL requires draft-only MTP")
+        if self.speculative_config is None or not (
+            self._mtp_draft_only or self._spec_verify
+        ):
+            raise ValueError("VLLM_MTP_FORECAST_MODEL requires MTP (draft-only or verify)")
+        # Phase 7B V1: with verified drafts the forecast covers the next
+        # verify step's bonus + K draft rows (depths 0..K, all one forward).
+        verify = self._spec_verify
         sink = getattr(offloader, "forecast_sink", lambda: None)()
         if sink is None:
             raise ValueError(
@@ -5146,7 +5292,22 @@ class GPUModelRunner(
             h_use=int(h_use) if h_use else None,
             top_m=int(env.get("VLLM_MTP_FORECAST_TOP_M", "8")),
         )
-        if self.num_spec_tokens != card.k_draft:
+        if verify:
+            # K < H_model: the drafter fills hidden/id rows 0..K-1, the rest
+            # stay zero (7B-0: union recall .67-.71 vs .72 at top-8).
+            if not self.num_spec_tokens <= card.k_draft or card.n_hist:
+                raise ValueError(
+                    f"verify forecast needs K={self.num_spec_tokens} <= H_model="
+                    f"{card.k_draft} and a no-history predictor ({model_dir})"
+                )
+            if card.h_use != self.num_spec_tokens + 1:
+                raise ValueError(
+                    f"verify forecast: VLLM_MTP_FORECAST_H_USE must be K+1="
+                    f"{self.num_spec_tokens + 1}, got {card.h_use}"
+                )
+            if env.get("VLLM_MTP_CAPTURE_STAGED", "0") != "1":
+                raise ValueError("verify forecast needs VLLM_MTP_CAPTURE_STAGED=1")
+        elif self.num_spec_tokens != card.k_draft:
             raise ValueError(
                 f"num_speculative_tokens={self.num_spec_tokens} != K_draft="
                 f"{card.k_draft} from {model_dir}"
@@ -5160,6 +5321,9 @@ class GPUModelRunner(
         manager = mf.ForecastManager(
             card, sink, pool, sidecar=mf.MaskSidecar(masks) if masks else None
         )
+        manager.verify = verify
+        if self._verify_bg_k:
+            manager.verify_k = self._verify_bg_k
         predictor = mf.load_predictor_for(card, self.device).to(torch.bfloat16)
         embed = None
         for name, mod in self.get_model().named_modules():
@@ -5185,11 +5349,12 @@ class GPUModelRunner(
             dump_path=env.get("VLLM_MTP_FORECAST_DUMP", ""),
             dump_iters=int(env.get("VLLM_MTP_FORECAST_DUMP_ITERS", "2000")),
             hist_active_rows=env.get("VLLM_MTP_FORECAST_HIST_ACTIVE_ROWS", "1") == "1",
-            wait_l0=self._mtp_early_d2h
+            wait_l0=(self._mtp_early_d2h or verify)
             and not self._mtp_side_draft
             and env.get("VLLM_MTP_FORECAST_WAIT_L0", "1") == "1",
             capture_staged=env.get("VLLM_MTP_CAPTURE_STAGED", "0") == "1",
             side_stream=new_unique_stream(self.device) if self._mtp_side_draft else None,
+            stage_max_tokens=max_seqs * (1 + self.num_spec_tokens) if verify else None,
         )
         self._fc_rt.capture_graphs()
         self._fc_rt.log_routes = bool(trace)
@@ -5198,6 +5363,8 @@ class GPUModelRunner(
             "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d",
             model_dir, card.h_model, card.n_hist, card.h_use, card.top_m,
         )
+        if verify:
+            logger.info("MTP forecast in verify mode (7B V1): K=%d", self.num_spec_tokens)
 
     def _fc_setup_truth(self, table: str) -> None:
         """A4 (PLAN D9): blocks from a truth-capture run's logged routing;
@@ -5231,7 +5398,7 @@ class GPUModelRunner(
             self._fc_setup()
         rt = self._fc_rt
         note = bool(getattr(offloader, "_basic_stats_path", ""))
-        if rt is None and not note:
+        if rt is None and not note and not self._spec_verify:
             return
         from vllm.model_executor.offloader import mtp_forecast as mf
 
@@ -5241,24 +5408,34 @@ class GPUModelRunner(
         for req_id, n in zip(self.input_batch.req_ids, num_scheduled.tolist()):
             st = self.requests[req_id]
             done = st.num_computed_tokens
-            is_decode = n == 1 and done >= st.num_prompt_tokens
+            is_decode = (n == 1 or self._spec_verify) and done >= st.num_prompt_tokens
             n_dec += is_decode
             n_pre += not is_decode
             if rt is None:
                 continue
-            m = min(n, R)
-            pos = range(done + n - m, done + n)
             prompt = st.prompt_token_ids or []
             n_prompt = st.num_prompt_tokens
+            # verify steps also run draft rows, whose ids are not output
+            # tokens yet: the tail stops at the last known token (7B's ctx
+            # row is replaced after sampling by `set_ctx_rows`)
+            hi = min(done + n, n_prompt + len(st.output_token_ids))
+            m = min(n, R, hi - done)
+            pos = range(hi - m, hi)
             toks = [
                 prompt[p] if p < n_prompt else st.output_token_ids[p - n_prompt]
                 for p in pos
             ]
             roles = [mf.ROLE_PROMPT if p < n_prompt else mf.ROLE_SAMPLED for p in pos]
             capped = [p >= n_prompt and not is_decode for p in pos]
-            reqs.append(mf.ReqStep(req_id, n, is_decode, toks, roles, capped, done + n - 1))
+            reqs.append(mf.ReqStep(
+                req_id, n, is_decode, toks, roles, capped, hi - 1, done + n - hi
+            ))
         if note:
             offloader.note_batch(n_dec, n_pre)
+        if self._spec_verify:
+            set_prefill = getattr(offloader, "set_step_has_prefill", None)
+            if set_prefill is not None:
+                set_prefill(n_pre > 0)
         if rt is None:
             return
         self._fc_iter += 1
@@ -5301,6 +5478,14 @@ class GPUModelRunner(
         )
         with ctx, record_function_or_nullcontext("fc: end_step"):
             rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
+        if self._verify_gate and self._fc_drafted:
+            with record_function_or_nullcontext("fc: gate"):
+                kept = rt.gate_drafts(
+                    get_offloader().resident_key_mask(), self._verify_gate,
+                    self._verify_gate_base,
+                )
+            ids = self.input_batch.req_ids
+            self._draft_keep = {ids[i]: n for i, n in kept}
 
     def _propose_do_side_stream(
         self,
@@ -5422,7 +5607,77 @@ class GPUModelRunner(
             s3_beacons.beacon("draft.end")
         return draft_token_ids
 
+    def _propose_verify_side_stream(
+        self, num_spec: int, target_token_ids, target_positions, target_hidden_states,
+        next_token_ids, token_indices_to_sample, sampling_metadata,
+        common_attn_metadata: CommonAttentionMetadata, mm_embed_inputs,
+        num_rejected_tokens_gpu, slot_mappings,
+    ) -> torch.Tensor:
+        """7B V4: the verify-mode proposal (inputs prepared on the main stream
+        above) runs on the drafter's side stream. The scheduler gets the first
+        K_verify drafts once they are sampled (`take_early_drafts`); the other
+        drafts and the forecast finish beside the next target step. Inputs the
+        next step rewrites are cloned first, as in `_propose_do_side_stream`."""
+        assert isinstance(self.drafter, EagleProposer)
+        if self._draft_stream is None:
+            self._draft_stream = self.drafter.s3_stream
+            assert self._draft_stream is not None
+            logger.info("7B V4: verify %d of %d drafts; drafts %d+ on the side stream",
+                        self._verify_bg_k, num_spec, self._verify_bg_k + 1)
+        ds = self._draft_stream
+        if self._fc_rt is not None:
+            self._fc_rt.flush_capture()  # staged captures (ctx rows set), main stream
+        keep: list[torch.Tensor] = []
+
+        def snap(t):
+            if isinstance(t, torch.Tensor):
+                c = t.clone()
+                if c.is_cuda:
+                    keep.append(c)
+                return c
+            if isinstance(t, np.ndarray):
+                return t.copy()
+            return t
+
+        tt, tp, th = snap(target_token_ids), snap(target_positions), snap(target_hidden_states)
+        nt, ti = snap(next_token_ids), snap(token_indices_to_sample)
+        nr = snap(num_rejected_tokens_gpu)
+        cam = common_attn_metadata.replace(**{
+            f.name: snap(getattr(common_attn_metadata, f.name))
+            for f in dataclasses.fields(common_attn_metadata)
+            if isinstance(getattr(common_attn_metadata, f.name), (torch.Tensor, np.ndarray))
+        })
+        if isinstance(slot_mappings, dict):
+            slot_mappings = {k: snap(v) for k, v in slot_mappings.items()}
+        elif isinstance(slot_mappings, list):
+            slot_mappings = [{k: snap(v) for k, v in d.items()} for d in slot_mappings]
+        ds.wait_stream(torch.cuda.current_stream())
+        for t in keep:
+            t.record_stream(ds)
+        with torch.cuda.stream(ds):
+            return self.drafter.propose(
+                num_speculative_tokens=num_spec,
+                target_token_ids=tt,
+                target_positions=tp,
+                target_hidden_states=th,
+                next_token_ids=nt,
+                token_indices_to_sample=ti,
+                sampling_metadata=sampling_metadata,
+                common_attn_metadata=cam,
+                mm_embed_inputs=mm_embed_inputs,
+                num_rejected_tokens_gpu=nr,
+                slot_mappings=slot_mappings,
+            )
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        if self._verify_bg_k:
+            # 7B V4: only the first K_verify drafts go to the scheduler
+            req_ids = self._bg_req_ids or []
+            self._bg_req_ids = None
+            if not req_ids:
+                return None
+            ids = self.drafter.take_early_drafts(len(req_ids))  # type: ignore[union-attr]
+            return DraftTokenIds(req_ids, ids)
         if self._mtp_draft_only:
             # PLAN D3: drafts only feed the forecast; the target never
             # verifies them.
@@ -5430,6 +5685,13 @@ class GPUModelRunner(
         if not self.num_spec_tokens or not self._draft_token_req_ids:
             return None
         draft_token_ids, req_ids = self._get_draft_token_ids_cpu()
+        if self._draft_keep:
+            # 7B gate: verify only drafts before the first poorly cached one
+            keep = self._draft_keep
+            draft_token_ids = [
+                d[: keep[r]] if r in keep else d for d, r in zip(draft_token_ids, req_ids)
+            ]
+            self._draft_keep = {}
         return DraftTokenIds(req_ids, draft_token_ids)
 
     def _copy_draft_token_ids_to_cpu(
@@ -5787,6 +6049,10 @@ class GPUModelRunner(
                         spec_decode_metadata,
                         valid_sampled_tokens_count,
                     )
+                    set_ctx = getattr(self._fc_rt, "set_ctx_rows", None)
+                    if set_ctx is not None and self._spec_verify:
+                        # 7B: ctx = each request's last accepted token
+                        set_ctx(token_indices_to_sample)
                     total_num_tokens = common_attn_metadata.num_actual_tokens
                     # When padding the batch, token_indices is just a range
                     target_token_ids = self.input_ids.gpu[:total_num_tokens]
@@ -5807,6 +6073,13 @@ class GPUModelRunner(
             else:
                 mm_embed_inputs = None
 
+            if self._verify_bg_k and spec_decode_metadata is not None:
+                return self._propose_verify_side_stream(
+                    num_spec_tokens_to_schedule, target_token_ids, target_positions,
+                    target_hidden_states, next_token_ids, token_indices_to_sample,
+                    sampling_metadata, common_attn_metadata, mm_embed_inputs,
+                    num_rejected_tokens_gpu, slot_mappings,
+                )
             draft_token_ids = self.drafter.propose(
                 num_speculative_tokens=num_spec_tokens_to_schedule,
                 target_token_ids=target_token_ids,

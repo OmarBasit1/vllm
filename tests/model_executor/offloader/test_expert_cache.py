@@ -1439,6 +1439,16 @@ def test_batch_bucket_prefill_vs_decode_without_forward_context():
     assert off._batch_bucket(torch.zeros(32, 2, device=DEVICE)) == "prefill"
 
 
+def test_batch_bucket_uses_runner_split_for_verified_drafts():
+    """Phase 7: a verify step runs 1 + K rows per decode request; once the
+    runner sets the split, row counts no longer decide the bucket."""
+    off, _, _ = _wire()
+    off.set_step_has_prefill(False)
+    assert off._batch_bucket(torch.zeros(28, 2, device=DEVICE)) == "decode"
+    off.set_step_has_prefill(True)
+    assert off._batch_bucket(torch.zeros(1, 2, device=DEVICE)) == "prefill"
+
+
 def test_transfer_budget_zero_until_warmed_then_sizes_to_free_window():
     """The budget is 0 until the compute EMA warms, then sizes to the
     copy-free window (last-wave compute + gap). `num_misses` no longer
@@ -3618,3 +3628,133 @@ def test_phase6_fast_paths_match_original_forecast_policy(monkeypatch, policy):
     assert sum(base["counters"][3].values()) > 0  # evicts
     for key in ("maps", "residency", "counters", "last_used"):
         assert fast[key] == base[key], key
+
+
+# ---------------------------------------------------------------------------
+# agents_horizon_opt_MTP 7G: forecast-driven prefetch
+# ---------------------------------------------------------------------------
+from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
+    _FcPrefetchState,
+    fc_prefetch_candidates,
+    fc_prefetch_victim_floor,
+)
+
+
+def test_fc_prefetch_candidates_cover_forecast_nearest_first():
+    """Targets are every not-yet-run predicted expert of the in-force block
+    (all drafted iterations), nearest tick first, residents skipped;
+    `max_tick` and `limit` truncate. The victim floor of a target is the
+    first tick of the iteration after the target's."""
+    L, E, T0 = 4, 8, 20
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    blk = _fc_block({(2, 5): [0], (3, 1): [0], (3, 6): [0], (0, 4): [1],
+                     (1, 2): [0], (1, 3): [2]}, T0, L, E)
+    ev.on_forecast(blk, T0, T0)
+    for layer in range(2):  # layers 0, 1 of the block's first iteration run
+        ev.on_step(layer, T0 + layer + 1)
+    now = T0 + 2  # tick of layer 1
+    res = np.zeros(L * E, bool)
+    res[3 * E + 6] = True
+    kid, tk = fc_prefetch_candidates(ev._q1, now, res, 99)
+    # (1, 2) already ran; (3, 6) resident; (1, 3) is two iterations ahead
+    assert kid.tolist() == [2 * E + 5, 3 * E + 1, 0 * E + 4, 1 * E + 3]
+    assert tk.tolist() == [23, 24, 25, 30]
+    assert fc_prefetch_victim_floor(tk, now, 1, L).tolist() == [25, 25, 29, 33]
+    kid, _ = fc_prefetch_candidates(ev._q1, now, res, 99, max_tick=now - 1 + L - 1)
+    assert kid.tolist() == [2 * E + 5, 3 * E + 1]
+    kid, _ = fc_prefetch_candidates(ev._q1, now, res, 3)
+    assert kid.tolist() == [2 * E + 5, 3 * E + 1, 0 * E + 4]
+
+
+def test_fc_prefetch_state_window_budget_and_aimd():
+    """Window = entry-to-entry time minus the layer's demand copies (decode to
+    decode, consecutive layers only); budget after WARM samples; an in-flight
+    batch at entry blocks the layer and shrinks the safety factor."""
+    st = _FcPrefetchState(num_layers=2, ms_per_expert=0.5, safety=1.0, next_min_ratio=0.5)
+    t = 0.0
+    for _ in range(_FcPrefetchState.WARM):
+        st.on_entry(0, t, True)
+        st.on_layer(0, 10, 2)  # 2 misses = 1 ms of demand copies
+        t += 0.005  # 5 ms to the next layer entry
+        st.on_entry(1, t, True)
+        st.on_layer(1, 10, 0)
+        t += 0.010
+    assert st.window[0] == pytest.approx(4.0)
+    assert st.budget(0) == 8  # 1.0 * 4 ms / 0.5 ms
+    st.on_entry(0, t + 1.0, False)  # prefill entry: no window update
+    assert st.samples[1] == _FcPrefetchState.WARM - 1
+    assert st.on_inflight(True, True) is False
+    assert st.stats["demand_blocked"] == 1 and st.s == pytest.approx(0.8)
+    assert st.budget(0) == 6
+    assert st.on_inflight(False, True) is True and st.s == pytest.approx(0.81)
+    assert st.refs_per_step == 20
+    assert st.allow_next(10) and not st.allow_next(9)
+    # measured copies replace the start-up calibration, then are tracked
+    st.on_copy_sample(4, 1.0)
+    assert st.ms_per_expert == pytest.approx(0.25) and st.budget(0) == 12  # int(.81 * 4 / .25)
+    st.on_copy_sample(2, 1.0)
+    assert st.ms_per_expert == pytest.approx(0.275)
+    assert st.summary()["ms_per_expert_startup"] == 0.5
+
+
+def test_load_spare_until_evicts_unpredicted_then_later_predicted():
+    """A prefetch load evicts unpredicted experts first, then predicted ones
+    farthest first while their next tick clears the floor of the key they
+    make room for, and truncates at the first key without such a victim
+    instead of raising; an evicted never-hit prefetch counts wasted."""
+    L, E, pool = 2, 4, 4
+    cache = _fc_cache(HorizonOPTEviction(), L, E, pool)
+    for g in range(4):  # fill with layer 0's experts 0..3
+        cache.bump("layer.0", [g])
+        cache.load([("layer.0", g)], set(), 0, "decode")
+    t0 = cache._tick
+    # layer 0: expert 0 predicted next iteration, expert 1 the one after
+    blk = _fc_block({(0, 0): [1], (0, 1): [2]}, t0, L, E)
+    cache.eviction.on_forecast(blk, t0, t0)
+    assert cache.eviction.next_tick(np.array([0, 1])).tolist() == [t0 + 3, t0 + 5]
+    cache.fc_prefetch_unused.add(("layer.0", 2))
+    keys = [("layer.1", g) for g in range(4)]
+    floor = dict(zip(keys, [0, 0, t0 + 4, t0 + 4]))
+    cache.load(keys, set(), 1, "decode", source="prefetch", spare_until=floor)
+    # g0, g1 <- unpredicted 2, 3; g2 <- expert 1 (t0+5 >= t0+4); expert 0
+    # (t0+3) is below g3's floor: g3 not loaded
+    assert set(cache.key_to_slot) == {("layer.0", 0), ("layer.1", 0), ("layer.1", 1), ("layer.1", 2)}
+    assert cache.fc_prefetch_wasted == 1 and not cache.fc_prefetch_unused
+    assert cache.evictions_by_bucket["decode"] == 3
+
+
+def test_fc_prefetch_victim_queue_order_and_floor():
+    """Lean prefetch victims: unpredicted residents oldest first, then
+    predicted ones farthest first down to the floor, then stop; pinned and
+    changed entries are skipped."""
+    import types
+    from vllm.model_executor.offloader.expert_cache import ExpertCacheOffloader
+
+    L, E, pool = 2, 4, 6
+    cache = _fc_cache(HorizonOPTEviction(), L, E, pool)
+    for g in range(3):
+        for layer in range(2):
+            cache.bump(f"layer.{layer}", [g])
+            cache.load([(f"layer.{layer}", g)], set(), layer, "decode")
+    # residents (layer, g): (0,0) (1,0) (0,1) (1,1) (0,2) (1,2), in that LRU order
+    t0 = cache._tick
+    blk = _fc_block({(0, 0): [1], (1, 0): [2], (0, 1): [2]}, t0, L, E)
+    cache.eviction.on_forecast(blk, t0, t0)
+    q1 = cache.eviction._q1
+    cache._pinned_mask[cache.key_to_slot[("layer.1", 2)]] = True
+    off = types.SimpleNamespace(_cache=cache, _fcp=None, _FCP_VQ_LEN=128,
+                                _fcp_vq=[], _fcp_vq_i=0, _fcp_vq_tick=-1)
+    off._fcp_build_victims = lambda q: ExpertCacheOffloader._fcp_build_victims(off, q)
+    nxt = lambda f: ExpertCacheOffloader._fcp_next_victim(off, q1, f)  # noqa: E731
+    k = {s: (cache.slot_to_key[s][0][-1], cache.slot_to_key[s][1]) for s in range(pool)}
+    got = []
+    for floor in [0, 0, t0 + 5, t0 + 5]:
+        s = nxt(floor)
+        got.append(None if s < 0 else k[s])
+    # unpredicted (1,1), (0,2) [(1,2) pinned]; then farthest predicted:
+    # (0,1) at t0+5 and (1,0) at t0+6 -> (1,0) first; (0,1) clears t0+5
+    assert got == [("1", 1), ("0", 2), ("1", 0), ("0", 1)]
+    assert nxt(t0 + 4) == -1  # left: (0,0) at t0+3, below the floor
+    assert k[nxt(t0 + 3)] == ("0", 0)

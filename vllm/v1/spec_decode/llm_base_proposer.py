@@ -73,9 +73,16 @@ logger = init_logger(__name__)
 def drafter_side_stream_enabled() -> bool:
     """`VLLM_MTP_DRAFTER_SIDE_STREAM=1` (draft-only): the drafter runs on its
     own stream beside the next target step (agents_horizon_opt_MTP 5e S3)."""
-    return bool(os.environ.get("VLLM_MTP_DRAFT_ONLY")) and (
-        os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1"
-    )
+    return bool(
+        os.environ.get("VLLM_MTP_DRAFT_ONLY") or verify_bg_k()
+    ) and (os.environ.get("VLLM_MTP_DRAFTER_SIDE_STREAM", "0") == "1")
+
+
+def verify_bg_k() -> int:
+    """agents_horizon_opt_MTP 7B V4: verify only the first K of the drafts;
+    the rest (and the forecast) finish on the side stream while the next
+    target step runs. 0 = off."""
+    return int(os.environ.get("VLLM_MTP_VERIFY_BG_K", "0") or 0)
 
 
 _DRAFTER_NO_GRAPHS = os.environ.get("VLLM_MTP_DRAFTER_NO_GRAPHS", "0") == "1"
@@ -266,6 +273,13 @@ class SpecDecodeBaseProposer:
         # buffer, row i < K-1 receives the hidden fed INTO step i+1 and row
         # K-1 the last step's output hidden.
         self._fc_hidden_out: torch.Tensor | None = None
+        # 7B V4: after the first `_early_k` drafts are sampled, copy them to
+        # pinned host memory and record `_early_event` (the runner hands them
+        # to the scheduler while the remaining drafts continue).
+        self._early_k = verify_bg_k()
+        self._early_event: torch.Event | None = None
+        self._early_host: torch.Tensor | None = None
+        self._early_b = 0
 
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
@@ -655,6 +669,29 @@ class SpecDecodeBaseProposer:
             self._fc_hidden_out = saved
         return g
 
+    def _maybe_publish_early(self, drafts: list[torch.Tensor]) -> None:
+        k = self._early_k
+        if not k or len(drafts) != k:
+            return
+        ids = torch.stack(drafts, dim=1)
+        b = ids.shape[0]
+        if self._early_host is None or self._early_host.shape[0] < b:
+            self._early_host = torch.zeros(
+                max(b, 256), k, dtype=ids.dtype, pin_memory=True
+            )
+            self._early_event = torch.Event()
+        self._early_host[:b].copy_(ids, non_blocking=True)
+        assert self._early_event is not None
+        self._early_event.record()
+        self._early_b = b
+
+    def take_early_drafts(self, n: int) -> list[list[int]]:
+        """7B V4: the first `_early_k` drafts of the last proposal (waits
+        only for them, not for the rest of the drafter)."""
+        assert self._early_event is not None and self._early_host is not None
+        self._early_event.synchronize()
+        return self._early_host[:n].tolist()
+
     def propose_loop_graph(
         self,
         num_speculative_tokens: int,
@@ -942,6 +979,7 @@ class SpecDecodeBaseProposer:
 
         # Generate the remaining draft tokens.
         draft_token_ids_list = [draft_token_ids]
+        self._maybe_publish_early(draft_token_ids_list)
 
         cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
             self._determine_batch_execution_and_padding(batch_size)
@@ -1050,6 +1088,7 @@ class SpecDecodeBaseProposer:
                 assert draft_probs_list is not None
                 draft_probs_list.append(draft_probs)
             draft_token_ids_list.append(draft_token_ids)
+            self._maybe_publish_early(draft_token_ids_list)
 
         if self._fc_hidden_out is not None:
             self._fc_hidden_out[:batch_size, self.num_speculative_tokens - 1].copy_(

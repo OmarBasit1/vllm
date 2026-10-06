@@ -310,7 +310,8 @@ class _Sim:
     40 per forward."""
 
     def __init__(self, card=None, n_d2h=2, auto=True, quarantine=2, max_seqs=4, n_buf=2,
-                 hist_active_rows=False, capture_staged=False, topk_dtype=torch.int64):
+                 hist_active_rows=False, capture_staged=False, topk_dtype=torch.int64,
+                 stage_max_tokens=None):
         self.card = card or _card(h_model=2, n_hist=3, top_m=8)
         self.pool = mf.SlotPool(max_seqs + quarantine)
         self.sink = _Sink()
@@ -324,6 +325,7 @@ class _Sim:
             quarantine=quarantine, device="cpu", n_buf=n_buf, drafter_dim=4,
             hidden_dtype=torch.float32, logits_dtype=torch.float32, fake=self.fake,
             hist_active_rows=hist_active_rows, capture_staged=capture_staged,
+            stage_max_tokens=stage_max_tokens,
         )
         self.topk_dtype = topk_dtype
         self.tick = 0
@@ -332,7 +334,7 @@ class _Sim:
         self.ref = _RefRing(self.card.ring_len)
         self.top8 = {}  # (req_id, token id) -> (L, 8) routing, for checks
 
-    def step(self, reqs, finished=(), preempted=(), drafted=True):
+    def step(self, reqs, finished=(), preempted=(), drafted=True, ctx_rows=None, n_drafts=None):
         self.it += 1
         plan = mf.StepPlan(self.it, reqs, list(finished), list(preempted))
         rows = self.rt.begin_step(plan, self.tick)
@@ -340,6 +342,7 @@ class _Sim:
         logits = torch.randn(L, max(n_tok, 1), E, generator=self.g)
         topk = logits.topk(8, -1).indices
         topk_in = topk.to(self.topk_dtype)
+        self.last_logits, self.last_topk = logits, topk
         for layer in range(L):
             self.mgr.poll(self.tick, layer)
             self.rt.capture_layer(layer, logits[layer], topk_in[layer])
@@ -359,7 +362,9 @@ class _Sim:
             ])
             start += r.num_tokens
         self.rt.drafter_buffer()[: len(reqs)] = torch.randn(len(reqs), self.card.k_draft, 4)
-        drafts = torch.randint(0, 1000, (len(reqs), self.card.k_draft))
+        drafts = torch.randint(1, 1000, (len(reqs), n_drafts or self.card.k_draft))
+        if ctx_rows is not None:
+            self.rt.set_ctx_rows(torch.tensor(ctx_rows))
         self.rt.end_step(drafts if drafted else None, self.tick, drafted)
         return rows
 
@@ -609,6 +614,136 @@ def test_runtime_staged_capture_matches_per_layer():
             assert torch.equal(ca[key], cb[key]), key
     assert staged == [1, 2, 3, 5, 6, 7]  # step 4 (20-token prefill) fell back
     assert sims[0].sink.calls and len(sims[0].sink.calls) == len(sims[1].sink.calls)
+
+
+def test_verify_step_masks_groups_depths_by_verify_step():
+    """7B V4: with k verified drafts, depths 0..k are the next step, the next
+    k+1 depths the step after, and so on; None keeps all in the next step."""
+    m = np.array([[1 << 0, 1 << 2, 1 << 3, 1 << 5, 1 << 6, (1 << 1) | (1 << 4)]], np.uint16)
+    assert mf.verify_step_masks(m, 2).tolist() == [[1, 1, 2, 2, 4, 3]]
+    assert mf.verify_step_masks(m, None).tolist() == [[1, 1, 1, 1, 1, 1]]
+
+
+def test_manager_verify_maps_all_depths_to_next_step():
+    """Phase 7B V1: every depth of a verify forecast is a row of the NEXT
+    step, so install ORs the depth bits into bit 0; a live contributor may
+    be scheduled with 1 + drafts tokens, but must be scheduled."""
+    mgr, pool, _ = _mgr()
+    mgr.verify = True
+    for r in "ab":
+        pool.alloc(r)
+    m = np.zeros((2, L * E), np.uint16)
+    m[0, 5] = 0b101
+    m[1, 6] = 0b010
+    _publish(mgr, pool, ["a", "b"], m, 0, _Flag(True))
+    mgr.poll(0, 0)
+    mask = mgr.sink.calls[-1][0]
+    assert mask[[5, 6]].tolist() == [1, 1] and int(mask.max()) == 1
+    assert mgr.find_violations({"a": 3, "b": 1}, set()) == []
+    assert mgr.find_violations({"a": 3}, set()) == ["b"]
+
+
+def test_runtime_verify_ctx_is_last_accepted_row():
+    """Phase 7B: a verify step runs 1+K rows per request (> max_rows, still
+    staged); the ring's ctx row is the one `set_ctx_rows` names after
+    sampling (last accepted token), not the step's last row, and draft id
+    columns past K stay zero for the H_model-wide predictor."""
+    card = _card(h_model=2, n_hist=0, h_use=2)
+    s = _Sim(card=card, capture_staged=True, stage_max_tokens=4 * 3)
+    s.step([_prefill("a", 3), _prefill("b", 2, 200)])
+    # a: bonus + 2 drafts, 1 accepted (row 1); b: bonus + 2 drafts, none (row 3)
+    reqs = [mf.ReqStep("a", 3, True, [7], [mf.ROLE_SAMPLED]),
+            mf.ReqStep("b", 3, True, [8], [mf.ROLE_SAMPLED])]
+    s.step(reqs, ctx_rows=[1, 3], n_drafts=1)
+    ring = s.rt.ring
+    ids, probs = mf.reduce_router_rows(
+        s.last_logits.transpose(0, 1), s.last_topk.transpose(0, 1))
+    for req, row in (("a", 1), ("b", 3)):
+        slot = s.pool.slot_of(req)
+        assert torch.equal(ring.ids[slot, 0], ids[row]), req
+        assert torch.equal(ring.probs[slot, 0], probs[row]), req
+    call = s.pred.calls[-1]
+    assert torch.equal(call["ctx_ids"], ids[[1, 3]])
+    assert (call["dids"][:, 0] > 0).all() and (call["dids"][:, 1] == 0).all()
+    # a mixed step over stage_max_tokens is captured per layer during the
+    # forward: no error, the verify request's ctx is its bonus row (row 0)
+    reqs = [mf.ReqStep("a", 3, True, [9], [mf.ROLE_SAMPLED], tail_offset=2),
+            _prefill("c", 12, 300)]
+    s.step(reqs, ctx_rows=[2, 14], n_drafts=1)
+    ids, _ = mf.reduce_router_rows(
+        s.last_logits.transpose(0, 1), s.last_topk.transpose(0, 1))
+    assert torch.equal(ring.ids[s.pool.slot_of("a"), 0], ids[0])
+    assert torch.equal(ring.ids[s.pool.slot_of("c"), 0], ids[14])
+    assert s.mgr.stats["ctx_rows_unstaged"] == 1
+
+
+def test_runtime_verify_gate_keeps_drafts_before_first_poorly_cached():
+    """Phase 7B gate: a request keeps drafts 1..i-1 where draft i is the
+    first whose predicted experts are < threshold resident; the dropped
+    depths are cleared from the block before it installs."""
+    card = _card(h_model=2, n_hist=0, h_use=3)
+    s = _Sim(card=card, capture_staged=True, stage_max_tokens=4 * 3)
+    s.step([_prefill("a", 3), _prefill("b", 2, 200)])
+    reqs = [mf.ReqStep("a", 3, True, [7], [mf.ROLE_SAMPLED]),
+            mf.ReqStep("b", 3, True, [8], [mf.ROLE_SAMPLED])]
+    s.step(reqs, ctx_rows=[2, 5])
+    blk = s.mgr.pending[-1]
+    m = blk.host_masks[:2].copy()
+    d1, d2 = (m >> 1) & 1 == 1, (m >> 2) & 1 == 1
+    # a: depth 1 fully resident, depth 2 not at all -> keeps 1 draft;
+    # b: nothing resident -> keeps 0
+    resident = d1[0] & ~d2[0]
+    kept = s.rt.gate_drafts(resident, 0.75)
+    assert kept[0] == (0, 1)
+    assert kept[1][1] == (1 if resident[d1[1]].mean() >= 0.75 else 0)
+    after = blk.host_masks[:2]
+    assert not ((after[0] >> 2) & 1).any() and np.array_equal(after[0] & 3, m[0] & 3)
+    assert s.mgr.stats["gate_kept_hist"][1] >= 1
+    # everything resident keeps all K drafts; a second call without a new
+    # forecast is a no-op
+    s.step(reqs, ctx_rows=[1, 3])
+    assert s.rt.gate_drafts(np.ones(L * E, bool), 0.75) == [(0, 2), (1, 2)]
+    assert s.rt.gate_drafts(np.ones(L * E, bool), 0.75) == []
+
+
+def test_runtime_verify_gate_per_depth_thresholds():
+    """A threshold list applies per draft depth (last value repeats): a
+    draft at 60% availability passes a 0.5 bar but fails a 0.75 bar."""
+    card = _card(h_model=3, n_hist=0, h_use=4)
+    s = _Sim(card=card, capture_staged=True, stage_max_tokens=4 * 4)
+    s.step([_prefill("a", 3)])
+    reqs = [mf.ReqStep("a", 4, True, [7], [mf.ROLE_SAMPLED])]
+    for thr, want in (([0.5], 3), ([0.5, 0.5, 0.75], 2), ([0.75], 0)):
+        s.step(reqs, ctx_rows=[3])
+        m = s.mgr.pending[-1].host_masks[:1].copy()
+        resident = np.zeros(L * E, bool)
+        for d in (1, 2, 3):  # 60% of each depth's own experts resident
+            keys = np.flatnonzero((m[0] >> d) & 1)
+            resident[keys[: int(0.6 * len(keys))]] = True
+        pred = [np.flatnonzero((m[0] >> d) & 1) for d in (1, 2, 3)]
+        fr = [resident[k].mean() for k in pred]
+        assert all(0.5 <= f < 0.75 for f in fr), fr
+        assert s.rt.gate_drafts(resident, thr) == [(0, want)]
+
+
+def test_runtime_verify_gate_counts_base_token_experts():
+    """With `count_base`, experts predicted for the next step's base tokens
+    (depth 0 of every decode request) count as available: they load anyway."""
+    card = _card(h_model=2, n_hist=0, h_use=3)
+    s = _Sim(card=card, capture_staged=True, stage_max_tokens=4 * 3)
+    s.step([_prefill("a", 3), _prefill("b", 2, 200)])
+    reqs = [mf.ReqStep("a", 3, True, [7], [mf.ROLE_SAMPLED]),
+            mf.ReqStep("b", 3, True, [8], [mf.ROLE_SAMPLED])]
+    for count_base in (False, True):
+        s.step(reqs, ctx_rows=[2, 5])
+        m = s.mgr.pending[-1].host_masks[:2].copy()
+        base = ((m & 1) != 0).any(0)
+        d1a = (m[0] >> 1) & 1 == 1
+        # a's depth-1 experts: all available only through the base tokens
+        resident = d1a & ~base
+        assert (d1a & base).any()
+        kept = dict(s.rt.gate_drafts(resident, 0.999, count_base=count_base))
+        assert (kept[0] >= 1) == count_base
 
 
 @pytest.mark.parametrize("wait_l0", [False, True])

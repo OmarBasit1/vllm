@@ -39,7 +39,10 @@ def cell_args(cell: dict, common: dict, block: int, out: Path) -> list[str]:
     args["repeat"] = block
     argv = [PY, str(HERE / "run_cell.py"), "--out", str(out / f"b{block}" / cell["name"])]
     for k, v in args.items():
-        argv.append(f"--{k}={v}")  # "=" form: values may start with "--"
+        if v is True:  # store_true flags (e.g. save-text)
+            argv.append(f"--{k}")
+        elif v is not False:
+            argv.append(f"--{k}={v}")  # "=" form: values may start with "--"
     return argv
 
 
