@@ -378,12 +378,13 @@ class MTPTraceCapturer:
         the decorator's eager path calls exactly ``self.forward(...)``, so
         this is reached regardless of the ``__call__`` override).
         """
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+        # FusedMoE is a factory here; the modules it builds are MoERunners.
+        from vllm.model_executor.layers.fused_moe.layer import MoERunner
         from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
         draft_moes: list[tuple[str, Any]] = []
         for name, module in drafter_model.named_modules():
-            if isinstance(module, FusedMoE) and isinstance(module.router, BaseRouter):
+            if isinstance(module, MoERunner) and isinstance(module.router, BaseRouter):
                 draft_moes.append((name, module))
         draft_moes.sort(key=lambda item: item[0])
         self._draft_layer_names = [name for name, _ in draft_moes]
