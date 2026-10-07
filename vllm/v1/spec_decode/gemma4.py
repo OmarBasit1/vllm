@@ -165,6 +165,25 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
             )
         return base
 
+    def _maybe_share_embeddings(self, target_language_model: nn.Module) -> None:
+        """Always use the target's backbone-dim embedding for draft inputs.
+
+        pre_projection takes [embed(token), hidden] of width 2 x backbone and
+        embed_input_ids scales by sqrt(backbone), so the draft's own draft-dim
+        table (kept for its tied lm_head) cannot be the input embedding. The
+        base class skips sharing when the widths differ, which is always.
+        """
+        inner = getattr(target_language_model, "model", None)
+        target_embed = getattr(inner, "embed_tokens", None)
+        if target_embed is None:
+            raise AttributeError("Gemma4 MTP needs the target's embed_tokens")
+        draft_model = self.model.model
+        draft_model.embed_tokens = target_embed
+        logger.info(
+            "Gemma4 MTP: draft inputs use the target embedding (dim %d).",
+            target_embed.weight.shape[-1],
+        )
+
     def _maybe_share_lm_head(self, target_language_model: nn.Module) -> None:
         """Gemma4 MTP always keeps its own draft-dim lm_head.
 
