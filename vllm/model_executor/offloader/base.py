@@ -110,6 +110,7 @@ class BaseOffloader(ABC):
         routed_experts: nn.Module,
         topk_ids: torch.Tensor,
         hidden_states: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
     ) -> Generator[None, None, None]:
         """Yield once per residency "wave" the MoE kernel must run for this
         step, managing GPU residency of ``routed_experts``' experts before each
