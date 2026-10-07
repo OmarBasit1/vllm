@@ -507,11 +507,12 @@ class MTPTraceCapturer:
         input_ids = kwargs.get("input_ids")
         if input_ids is None and args:
             input_ids = args[0]
+        # Clone: the proposer reuses one input buffer for every draft step.
         if isinstance(input_ids, torch.Tensor):
-            step.input_ids = input_ids.detach()
+            step.input_ids = input_ids.detach().clone()
         hidden = kwargs.get("hidden_states")
         if isinstance(hidden, torch.Tensor):
-            step.input_hidden = hidden.detach().to(torch.float16)
+            step.input_hidden = hidden.detach().to(torch.float16, copy=True)
         state.draft_steps.append(step)
         self._in_draft_pass = True
         return None

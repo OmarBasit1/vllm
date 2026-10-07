@@ -4490,6 +4490,12 @@ class GPUModelRunner(
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
+        if self.mtp_trace_capturer is not None and scheduler_output.finished_req_ids:
+            # Flush at request boundaries (before any early return: a request's
+            # finish often arrives in a step with nothing scheduled), so a
+            # stopped server loses at most the in-flight request.
+            self.mtp_trace_capturer.flush()
+
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
@@ -4576,10 +4582,6 @@ class GPUModelRunner(
                 torch.cuda.current_stream().wait_stream(self._draft_stream)
                 self._s3_blocks_freed = False
             if self.mtp_trace_capturer is not None:
-                # Flush at request boundaries so a killed server loses at
-                # most the in-flight request.
-                if scheduler_output.finished_req_ids:
-                    self.mtp_trace_capturer.flush()
                 self.mtp_trace_capturer.begin_iteration(self._mtp_trace_iter_no)
                 self._mtp_trace_iter_no += 1
             logits_indices, spec_decode_metadata = self._prepare_inputs(
