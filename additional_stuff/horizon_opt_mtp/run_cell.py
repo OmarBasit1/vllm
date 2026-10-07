@@ -68,8 +68,11 @@ PHASE6_FAST_LOCK = HERE / "phase6_fast.json"
 if PHASE6_FAST_LOCK.exists():
     PHASE6_FAST_ENV = json.loads(PHASE6_FAST_LOCK.read_text())["env"]
 INHERITED_FEATURE_PREFIXES = ("VLLM_MTP_", "VLLM_EXPERT_CACHE_", "VLLM_HB_", "VLLM_RGP_",
-                              "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_")
+                              "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_", "VLLM_MOE_INFINITY_")
 EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
+# MoE-Infinity baseline (agents/paper_mlsys/moe-infinty, Phase 1 output)
+MI_EAMC = os.environ.get(
+    "HOPT_MI_EAMC", "/export3/obasit/ClusterMoE/moe_infinity/eamc_train_c1000/eamc_counts.npy")
 
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
 ARMS: dict[str, dict] = {
@@ -131,6 +134,12 @@ ARMS: dict[str, dict] = {
             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
                     "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
                     "VLLM_EC_FC_PREFETCH": "1"}},
+    # MoE-Infinity (arXiv:2401.14361, agents/paper_mlsys/moe-infinty PLAN):
+    # autoregressive; Algorithm 1 decode eviction over the EAMC match, next-layer
+    # top-8 prefetch without budget. MI-nopf (extra): the eviction alone.
+    "MI": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC}},
+    "MI-nopf": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC,
+                                                  "VLLM_MOE_INFINITY_PREFETCH": "0"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},

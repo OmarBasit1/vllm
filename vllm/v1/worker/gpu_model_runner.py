@@ -1027,6 +1027,7 @@ class GPUModelRunner(
         self._fc_rt = None
         self._fc_iter = 0
         self._fc_active = False
+        self._mi_active = False  # MoE-Infinity baseline: offloader wants batch layouts
         self._fc_drafted = False
         # finished / preempted / resumed ids since the last forward step; the
         # scheduler reports finishes in a token-less step that returns early.
@@ -4483,7 +4484,7 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
-            if self._fc_rt is not None:
+            if self._fc_rt is not None or self._mi_active:
                 self._fc_note_lifecycle(scheduler_output)
             if self._mtp_side_draft and (
                 scheduler_output.finished_req_ids
@@ -5267,6 +5268,7 @@ class GPUModelRunner(
         model_dir = os.environ.get("VLLM_MTP_FORECAST_MODEL", "")
         truth = os.environ.get("VLLM_MTP_TRUTH_TABLE", "")
         offloader = get_offloader()
+        self._mi_active = bool(getattr(offloader, "moe_infinity_active", False))
         if truth:
             self._fc_setup_truth(truth)
             return
@@ -5398,12 +5400,13 @@ class GPUModelRunner(
             self._fc_setup()
         rt = self._fc_rt
         note = bool(getattr(offloader, "_basic_stats_path", ""))
-        if rt is None and not note and not self._spec_verify:
+        if rt is None and not note and not self._spec_verify and not self._mi_active:
             return
         from vllm.model_executor.offloader import mtp_forecast as mf
 
         R = rt.card.ring_len if rt is not None else 0
         reqs: list[mf.ReqStep] = []
+        mi_layout: list[tuple[str, int, bool]] = []
         n_dec = n_pre = 0
         for req_id, n in zip(self.input_batch.req_ids, num_scheduled.tolist()):
             st = self.requests[req_id]
@@ -5411,6 +5414,8 @@ class GPUModelRunner(
             is_decode = (n == 1 or self._spec_verify) and done >= st.num_prompt_tokens
             n_dec += is_decode
             n_pre += not is_decode
+            if self._mi_active:
+                mi_layout.append((req_id, n, is_decode))
             if rt is None:
                 continue
             prompt = st.prompt_token_ids or []
@@ -5436,6 +5441,11 @@ class GPUModelRunner(
             set_prefill = getattr(offloader, "set_step_has_prefill", None)
             if set_prefill is not None:
                 set_prefill(n_pre > 0)
+        if self._mi_active:
+            fin = self._fc_lifecycle[0]
+            if rt is None:
+                self._fc_lifecycle = (set(), set(), set())
+            offloader.mi_begin_step(mi_layout, sorted(fin))
         if rt is None:
             return
         self._fc_iter += 1

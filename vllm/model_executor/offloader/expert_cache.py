@@ -50,6 +50,7 @@ import torch
 import torch.nn as nn
 
 from vllm.logger import init_logger
+from vllm.model_executor.offloader import moe_infinity as _mi
 from vllm.model_executor.offloader import s3_beacons
 from vllm.model_executor.offloader.base import BaseOffloader
 from vllm.model_executor.offloader.expert_predictor_mlp import ExpertPredictorMLP
@@ -687,6 +688,14 @@ class VectorizedEvictionPolicy(EvictionPolicy):
         """
         raise NotImplementedError
 
+    def tiebreak_score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray | None:
+        """Optional secondary key: among candidates with exactly equal
+        `score()`, smaller is evicted first (`_GlobalExpertCache._smallest_lex`).
+        `None` (default) keeps the engine's own order for ties."""
+        return None
+
     def on_reference(
         self, key_ids: np.ndarray, hit_mask: np.ndarray, ctx: EvictionContext
     ) -> None:
@@ -1322,6 +1331,48 @@ class HorizonOPTLFUEviction(HorizonOPTEviction):
         return f.freq * (ctx.tick + 1) + f.last_used
 
 
+class MoEInfinityEviction(VectorizedEvictionPolicy):
+    """MoE-Infinity Algorithm 1 (arXiv:2401.14361 v3; contract
+    `agents/paper_mlsys/moe-infinty/PLAN.md`).
+
+    Keep-score = `moe_infinity.alg1_keep_score` over the pEAM that the
+    attached `MoEInfinityPredictor` refreshes after each layer's routing;
+    exact ties evict the least recently used (`tiebreak_score`, PLAN O3).
+    Without a prediction (no predictor, or a step that was not decode-only)
+    every score is 0, i.e. plain LRU.
+    """
+
+    features = frozenset({"key_id", "last_used"})
+
+    def __init__(self) -> None:
+        self._num_experts: int | None = None
+        self.predictor: _mi.MoEInfinityPredictor | None = None
+        self.calls = 0
+        self.unpredicted_calls = 0
+
+    def bind_num_experts(self, num_experts: int) -> None:
+        self._num_experts = num_experts
+
+    def attach(self, predictor: "_mi.MoEInfinityPredictor") -> None:
+        self.predictor = predictor
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        kid = f.key_ids_or_derive(keys, self._num_experts or 0)
+        self.calls += 1
+        pr = self.predictor
+        if pr is None or not pr.has_prediction:
+            self.unpredicted_calls += 1
+            return np.zeros(kid.shape, np.float64)
+        return pr.keep_score(kid)
+
+    def tiebreak_score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray | None:
+        return f.last_used
+
+
 class ShadowEviction(VectorizedEvictionPolicy):
     """Scores `primary` and `shadow` on every eviction but returns only the
     primary's order (PLAN D9, arm A2f: the full cost of the forecast path
@@ -1390,6 +1441,11 @@ class ShadowEviction(VectorizedEvictionPolicy):
         self.shadow_calls += 1
         return self.primary.score(keys, f, ctx)
 
+    def tiebreak_score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray | None:
+        return self.primary.tiebreak_score(keys, f, ctx)
+
 
 _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "lfu": LFUEviction,
@@ -1398,6 +1454,7 @@ _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "opt": BeladyEviction,
     "horizon_opt": HorizonOPTEviction,
     "horizon_opt_lfu": HorizonOPTLFUEviction,
+    "moe_infinity": MoEInfinityEviction,
 }
 
 
@@ -1426,7 +1483,7 @@ def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
         return MRUEviction()
     if name == "opt":
         return BeladyEviction(os.environ.get("VLLM_EXPERT_CACHE_ORACLE_TABLE", ""))
-    if name in ("horizon_opt", "horizon_opt_lfu"):
+    if name in ("horizon_opt", "horizon_opt_lfu", "moe_infinity"):
         return _EVICTION_REGISTRY[name]()
     return _EVICTION_REGISTRY[name](distance_weight=distance_weight)
 
@@ -2232,13 +2289,17 @@ class _GlobalExpertCache:
         # the two `flatnonzero` passes entirely rather than building an
         # all-False mask. Same result, and it is the common case for every
         # decode-only configuration this study measures.
+        tie = ev.tiebreak_score(keys, f, ctx)
         if not horizon:
             # Round 4d: with every index a candidate, `_smallest_indices`'
             # `keep[idx]` / `idx[...]` round trip through an explicit
             # `np.arange` is pure overhead -- select over `keep` directly.
             # Identical result: for `idx == arange(n)`, `keep[idx] is keep`
             # elementwise and `idx[x] == x`.
-            picks = self._smallest_indices(None, keep, count)
+            if tie is not None:
+                picks = self._smallest_lex(None, keep, tie, count)
+            else:
+                picks = self._smallest_indices(None, keep, count)
             return [keys[i] for i in picks]
 
         # Round 7 (P12d): INVERT the membership test. The old form ran a
@@ -2268,9 +2329,14 @@ class _GlobalExpertCache:
             mask[s] = False  # leave the scratch clean for the next call
         non_horizon_idx = np.flatnonzero(~in_horizon_arr)
         horizon_idx = np.flatnonzero(in_horizon_arr)
-        picks = self._smallest_indices(non_horizon_idx, keep, count)
-        if len(picks) < count:
-            picks += self._smallest_indices(horizon_idx, keep, count - len(picks))
+        if tie is not None:
+            picks = self._smallest_lex(non_horizon_idx, keep, tie, count)
+            if len(picks) < count:
+                picks += self._smallest_lex(horizon_idx, keep, tie, count - len(picks))
+        else:
+            picks = self._smallest_indices(non_horizon_idx, keep, count)
+            if len(picks) < count:
+                picks += self._smallest_indices(horizon_idx, keep, count - len(picks))
         # Round 7 (P12g): does the tier actually CHANGE the decision?
         # `evictions_of_horizon` cannot answer that -- it counts evictions OF
         # horizon keys, which protection drives to 0 by construction whenever
@@ -2314,6 +2380,30 @@ class _GlobalExpertCache:
             top = idx[np.argpartition(keep[idx], count - 1)[:count]]
             ordered = top[np.argsort(keep[top], kind="stable")]
         return ordered.tolist()
+
+    @staticmethod
+    def _smallest_lex(
+        idx: np.ndarray | None, keep: np.ndarray, tie: np.ndarray, count: int
+    ) -> list[int]:
+        """`_smallest_indices` ordered by (`keep`, `tie`): exact ties in `keep`
+        go to the smaller `tie` (MoE-Infinity PLAN O3). O(n): a partition finds
+        the count-th smallest `keep`; only that value's ties are ranked by
+        `tie`, and only the `count` picks are sorted."""
+        if count <= 0:
+            return []
+        cand = np.arange(keep.size) if idx is None else idx
+        if cand.size == 0:
+            return []
+        if count < cand.size:
+            v = keep[cand]
+            kth = np.partition(v, count - 1)[count - 1]
+            below = cand[v < kth]
+            eq = cand[v == kth]
+            need = count - below.size
+            if need < eq.size:
+                eq = eq[np.argpartition(tie[eq], need - 1)[:need]]
+            cand = np.concatenate([below, eq])
+        return cand[np.lexsort((tie[cand], keep[cand]))].tolist()
 
     def _free_slots(self) -> list[int]:
         return list(self._free_slots_set)
@@ -3033,6 +3123,30 @@ class ExpertCacheOffloader(BaseOffloader):
             if eviction_policy_prefill is not None
             else None
         )
+        # MoE-Infinity baseline (agents/paper_mlsys/moe-infinty PLAN Phase 3):
+        # the decode policy reads a predictor that the runner arms per step
+        # (`mi_begin_step`) and `iter_expert_waves` feeds per layer.
+        self._mi: _mi.MoEInfinityPredictor | None = None
+        self._mi_prefetch = False
+        self._mi_armed = False
+        self._mi_rows = 0
+        self._mi_next_layer = 0
+        self._mi_fork: torch.cuda.Event | None = None
+        self._mi_stats: dict[str, float] = defaultdict(float)
+        if isinstance(self.eviction, MoEInfinityEviction):
+            eamc_path = os.environ.get("VLLM_MOE_INFINITY_EAMC", "")
+            if not eamc_path:
+                raise ValueError(
+                    "eviction policy moe_infinity needs VLLM_MOE_INFINITY_EAMC "
+                    "(an eamc_counts.npy from additional_stuff/moe_infinity/build_eamc.py)"
+                )
+            self._mi = _mi.MoEInfinityPredictor(_mi.EAMC.from_counts(np.load(eamc_path)))
+            self.eviction.attach(self._mi)
+            self._mi_prefetch = os.environ.get("VLLM_MOE_INFINITY_PREFETCH", "1") == "1"
+            logger.info(
+                "MoE-Infinity: EAMC %s (%d entries), next-layer prefetch %s",
+                eamc_path, self._mi.eamc.size, "on" if self._mi_prefetch else "off",
+            )
         self._eviction_freq_decay = eviction_freq_decay
         self.offload_params = offload_params or set()
         # Stage 4 (agents_isolation/PLAN_STUDY2_BTYPE.md): "mixed=X,decode_only=Y"
@@ -4206,6 +4320,8 @@ class ExpertCacheOffloader(BaseOffloader):
         fcp = self._fcp
         if fcp is not None:
             fcp.on_entry(cur_idx, time.perf_counter(), bucket == "decode")
+        if self._mi is not None:
+            self._mi_observe(cur_idx, route_host, topk_ids)
         if not lean:
             self._update_working_set_ema(bucket, len(needed))
 
@@ -4263,6 +4379,12 @@ class ExpertCacheOffloader(BaseOffloader):
         resident = {g for g in needed if cache.is_resident(layer, g)}
         hits, misses = split_hits_misses(resident, needed)
         cache.bump(layer, needed)
+        if self._mi is not None and hits and cache.fc_prefetch_unused:
+            unused = cache.fc_prefetch_unused
+            for g in hits:
+                if (layer, g) in unused:
+                    unused.discard((layer, g))
+                    self._mi_stats["pf_used"] += 1
         self.hot_hits += len(hits)
         self.cold_streamed += len(misses)
         self.bucket_stats[bucket]["hits"] += len(hits)
@@ -4350,6 +4472,14 @@ class ExpertCacheOffloader(BaseOffloader):
             if not self._fcp_post:
                 self._fc_prefetch(cur_idx, fcp, fc_fork)
                 fc_fork = None
+        mi_fork = None
+        if (self._mi_prefetch and self._mi_armed and bucket == "decode" and cuda
+                and cur_idx + 1 < len(self._layer_order)
+                and not torch.cuda.is_current_stream_capturing()):
+            mi_fork = self._mi_fork
+            if mi_fork is None:
+                mi_fork = self._mi_fork = torch.cuda.Event()
+            mi_fork.record()
         nbytes_demand = len(misses) * cache.per_expert_bytes
         self.bytes_streamed += nbytes_demand
         self.btype_prefetch[btype].bytes_demand += nbytes_demand
@@ -4468,6 +4598,8 @@ class ExpertCacheOffloader(BaseOffloader):
         # never for the waves recorded after it.
         if fc_fork is not None:
             self._fc_prefetch(cur_idx, fcp, fc_fork)  # this layer's keys still pinned
+        if mi_fork is not None:
+            self._mi_issue_prefetch(cur_idx, btype, mi_fork)  # keys still pinned
         if lean:
             # `_issue_prefetch` with no prediction/prefetch: only this counter.
             # No step record: a trace forces detailed stats, which rules out lean.
@@ -5034,6 +5166,85 @@ class ExpertCacheOffloader(BaseOffloader):
         sets the real split before each forward."""
         self._runner_has_prefill = has_prefill
 
+    @property
+    def moe_infinity_active(self) -> bool:
+        return self._mi is not None
+
+    def mi_begin_step(
+        self, layout: list[tuple[str, int, bool]], finished: list[str]
+    ) -> None:
+        """MoE-Infinity: this forward's batch layout in row order (request id,
+        rows, is decode) and the requests finished since the last forward
+        (their decode rEAMs enter the EAMC). Prompt-including steps use the
+        prefill policy and only trace (PLAN Q6)."""
+        assert self._mi is not None
+        self._mi.begin_step(layout, finished)
+        self._mi_rows = sum(n for _, n, _ in layout)
+        self._mi_next_layer = 0
+        self._mi_armed = bool(layout)
+        if layout:
+            self._runner_has_prefill = not self._mi.decode_only
+        self._mi_stats["steps"] += 1
+
+    def _mi_observe(
+        self, cur_idx: int, route_host: torch.Tensor | None, topk_ids: torch.Tensor
+    ) -> None:
+        """Feed this layer's routing (already on the host, B2) to the
+        predictor. A forward the runner did not announce (warm-up, profiling)
+        or a layer out of order disarms it and clears the prediction."""
+        mi = self._mi
+        assert mi is not None
+        num_tokens = topk_ids.shape[0]
+        if not (self._mi_armed and cur_idx == self._mi_next_layer
+                and num_tokens >= self._mi_rows):
+            if self._mi_armed or mi.layout:
+                self._mi_stats["desync"] += self._mi_armed
+                mi.begin_step([])
+                self._mi_armed = False
+            return
+        t0 = time.perf_counter()
+        host = route_host.numpy() if route_host is not None else topk_ids.cpu().numpy()
+        mi.observe_layer(cur_idx, host.reshape(num_tokens, -1)[: self._mi_rows])
+        self._mi_next_layer += 1
+        if self._mi_next_layer == len(self._layer_order):
+            self._mi_armed = False
+        self._mi_stats["observe_ms"] += 1e3 * (time.perf_counter() - t0)
+        self._mi_stats["layer_steps"] += 1
+
+    def _mi_issue_prefetch(
+        self, cur_idx: int, btype: str, fork: "torch.cuda.Event"
+    ) -> None:
+        """PLAN Q4/O4: each decode request's top-8 experts of the next layer by
+        pEAM, no copy budget, victims by Algorithm 1 like a demand load. Issued
+        after this layer's compute launch, ordered by `fork` (recorded before
+        it), so the copies overlap this layer's compute."""
+        cache, mi = self._cache, self._mi
+        assert cache is not None and mi is not None
+        t0 = time.perf_counter()
+        st = self._mi_stats
+        nxt = self._layer_order[cur_idx + 1]
+        k2s = cache.key_to_slot
+        keys = [(nxt, g) for g in mi.prefetch_candidates().tolist() if (nxt, g) not in k2s]
+        st["pf_layer_steps"] += 1
+        if keys:
+            t1 = time.perf_counter()
+            st["pf_cand_ms"] += 1e3 * (t1 - t0)
+            st["pf_loads"] += 1
+            ev = cache.load(
+                keys, set(), cur_idx, "decode", source="prefetch", btype=btype,
+                done_event=self._fcp_next_done_event(), fork_event=fork,
+            )
+            st["pf_load_ms"] += 1e3 * (time.perf_counter() - t1)
+            if ev is not None:
+                self._pending_prefetch.append((ev, frozenset(keys)))
+            cache.fc_prefetch_unused.update(keys)
+            st["pf_issued"] += len(keys)
+            nbytes = len(keys) * cache.per_expert_bytes
+            self.prefetch_loaded += len(keys)
+            self.bytes_streamed += nbytes
+            self.btype_prefetch[btype].bytes_prefetch += nbytes
+        st["pf_host_ms"] += 1e3 * (time.perf_counter() - t0)
+
     def note_batch(self, num_decode: int, num_prefill: int) -> None:
         """Per-iteration batch composition from the runner (PLAN D10)."""
         if num_prefill == 0:
@@ -5069,6 +5280,17 @@ class ExpertCacheOffloader(BaseOffloader):
         ev = cache.eviction if cache is not None else None
         if hasattr(ev, "shadow_calls"):
             out["shadow_calls"] = ev.shadow_calls
+        if self._mi is not None and cache is not None:
+            out["moe_infinity"] = {
+                **self._mi_stats,
+                "predictor": dict(self._mi.stats),
+                "eamc_size": self._mi.eamc.size,
+                "eamc_replacements": self._mi.eamc.replacements,
+                "policy_calls": getattr(ev, "calls", 0),
+                "policy_unpredicted_calls": getattr(ev, "unpredicted_calls", 0),
+                "pf_wasted": cache.fc_prefetch_wasted,
+                "pf_unused_resident": len(cache.fc_prefetch_unused),
+            }
         rt = self._forecast_rt
         if rt is not None:
             rt.drain_stall_timers()
