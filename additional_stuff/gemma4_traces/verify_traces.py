@@ -295,13 +295,16 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
     emitted_total = 0
     req_order = []
     for i, r in enumerate(recs):
-        emitted_total += r["emitted"]
+        # collect.py's end-of-run "<tag>-flush" request is not a workload row.
+        is_flush = "-flush" in r["rid"]
+        emitted_total += 0 if is_flush else r["emitted"]
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:
             if r["rid"] in seen_done:
                 fail("request_not_contiguous", r["rid"])
             if i > 0:
                 seen_done.add(recs[i - 1]["rid"])
-            req_order.append(r["rid"])
+            if not is_flush:
+                req_order.append(r["rid"])
         if i > 0 and r["ino"] != recs[i - 1]["ino"] + 1:
             fail("iter_no_gap", (recs[i - 1]["ino"], r["ino"]))
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:

@@ -113,6 +113,14 @@ def main() -> None:
                 el = time.time() - t_start
                 print(f"[collect] {n}/{len(todo)} sent, {el:.0f}s, {el / n:.1f}s/req", flush=True)
 
+    # The trace flushes a request's iterations when the next request starts;
+    # a 1-token request makes the last real request reach disk before shutdown.
+    # Its own (prefill-only) iterations carry the id "<tag>-flush".
+    try:
+        send(base, {"prompt": "Hi", "max_tokens": 1}, f"{a.tag}-flush", 1, 120.0)
+    except requests.RequestException as e:
+        print(f"[collect] flush request failed: {e!r}", flush=True)
+
     results = [done[i] for i in sorted(done) if a.start <= i < end]
     summary = {"workload": str(a.workload), "tag": a.tag, "start": a.start, "end": end,
                **summarize(results)}
