@@ -14,6 +14,9 @@ K="${2:-8}"
 PORT="${3:-8000}"
 VENV="${VENV:-$HOME/venvs/gemma}"
 export HF_HOME="${HF_HOME:-$HOME/hf_home}"
+# FlashInfer JIT-compiles kernels at warm-up and needs ninja + nvcc on PATH.
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
+export PATH="${VENV}/bin:${CUDA_HOME}/bin:${PATH}"
 export HF_HUB_OFFLINE=1
 export VLLM_MTP_TRACE_DIR="${TRACE_DIR}"
 export VLLM_MTP_TRACE_PROB_MODE="${VLLM_MTP_TRACE_PROB_MODE:-topm_ids}"
