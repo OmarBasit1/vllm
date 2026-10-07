@@ -569,6 +569,11 @@ class GPUModelRunner(
         # Set to True after init_routed_experts_capturer() completes.
         # Prevents routed experts code from running during profiling/dummy run.
         self.routed_experts_initialized = False
+        # MTP expert trace (VLLM_MTP_TRACE_DIR); see init_mtp_trace_capturer().
+        self.mtp_trace_capturer: Any = None
+        self._mtp_trace_iter_no = 0
+        self._mtp_trace_computed_before: dict[str, int] = {}
+        self._mtp_trace_pre_tokens: dict[str, np.ndarray] = {}
         self.max_model_len = model_config.max_model_len
 
         # Always set to false after the first forward pass
@@ -3942,6 +3947,15 @@ class GPUModelRunner(
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
+        if self.mtp_trace_capturer is not None:
+            self._mtp_trace_pre_tokens = {}
+            for req_id, row in req_id_to_index_output_copy.items():
+                count = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                start = self._mtp_trace_computed_before.get(req_id)
+                if count and start is not None:
+                    self._mtp_trace_pre_tokens[req_id] = self.input_batch.token_ids_cpu[
+                        row, start : start + count
+                    ].copy()
         for req_idx in range(num_sampled_tokens):
             if self.use_async_scheduling:
                 sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
@@ -4561,10 +4575,24 @@ class GPUModelRunner(
                 # the raw cache tensors).
                 torch.cuda.current_stream().wait_stream(self._draft_stream)
                 self._s3_blocks_freed = False
+            if self.mtp_trace_capturer is not None:
+                # Flush at request boundaries so a killed server loses at
+                # most the in-flight request.
+                if scheduler_output.finished_req_ids:
+                    self.mtp_trace_capturer.flush()
+                self.mtp_trace_capturer.begin_iteration(self._mtp_trace_iter_no)
+                self._mtp_trace_iter_no += 1
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+            if self.mtp_trace_capturer is not None:
+                # The drafter later advances num_computed_tokens_cpu in place.
+                self._mtp_trace_computed_before = {
+                    req_id: int(self.input_batch.num_computed_tokens_cpu[i])
+                    for i, req_id in enumerate(self.input_batch.req_ids)
+                    if req_id
+                }
             self._fc_begin_step(scheduler_output, num_scheduled_tokens_np)
 
             cascade_attn_prefix_lens = None
@@ -5104,6 +5132,14 @@ class GPUModelRunner(
                     | Gemma4Proposer,
                 )
                 self.drafter.dummy_run(num_tokens=1)
+
+        if self.mtp_trace_capturer is not None:
+            self._finish_mtp_trace_iteration(
+                scheduler_output,
+                req_ids_output_copy,
+                req_id_to_index_output_copy,
+                valid_sampled_token_ids,
+            )
 
         self._fc_end_step()
 
@@ -7357,6 +7393,9 @@ class GPUModelRunner(
         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
         from vllm.v1.worker.workspace import reset_workspace_manager
 
+        if self.mtp_trace_capturer is not None:
+            self.mtp_trace_capturer.close()
+            self.mtp_trace_capturer = None
         # Calls torch.accelerator.synchronize()
         self._cleanup_profiling_kv_cache()
         if current_platform.is_rocm():
@@ -8528,6 +8567,150 @@ class GPUModelRunner(
             device=self.device,
         )
         self.routed_experts_initialized = True
+
+    def init_mtp_trace_capturer(self) -> None:
+        """Per-iteration MoE routing + drafter-state trace for expert-prediction
+        training (mtp_trace_logger.py). Enabled by VLLM_MTP_TRACE_DIR. Needs
+        --enforce-eager (the drafter capture patches its forward) and
+        --no-async-scheduling (one open iteration at a time)."""
+        trace_dir = os.environ.get("VLLM_MTP_TRACE_DIR")
+        if not trace_dir:
+            return
+        from vllm.model_executor.layers.fused_moe.layer import MoERunner
+        from vllm.model_executor.layers.fused_moe.mtp_trace_logger import (
+            MTPTraceCapturer,
+            MTPTraceConfig,
+        )
+        from vllm.model_executor.layers.fused_moe.router.base_router import (
+            BaseRouter,
+        )
+
+        if self.use_async_scheduling:
+            raise ValueError("MTP trace requires --no-async-scheduling")
+        if not self.model_config.enforce_eager:
+            raise ValueError("MTP trace requires --enforce-eager")
+        env = os.environ.get
+        cfg = MTPTraceConfig(
+            out_dir=trace_dir,
+            gate_input_mode=env("VLLM_MTP_TRACE_GATE_INPUT", "none"),
+            prob_mode=env("VLLM_MTP_TRACE_PROB_MODE", "topm_ids"),
+            prob_top_m=int(env("VLLM_MTP_TRACE_TOP_M", "32")),
+            iters_per_chunk=int(env("VLLM_MTP_TRACE_ITERS_PER_CHUNK", "64")),
+            max_bytes=int(env("VLLM_MTP_TRACE_MAX_BYTES", "0")),
+        )
+        capturer = MTPTraceCapturer(
+            cfg=cfg,
+            num_experts=int(self.model_config.get_num_experts()),
+            hidden_size=int(self.model_config.get_hidden_size()),
+            tp_rank=get_tp_group().rank_in_group,
+        )
+        runners = sorted(
+            (
+                m
+                for m in self.model.modules()
+                if isinstance(m, MoERunner) and isinstance(m.router, BaseRouter)
+            ),
+            key=lambda m: m.layer_id,
+        )
+        capturer.configure_target_layers([m.layer_name for m in runners])
+        for m in runners:
+
+            def _trace_fn(
+                topk_ids, topk_weights, router_logits, hidden_states, _name=m.layer_name
+            ):
+                if not capturer.is_active():
+                    return
+                probs = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
+                capturer.capture_target(
+                    _name, topk_ids, topk_weights, hidden_states, probs
+                )
+
+            m.router.set_trace_fn(_trace_fn)
+
+        drafter_model = getattr(getattr(self, "drafter", None), "model", None)
+        if isinstance(drafter_model, nn.Module):
+            capturer.bind_drafter(drafter_model)
+
+        spec = self.speculative_config
+        capturer.chunk_extra = {
+            "model": self.model_config.model,
+            "prob_source": "softmax_fp32(router_logits)",
+            "spec_method": spec.method if spec is not None else None,
+            "num_speculative_tokens": (
+                spec.num_speculative_tokens if spec is not None else 0
+            ),
+        }
+        if capturer.enabled:
+            # Gemma4 folds a learned per-expert scale into topk_weights.
+            runner_ids = {id(m): m.layer_name for m in runners}
+            names, scales = [], []
+            for module in self.model.modules():
+                scale = getattr(module, "per_expert_scale", None)
+                experts = getattr(module, "experts", None)
+                if isinstance(scale, torch.Tensor) and id(experts) in runner_ids:
+                    names.append(runner_ids[id(experts)])
+                    scales.append(scale.detach().float().cpu().numpy())
+            if scales:
+                np.savez(
+                    os.path.join(trace_dir, f"router_meta_pid{os.getpid()}.npz"),
+                    layer_names=np.asarray(names),
+                    per_expert_scale=np.stack(scales),
+                )
+        self.mtp_trace_capturer = capturer
+        logger.info(
+            "MTP expert trace on: %d target MoE layers, drafter=%s, dir=%s",
+            len(runners),
+            type(drafter_model).__name__ if drafter_model is not None else None,
+            trace_dir,
+        )
+
+    def _finish_mtp_trace_iteration(
+        self,
+        scheduler_output: "SchedulerOutput",
+        req_ids_output_copy: list[str],
+        req_id_to_index_output_copy: dict[str, int],
+        valid_sampled_token_ids: list[list[int]],
+    ) -> None:
+        """Assemble the iteration's metadata and close it. Positions come from
+        the post-_prepare_inputs snapshot and token ids from the pre-sample
+        snapshot (see mtp-expert-prediction COLLECTION_PLAN_K8.md sec. 4)."""
+        from vllm.model_executor.layers.fused_moe.mtp_trace_logger import (
+            build_iteration_meta,
+        )
+
+        req_ids = [r for r in req_ids_output_copy if r]
+        num_scheduled = scheduler_output.num_scheduled_tokens
+        num_computed_before: dict[str, int] = {}
+        token_ids, positions, req_index = [], [], []
+        for req_idx, req_id in enumerate(req_ids):
+            count = num_scheduled.get(req_id, 0)
+            if count == 0:
+                continue
+            row = req_id_to_index_output_copy[req_id]
+            start = self._mtp_trace_computed_before.get(req_id)
+            if start is None:
+                start = int(self.input_batch.num_computed_tokens_cpu[row])
+            num_computed_before[req_id] = start
+            snap = self._mtp_trace_pre_tokens.get(req_id)
+            if snap is None or len(snap) != count:
+                snap = self.input_batch.token_ids_cpu[row, start : start + count]
+            token_ids.append(snap)
+            positions.append(np.arange(start, start + count))
+            req_index.append(np.full(count, req_idx, dtype=np.int32))
+        if not token_ids:
+            self.mtp_trace_capturer.end_iteration(meta={})
+            return
+        meta = build_iteration_meta(
+            req_ids=req_ids,
+            num_scheduled_tokens=num_scheduled,
+            num_computed_before=num_computed_before,
+            spec_decode_tokens=scheduler_output.scheduled_spec_decode_tokens,
+            sampled_token_ids=valid_sampled_token_ids,
+            token_ids=np.concatenate(token_ids),
+            token_positions=np.concatenate(positions),
+            token_req_index=np.concatenate(req_index),
+        )
+        self.mtp_trace_capturer.end_iteration(meta)
 
     def _bind_routed_experts_capturer(self, capturer: RoutedExpertsCapturer) -> None:
         from vllm.model_executor.layers.fused_moe.layer import MoERunner

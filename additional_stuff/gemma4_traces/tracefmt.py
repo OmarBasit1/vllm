@@ -1,4 +1,12 @@
-"""Shared low-level access to Stage 9 MTP trace directories.
+"""Shared low-level access to Gemma-4 MTP trace directories (port of the
+Qwen3.5 Stage 9 reader on branch mtp-expert-prediction).
+
+Gemma-4-26B-A4B-it differences: 30 MoE layers x 128 experts (top-8); the
+drafter (`-assistant`) is dense, so draft steps carry no routing; each draft
+step logs `output_hidden` (draft dim 1024, produces the token) and
+`output_backbone_hidden` (2816, fed to the next step as `input_hidden`);
+`topk_weights` include a learned per-expert scale (`router_meta_pid*.npz`),
+so `topk_weights / scale[layer, id]` is what sums to 1.
 
 A trace directory holds `mtp_trace_pid*_chunkNNNNNNNN.msgpack.zst` files (64
 engine iterations each) plus `index_pid*.jsonl` sidecars. Decoding is done
@@ -18,8 +26,8 @@ that script's docstring for which invariants are actually checked):
   (proposed during t-1), and equal chunk t's draft-row `token_ids`.
 * The drafter block of iteration t runs AFTER t's verify pass: step 0 covers
   every row of chunk t, and the state carried into step 1 (which proposes the
-  drafts verified at t+1) is `step0.output_hidden[acc_t]`, i.e. row = this
-  iteration's own accept count. Steps 1..K-1 are single-row.
+  drafts verified at t+1) is `step0.output_backbone_hidden[acc_t]`, i.e. row =
+  this iteration's own accept count. Steps 1..K-1 are single-row.
 * `prob_ids`/`probs` (prob_mode=topm_ids) ranks 0..7 are the model's real
   top-8 (spliced from topk_ids); ranks 8..31 come from an independent softmax
   with the real top-8 masked out, so they are a DIFFERENT basis from 0..7.
@@ -34,17 +42,18 @@ import msgspec
 import numpy as np
 import zstandard
 
-NUM_LAYERS = 40
-NUM_EXPERTS = 256
+NUM_LAYERS = 30
+NUM_EXPERTS = 128
 TOPK = 8
 TOP_M = 32
-HIDDEN = 2048
+HIDDEN = 1024           # drafter output_hidden (draft dim)
+BACKBONE_HIDDEN = 2816  # target hidden; drafter input_hidden / output_backbone_hidden
 
 ROLE_PREFILL = 0
 ROLE_DECODE = 1
 ROLE_DRAFT_BASE = 2
 
-TRACE_ROOT = Path("/export3/obasit/ClusterMoE/mtp_pred/traces/stage9")
+TRACE_ROOT = Path(os.environ.get("GEMMA4_TRACE_ROOT", str(Path.home() / "gemma4_traces")))
 WORKLOADS = ("codegen", "sharegpt", "wildchat")
 MODES = ("verify", "draft_only")
 
@@ -87,3 +96,17 @@ def chunk_jobs(trace_dir: str | Path, limit: int | None = None) -> list[tuple[st
     if limit:
         idx = idx[:limit]
     return [(str(trace_dir), r["chunk"]) for r in idx]
+
+
+def load_expert_scale(trace_dir: str | Path) -> np.ndarray | None:
+    """[NUM_LAYERS, NUM_EXPERTS] per-expert routing scale, or None if absent.
+    All servers writing into one dir load the same checkpoint; the first
+    sidecar is used and the rest must match it."""
+    paths = sorted(Path(trace_dir).glob("router_meta_pid*.npz"))
+    if not paths:
+        return None
+    first = np.load(paths[0])["per_expert_scale"]
+    for p in paths[1:]:
+        if not np.array_equal(np.load(p)["per_expert_scale"], first):
+            raise ValueError(f"{p}: per_expert_scale differs from {paths[0]}")
+    return first

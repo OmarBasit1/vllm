@@ -1,4 +1,10 @@
-"""Full-corpus integrity verification for Stage 9 trace directories.
+"""Full-corpus integrity verification for Gemma-4 trace directories (port of
+Stage 9 `verify_traces.py`; Gemma differences in `tracefmt.py`'s docstring).
+
+Gemma changes to the checks below: 30 layers x 128 experts; `weights` and
+`probids` divide topk_weights by the per-expert scale first; `carry` and
+`chain` compare `output_backbone_hidden` (what the next step receives) with
+the next step's `input_hidden`.
 
 Supersedes `../stage9_integrity_checks.py` for full-corpus use. That script's
 drafter row-indexing check (plan S4.3) never executes: for step 0 -> 1 the
@@ -66,14 +72,14 @@ import numpy as np
 
 from .tracefmt import (
     MODES, NUM_EXPERTS, NUM_LAYERS, ROLE_DRAFT_BASE, ROLE_PREFILL, TOP_M, TOPK, TRACE_ROOT,
-    WORKLOADS, chunk_jobs, decode_chunk, unpack,
+    WORKLOADS, chunk_jobs, decode_chunk, load_expert_scale, unpack,
 )
 
 MAX_SAMPLES = 5
 
 
 def _process(args):
-    trace_dir, chunk_name, K = args
+    trace_dir, chunk_name, K, scale = args
     ch = decode_chunk(trace_dir, chunk_name)
     fails: Counter = Counter()
     samples: dict[str, list] = {}
@@ -121,6 +127,8 @@ def _process(args):
         st = np.sort(topk, axis=-1)
         if (np.diff(st, axis=-1) == 0).any():
             fail("topk_duplicate_expert", ino)
+        if scale is not None:
+            tokw = tokw.astype(np.float64) / scale[np.arange(NUM_LAYERS)[None, :, None], topk]
         wsum = tokw.astype(np.float64).sum(-1)
         dw = float(np.abs(wsum - 1).max())
         stats["weights_sum_maxdev_x1e6"] = max(stats["weights_sum_maxdev_x1e6"], int(dw * 1e6))
@@ -193,10 +201,12 @@ def _process(args):
         steps = it.get("draft") or []
         carried_row, proposals = None, None
         if steps:
-            s0o = unpack(steps[0].get("output_hidden"))
+            # The state handed to the next step: Gemma4MTP's backbone output.
+            nxt = "output_backbone_hidden" if steps[0].get("output_backbone_hidden") else "output_hidden"
+            s0o = unpack(steps[0].get(nxt))
             s0i = unpack(steps[0].get("input_hidden"))
             for si, stp in enumerate(steps):
-                for nm in ("input_hidden", "output_hidden"):
+                for nm in ("input_hidden", "output_hidden", "output_backbone_hidden"):
                     h = unpack(stp.get(nm))
                     if h is None:
                         continue
@@ -227,7 +237,7 @@ def _process(args):
                             fail("carry_row_ne_this_iter_acc", (ino, match.tolist(), expect))
                         stats["carry_checked"] += 1
                 for si in range(1, len(steps) - 1):
-                    a = unpack(steps[si].get("output_hidden"))
+                    a = unpack(steps[si].get(nxt))
                     b = unpack(steps[si + 1].get("input_hidden"))
                     if a is None or b is None or not np.array_equal(a[0], b[0]):
                         fail("chain_handoff_mismatch", (ino, si))
@@ -249,7 +259,8 @@ def _process(args):
 
 
 def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None) -> dict:
-    jobs = [(d, c, K) for d, c in chunk_jobs(trace_dir, limit)]
+    scale = load_expert_scale(trace_dir)
+    jobs = [(d, c, K, scale) for d, c in chunk_jobs(trace_dir, limit)]
     t0 = time.time()
     fails, stats, samples = Counter(), Counter(), {}
     maxabs = 0.0
@@ -336,6 +347,7 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
     mean_acc = sum(a * c for a, c in acc_hist.items()) / max(spec, 1)
     return {
         "trace_dir": str(trace_dir), "mode": mode, "K": K,
+        "expert_scale_loaded": scale is not None,
         "chunks": len(jobs), "iterations": stats["iterations"], "spec_iterations": spec,
         "prefill_iterations": stats["prefill_iterations"], "requests": len(req_order),
         "emitted_tokens_total": emitted_total,

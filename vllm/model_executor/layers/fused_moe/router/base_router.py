@@ -181,10 +181,17 @@ class BaseRouter(FusedMoERouter):
         self.top_k = top_k
         self.global_num_experts = global_num_experts
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        # MTP expert-trace callback:
+        # (topk_ids, topk_weights, router_logits, hidden_states).
+        self.trace_fn: Callable[..., None] | None = None
 
     def set_capture_fn(self, capture_fn: Callable[[torch.Tensor], None] | None) -> None:
         """Set a capture callback for logical routed expert IDs."""
         self.capture_fn = capture_fn
+
+    def set_trace_fn(self, trace_fn: Callable[..., None] | None) -> None:
+        """Set a callback receiving the routing result and its inputs."""
+        self.trace_fn = trace_fn
 
     def _validate_eplb_state(self) -> None:
         """Validate that EPLB state is properly initialized if EPLB is enabled."""
@@ -295,6 +302,8 @@ class BaseRouter(FusedMoERouter):
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
+        if self.trace_fn is not None:
+            self.trace_fn(topk_ids, topk_weights, router_logits, hidden_states)
 
         # Step 3: Apply EPLB mapping
         topk_ids = self._apply_eplb_mapping(topk_ids)

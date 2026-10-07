@@ -20,6 +20,19 @@ visible inside ``GPUModelRunner.execute_model``, so the scheduler is untouched.
 Arrays are stored as raw little-endian buffers plus dtype/shape, never as
 nested Python lists -- the pre-existing per-request logger calls ``.tolist()``,
 which promotes fp16 to float64 msgpack and produces 150-200 MB per request.
+
+Gemma-4 port (branch ``gemma4``). Differences from the Qwen3.5 traces:
+
+* The drafter (``Gemma4MTP``, the ``-assistant`` checkpoint) is dense, so
+  ``draft_layer_names`` is empty and the draft steps carry no routing.
+* Its forward returns ``(draft_hidden, backbone_hidden)``: ``output_hidden``
+  is the draft-dim state that produces the draft token (via lm_head), and
+  ``output_backbone_hidden`` is ``post_projection(output_hidden)``, the
+  backbone-dim state fed to the next step as ``input_hidden``.
+* ``probs`` are ``softmax(router_logits)`` over all experts in fp32 (Gemma's
+  router emits fp32 logits); ``topk_weights`` are what the model uses:
+  renormalised top-k probabilities times a learned per-expert scale. The
+  scales are written once per server to ``router_meta_pid*.npz``.
 """
 
 from __future__ import annotations
@@ -237,6 +250,8 @@ class _DraftStep:
     input_ids: torch.Tensor | None = None
     input_hidden: torch.Tensor | None = None
     output_hidden: torch.Tensor | None = None
+    # Second forward output when the drafter returns a tuple (Gemma4MTP).
+    output_backbone_hidden: torch.Tensor | None = None
     topk_ids: torch.Tensor | None = None
     topk_weights: torch.Tensor | None = None
     probs: torch.Tensor | None = None
@@ -281,6 +296,8 @@ class MTPTraceCapturer:
         self._state: _IterationState | None = None
         self._in_draft_pass = False
         self._pending: list[dict[str, Any]] = []
+        # Extra chunk-level metadata (e.g. model name, how probs were made).
+        self.chunk_extra: dict[str, Any] = {}
         self._writer: _ChunkWriter | None = None
         if self.enabled:
             self._writer = _ChunkWriter(Path(cfg.out_dir), cfg.compression_level)
@@ -505,11 +522,21 @@ class MTPTraceCapturer:
         tensor = output[0] if isinstance(output, tuple) else output
         if isinstance(tensor, torch.Tensor):
             state.draft_steps[-1].output_hidden = tensor.detach().to(torch.float16)
+        if isinstance(output, tuple) and len(output) > 1:
+            backbone = output[1]
+            if isinstance(backbone, torch.Tensor):
+                state.draft_steps[-1].output_backbone_hidden = backbone.detach().to(
+                    torch.float16
+                )
         return None
 
     # ------------------------------------------------------------------
     # iteration lifecycle
     # ------------------------------------------------------------------
+    def is_active(self) -> bool:
+        """True while an iteration is open (between begin and end)."""
+        return self._state is not None
+
     def should_trace(self) -> bool:
         if not self.enabled or self._writer is None:
             return False
@@ -615,6 +642,7 @@ class MTPTraceCapturer:
                     "input_ids": _pack(_np(step.input_ids, torch.int32)),
                     "input_hidden": _pack(_np(step.input_hidden)),
                     "output_hidden": _pack(_np(step.output_hidden)),
+                    "output_backbone_hidden": _pack(_np(step.output_backbone_hidden)),
                     "topk_ids": _pack(_np(step.topk_ids, torch.int16)),
                     "topk_weights": _pack(_np(step.topk_weights, torch.float16)),
                     "probs": _pack(_np(step.probs)),
@@ -649,6 +677,7 @@ class MTPTraceCapturer:
             "draft_layer_names": self._draft_layer_names,
             "iterations": self._pending,
         }
+        chunk.update(self.chunk_extra)
         self._pending = []
         self._writer.submit(chunk)
 

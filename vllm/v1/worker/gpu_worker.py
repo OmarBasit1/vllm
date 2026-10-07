@@ -739,6 +739,8 @@ class Worker(WorkerBase):
 
         if self.model_config.enable_return_routed_experts:
             self.model_runner.init_routed_experts_capturer()
+        if hasattr(self.model_runner, "init_mtp_trace_capturer"):
+            self.model_runner.init_mtp_trace_capturer()
 
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
