@@ -1306,6 +1306,25 @@ class _FcPrefetchState:
         return st
 
 
+class _FineMoEPrefetchBudget(_FcPrefetchState):
+    """agents/paper_mlsys/finemoe D13: V4p's copy-idle-window measurement with
+    the scale fixed at 1 (no AIMD). Prefetch only at a layer boundary without
+    a demand miss ("pause on a miss", S7) and with no earlier prefetch batch
+    still copying (the code's one-at-a-time copies)."""
+
+    def __init__(self, num_layers: int, ms_per_expert: float) -> None:
+        super().__init__(num_layers, ms_per_expert, safety=1.0)
+
+    def on_inflight(self, overshot: bool, has_misses: bool) -> bool:
+        if overshot:
+            self.stats["skipped_inflight"] += 1
+            return False
+        if has_misses:
+            self.stats["skipped_miss"] += 1
+            return False
+        return True
+
+
 class HorizonOPTLFUEviction(HorizonOPTEviction):
     """`horizon_opt_lfu`: as `HorizonOPTEviction`, but the unpredicted tier is
     least-frequently-used first, ties least-recently-used (the simulator's
@@ -1391,6 +1410,64 @@ class ShadowEviction(VectorizedEvictionPolicy):
         return self.primary.score(keys, f, ctx)
 
 
+class FineMoEEviction(VectorizedEvictionPolicy):
+    """FineMoE eviction (arXiv:2502.05370 section 4.5; agents/paper_mlsys/
+    finemoe PLAN S6, C1, C2): evict the lowest `p * freq` first.
+
+    `freq` is the cache's own global use count (+1 per key per layer-step it
+    is routed to, kept across evictions; needs `freq_decay == 1`). `p` is the
+    latest searched probability of each key: `set_layer_p` overwrites a whole
+    layer's row with the batch-maximum prediction, `reset_p` sets every key
+    (1.0 at start, 1/J at a prefill). The live path breaks ties in the
+    engine's candidate order; `tiebreak_key_id` (offline replay only, ~0.3 ms
+    per call at 3k candidates) breaks them by lower key id (PLAN C6).
+    """
+
+    features = frozenset({"freq", "key_id"})
+
+    def __init__(self, tiebreak_key_id: bool = False) -> None:
+        self.tiebreak_key_id = tiebreak_key_id
+        self._num_experts: int | None = None
+        self._num_layers: int | None = None
+        self._p: np.ndarray | None = None
+
+    def bind_num_experts(self, num_experts: int) -> None:
+        self._num_experts = num_experts
+        self._alloc()
+
+    def bind_num_layers(self, num_layers: int) -> None:
+        self._num_layers = num_layers
+        self._alloc()
+
+    def _alloc(self) -> None:
+        if self._num_experts and self._num_layers and self._p is None:
+            self._p = np.ones(self._num_layers * self._num_experts, np.float64)
+
+    @property
+    def p(self) -> np.ndarray:
+        if self._p is None:
+            raise RuntimeError("FineMoEEviction used before bind_num_experts/layers")
+        return self._p
+
+    def reset_p(self, value: float) -> None:
+        self.p[:] = value
+
+    def set_layer_p(self, layer: int, row: np.ndarray) -> None:
+        e = self._num_experts or 0
+        self.p[layer * e : (layer + 1) * e] = row
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        kid = f.key_ids_or_derive(keys, self._num_experts or 0)
+        keep = self.p[kid] * f.freq
+        if not self.tiebreak_key_id:
+            return keep
+        rank = np.empty(keep.size, np.float64)
+        rank[np.lexsort((kid, keep))] = np.arange(keep.size)
+        return rank
+
+
 _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "lfu": LFUEviction,
     "lru": LRUEviction,
@@ -1398,6 +1475,7 @@ _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "opt": BeladyEviction,
     "horizon_opt": HorizonOPTEviction,
     "horizon_opt_lfu": HorizonOPTLFUEviction,
+    "finemoe": FineMoEEviction,
 }
 
 
@@ -1426,7 +1504,7 @@ def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
         return MRUEviction()
     if name == "opt":
         return BeladyEviction(os.environ.get("VLLM_EXPERT_CACHE_ORACLE_TABLE", ""))
-    if name in ("horizon_opt", "horizon_opt_lfu"):
+    if name in ("horizon_opt", "horizon_opt_lfu", "finemoe"):
         return _EVICTION_REGISTRY[name]()
     return _EVICTION_REGISTRY[name](distance_weight=distance_weight)
 
@@ -3324,6 +3402,13 @@ class ExpertCacheOffloader(BaseOffloader):
         # Live MTP forecast runtime (`mtp_forecast.ForecastRuntime`), attached
         # by the model runner in draft-only mode; None = feature off.
         self._forecast_rt = None
+        # agents/paper_mlsys/finemoe: gate-distribution capture
+        # (`finemoe_runtime.FineMoECapture`), attached by the model runner.
+        self._finemoe_capture = None
+        # agents/paper_mlsys/finemoe: live FineMoE (`FineMoERuntime`)
+        self._finemoe = None
+        self._fm_t_begin: float | None = None
+        self._fm_w0: float | None = None  # EMA ms, step start -> layer 0 entry
         # agents_horizon_opt_MTP Phase 6 knobs, resolved in `post_init`.
         self._lean = False
         self._route_bufs: dict[torch.dtype, torch.Tensor] | None = None
@@ -3510,7 +3595,11 @@ class ExpertCacheOffloader(BaseOffloader):
             self._route_cap = int(env("VLLM_EC_ROUTE_PINNED_MAX", "512"))
             self._route_ev = torch.cuda.Event()
         cache.enable_static_map(env("VLLM_EC_STATIC_MAP", "0") == "1")
-        if env("VLLM_EC_FC_PREFETCH", "0") == "1" and cache._cuda:
+        if env("VLLM_FINEMOE_STORE", "") and cache is not None and cache._cuda:
+            self._fcp = _FineMoEPrefetchBudget(
+                len(self._layer_order), self._t_per_expert_ms
+            )
+        elif env("VLLM_EC_FC_PREFETCH", "0") == "1" and cache._cuda:
             self._fcp = _FcPrefetchState(
                 len(self._layer_order),
                 self._t_per_expert_ms,
@@ -4127,6 +4216,19 @@ class ExpertCacheOffloader(BaseOffloader):
             rt.manager.poll(cache._tick, cur_idx)
             if router_logits is not None:
                 rt.capture_layer(cur_idx, router_logits, topk_ids)
+        fmc = self._finemoe_capture
+        if fmc is not None and router_logits is not None:
+            fmc.capture_layer(cur_idx, router_logits, topk_ids)
+        fmr = self._finemoe
+        if fmr is not None and router_logits is not None:
+            if cur_idx == 0 and self._fm_t_begin is not None:
+                w = (time.perf_counter() - self._fm_t_begin) * 1e3
+                self._fm_w0 = w if self._fm_w0 is None else self._fm_w0 + 0.1 * (
+                    w - self._fm_w0
+                )
+                self._fm_t_begin = None
+            fmr.consume(cur_idx)  # before capture_layer overwrites the pending layer
+            fmr.capture_layer(cur_idx, router_logits)
         if cur_idx == 0:
             self._basic_dirty = True
 
@@ -4263,6 +4365,12 @@ class ExpertCacheOffloader(BaseOffloader):
         resident = {g for g in needed if cache.is_resident(layer, g)}
         hits, misses = split_hits_misses(resident, needed)
         cache.bump(layer, needed)
+        if fmr is not None and fmr.shield:
+            # C3: a prefetched key is shielded until its layer has run
+            fmr.stats["prefetch_used"] += sum((layer, g) in fmr.shield for g in hits)
+            fmr.shield.difference_update(
+                (layer, g) for g in range(cache.global_num_experts)
+            )
         self.hot_hits += len(hits)
         self.cold_streamed += len(misses)
         self.bucket_stats[bucket]["hits"] += len(hits)
@@ -4349,6 +4457,8 @@ class ExpertCacheOffloader(BaseOffloader):
             fc_fork.record()
             if not self._fcp_post:
                 self._fc_prefetch(cur_idx, fcp, fc_fork)
+                if fmr is not None and fmr.searching and fcp is not None:
+                    self._finemoe_prefetch(cur_idx, fcp.budget(cur_idx), fc_fork)
                 fc_fork = None
         nbytes_demand = len(misses) * cache.per_expert_bytes
         self.bytes_streamed += nbytes_demand
@@ -5011,6 +5121,85 @@ class ExpertCacheOffloader(BaseOffloader):
         if self._trace_path:
             runtime.manager.write_event = self._trace_write
 
+    def attach_finemoe(self, runtime) -> None:
+        """agents/paper_mlsys/finemoe: hook a `FineMoERuntime` in; its `p`
+        goes into the decode eviction policy, which must be `finemoe`."""
+        ev = self._cache.eviction if self._cache is not None else self.eviction
+        if not isinstance(ev, FineMoEEviction):
+            raise ValueError(
+                "VLLM_FINEMOE_STORE needs --expert-cache-eviction-policy finemoe"
+            )
+        if self._cache is None or self._cache.freq_decay != 1.0:
+            raise ValueError("FineMoE's freq is a lifetime count (C1): freq_decay=1")
+        if not isinstance(self._fcp, _FineMoEPrefetchBudget):
+            raise ValueError("FineMoE prefetch budget not set up (needs CUDA)")
+        runtime.policy = ev
+        self._finemoe = runtime
+
+    def finemoe_begin_prefetch(self) -> None:
+        """D7 + D13 at step start (semantic predictions, layers 0..d-1): as
+        many copies as the measured step-start -> layer-0 window fits."""
+        fmr, fcp = self._finemoe, self._fcp
+        self._fm_t_begin = time.perf_counter()
+        if fmr is None or fcp is None or not fmr.searching or self._fm_w0 is None:
+            return
+        if self._fcp_last_ev is not None and not self._fcp_last_ev.query():
+            fmr.stats["prefetch_skipped_inflight"] += 1
+            return
+        budget = max(0, int(self._fm_w0 / max(fcp.ms_per_expert, 1e-6)))
+        fmr.stats["begin0_budget_sum"] += budget
+        fork = torch.cuda.Event()
+        fork.record()
+        self._finemoe_prefetch(-1, budget, fork)
+        self._fm_t_begin = time.perf_counter()
+
+    def _finemoe_prefetch(self, cur_idx: int, budget: int, fork) -> None:
+        """Issue up to `budget` queued FineMoE prefetches for layers after
+        `cur_idx`, highest `p / (l - l_now)` first. Victims: the decode
+        policy's lowest `p * freq`, never this step's pinned keys; shielded
+        keys only as the last resort (C3)."""
+        fmr = self._finemoe
+        assert fmr is not None
+        t_in = time.perf_counter()
+        try:
+            self._finemoe_prefetch_issue(cur_idx, budget, fork)
+        finally:
+            fmr.stats["host_prefetch_ms"] += 1e3 * (time.perf_counter() - t_in)
+
+    def _finemoe_prefetch_issue(self, cur_idx: int, budget: int, fork) -> None:
+        cache, fmr = self._cache, self._finemoe
+        assert cache is not None and fmr is not None
+        fmr.stats["prefetch_layer_steps"] += 1
+        if budget <= 0:
+            return
+        E = cache.global_num_experts
+        resident = np.zeros(len(self._layer_order) * E, dtype=bool)
+        resident[cache._slot_key_id[cache._occ_mask]] = True
+        kid = fmr.queue.ordered(cur_idx, resident)[:budget]
+        if not len(kid):
+            return
+        order = self._layer_order
+        keys = [(order[k // E], k % E) for k in kid.tolist()]
+        ev = self._fcp_next_done_event()
+        got = cache.load(
+            keys, fmr.shield, max(cur_idx, 0), "decode", source="prefetch",
+            done_event=ev, fork_event=fork,
+        )
+        k2s = cache.key_to_slot
+        loaded = [k for k in keys if k in k2s]
+        fmr.queue.discard(kid)
+        fmr.stats["prefetch_truncated"] += len(keys) - len(loaded)
+        if not loaded or got is None:
+            return
+        fmr.stats["prefetch_issued"] += len(loaded)
+        fmr.shield.update(loaded)
+        self._pending_prefetch.append((got, frozenset(loaded)))
+        self._fcp_last_ev = got
+
+    def attach_finemoe_capture(self, capture) -> None:
+        capture.bind(len(self._layer_index))
+        self._finemoe_capture = capture
+
     def forecast_sink(self):
         """The decode policy, if it consumes forecasts (`on_forecast`)."""
         ev = self._cache.eviction if self._cache is not None else self.eviction
@@ -5066,6 +5255,8 @@ class ExpertCacheOffloader(BaseOffloader):
                 "copy_ms": cache.fc_prefetch_copy_ms,
                 "unused_resident": len(cache.fc_prefetch_unused),
             }
+        if self._finemoe is not None:
+            out["finemoe"] = {**self._finemoe.summary(), "w0_ms": self._fm_w0}
         ev = cache.eviction if cache is not None else None
         if hasattr(ev, "shadow_calls"):
             out["shadow_calls"] = ev.shadow_calls
@@ -5229,6 +5420,11 @@ class ExpertCacheOffloader(BaseOffloader):
 
     def _log_final_stats(self) -> None:
         # Registered via atexit; never let shutdown-time logging raise.
+        if self._finemoe_capture is not None:
+            try:
+                self._finemoe_capture.close()
+            except Exception:
+                logger.exception("finemoe capture: close failed")
         try:
             logger.info("[ExpertCacheOffloader] final stats:")
             self._log_stats_line()

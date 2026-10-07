@@ -1,0 +1,12 @@
+{
+  "rule": "request_grouped_split(S9 ids, seed=0) train; sorted (workload, line); Random(0).shuffle; first N per workload; Random(0).shuffle again",
+  "per_workload": 50,
+  "train_requests": 2100,
+  "dropped_train_prompts_equal_to_held_out": 0,
+  "held_out_id_overlap": 0,
+  "counts": {
+    "codegen": 50,
+    "sharegpt": 50,
+    "wildchat": 50
+  }
+}

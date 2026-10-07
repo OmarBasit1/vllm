@@ -131,6 +131,12 @@ ARMS: dict[str, dict] = {
             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
                     "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
                     "VLLM_EC_FC_PREFETCH": "1"}},
+    # agents/paper_mlsys/finemoe: FineMoE (arXiv:2502.05370) baseline, AR decoding,
+    # pre-filled Expert Map Store (build_store.py), searches on the GPU (D12),
+    # prefetch into the copy engine's idle time (D13); run with --prefill-policy lru
+    "FineMoE": {"policy": "finemoe",
+                "env": {"VLLM_FINEMOE_STORE":
+                        "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
