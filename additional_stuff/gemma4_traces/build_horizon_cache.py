@@ -24,6 +24,10 @@ Differences from the Qwen cache (shapes: 30 layers, 128 experts, K=8):
                                      logits picked d_{i+1}. (Qwen used the next
                                      step's input; Gemma's next input is a linear
                                      projection of this state.)
+  target_hidden   float16 [2816]     the target's final hidden state at the carried
+                                     row = draft step 0's input_hidden there (what
+                                     the drafter chain starts from). Not in Qwen's
+                                     cache.
   drafter_topk    absent: Gemma's drafter is dense.
   *_weights       the router's top-8 weights divided by Gemma's learned
                   per-expert scale, i.e. renormalised top-8 probabilities that sum
@@ -50,7 +54,7 @@ from pathlib import Path
 import numpy as np
 
 from .tracefmt import (
-    HIDDEN, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOPK, chunk_jobs, decode_chunk,
+    BACKBONE_HIDDEN, HIDDEN, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOPK, chunk_jobs, decode_chunk,
     load_expert_scale, unpack,
 )
 
@@ -120,9 +124,13 @@ def _process(args):
                     ok = False
                     break
                 h[i] = x[row]
+            th = unpack(steps[0].get("input_hidden")) if ok else None
+            if th is None or th.shape[0] <= last or th.shape[1] != BACKBONE_HIDDEN:
+                ok = False
             if ok:
                 register = {
                     "drafter_hidden": h,
+                    "target_hidden": th[last].astype(np.float16),
                     "last_accepted_topk": topk[last].astype(np.uint8),
                     "last_accepted_weights": tw[last].astype(np.float16),
                     "last_accepted_prob_ids": pid[last].astype(np.uint8),
@@ -140,7 +148,7 @@ def _process(args):
 
 
 FIELDS = {
-    "drafter_hidden": np.float16, "last_accepted_topk": np.uint8,
+    "drafter_hidden": np.float16, "target_hidden": np.float16, "last_accepted_topk": np.uint8,
     "last_accepted_weights": np.float16, "last_accepted_prob_ids": np.uint8, "last_accepted_probs": np.float16,
     "current_topk": np.uint8, "num_accepted_prev": np.int8, "from_prefill": np.uint8,
     "prev_token_ids": np.int32, "n_prev_token_ids": np.int8,
@@ -257,6 +265,7 @@ def build(set_name: str, trace_root: Path, out_root: Path, split: list[str] | No
             "unjoined_completions": n_unjoined, "flush_iterations_skipped": n_flush, "skipped": skipped,
             "weights": "topk_weights / per_expert_scale (sum to 1)",
             "drafter_hidden": "output_hidden (1024) of draft step i at the carried row",
+            "target_hidden": "step-0 input_hidden (2816) at the carried row: target final hidden state",
             "split_codes": SPLIT_CODE if split is not None else None,
             "partial": bool(limit), "built": time.strftime("%Y-%m-%dT%H:%M:%S")}
     (d / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -311,6 +320,9 @@ def check_cache(d: Path) -> dict:
     dh = np.asarray(L("drafter_hidden")[idx]).astype(np.float32)
     res["drafter_hidden_finite"] = bool(np.isfinite(dh).all())
     res["drafter_hidden_rows_nonzero_frac"] = float((np.abs(dh).sum(-1) > 0).mean())
+    th = np.asarray(L("target_hidden")[idx]).astype(np.float32)
+    res["target_hidden_finite"] = bool(np.isfinite(th).all())
+    res["target_hidden_rows_nonzero_frac"] = float((np.abs(th).sum(-1) > 0).mean())
     if (d / "split.npy").exists():
         sp, rows = L("split"), L("request_row")
         per_row = {}
@@ -323,6 +335,7 @@ def check_cache(d: Path) -> dict:
                  and res["prefill_samples_have_prev_minus1"] and res["one_prefill_sample_per_request_max"]
                  and res["prob_ids8_eq_last_accepted_topk_frac"] == 1.0 and res["drafter_hidden_finite"]
                  and res["drafter_hidden_rows_nonzero_frac"] == 1.0
+                 and res["target_hidden_finite"] and res["target_hidden_rows_nonzero_frac"] == 1.0
                  and res["last_accepted_weights_sum_maxdev"] < 5e-3
                  and res["draft_weights_sum_maxdev"] < 5e-3
                  and res.get("prev_token_id_matches_accepted_draft_frac", 1.0) == 1.0
