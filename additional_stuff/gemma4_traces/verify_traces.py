@@ -1,6 +1,10 @@
 """Full-corpus integrity verification for Gemma-4 trace directories (port of
 Stage 9 `verify_traces.py`; Gemma differences in `tracefmt.py`'s docstring).
 
+Graph mode adds `stale`: a step's row-0 routing (30 x 8 ids) must differ from
+the previous step's, which shows the routers' buffer writes ran in every graph
+replay.
+
 Gemma changes to the checks below: 30 layers x 128 experts; `weights` and
 `probids` divide topk_weights by the per-expert scale first; `carry` and
 `chain` compare `output_backbone_hidden` (what the next step receives) with
@@ -255,6 +259,7 @@ def _process(args):
             "ino": ino, "rid": rid, "prefill": is_prefill, "pos0": int(pos[0]), "posmax": int(pos[-1]),
             "acc": acc, "nd": nd, "tok0": int(toks[0]), "last_sampled": sampled[-1] if sampled else None,
             "drafts": drafts, "proposals": proposals, "carried": carried_row, "emitted": len(sampled),
+            "r0": topk[0].tobytes(), "exec_mode": ch.get("exec_mode"),
         })
     return {"chunk": chunk_name, "iter_start": ch["iter_start"], "iter_end": ch["iter_end"],
             "prob_mode": ch.get("prob_mode"), "gate_input_mode": ch.get("gate_input_mode"),
@@ -313,6 +318,9 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:
             continue
         p = recs[i - 1]
+        if r["r0"] == p["r0"]:
+            fail("stale_row0_routing_eq_prev_iter", r["ino"])
+        stats["stale_checked"] += 1
         # continuity + token join
         if p["prefill"]:
             exp = p["posmax"] + 1
@@ -375,6 +383,8 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
         "chain_handoffs_checked": stats["chain_handoffs_checked"],
         "carry_chain_skipped_no_backbone": stats["carry_chain_skipped_no_backbone"],
         "continuity_checked": stats["continuity_checked"], "join_checked": stats["join_checked"],
+        "stale_checked": stats["stale_checked"],
+        "exec_modes": dict(Counter(r["exec_mode"] for r in recs)),
         "proposal_iters_checked": stats["proposal_iters_checked"],
         # The logger's drafter pre-hook never receives input_ids for this model
         # (always None), so S4.2 cannot be checked via the drafter's own inputs.

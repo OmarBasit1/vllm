@@ -8572,9 +8572,10 @@ class GPUModelRunner(
 
     def init_mtp_trace_capturer(self) -> None:
         """Per-iteration MoE routing + drafter-state trace for expert-prediction
-        training (mtp_trace_logger.py). Enabled by VLLM_MTP_TRACE_DIR. Needs
-        --enforce-eager (the drafter capture patches its forward) and
-        --no-async-scheduling (one open iteration at a time)."""
+        training (mtp_trace_logger.py). Enabled by VLLM_MTP_TRACE_DIR. Works
+        with CUDA graphs (routing goes to fixed buffers written inside the MoE
+        op); needs --no-async-scheduling (one open iteration at a time). Must
+        run before CUDA graph capture so the graphs include the buffer writes."""
         trace_dir = os.environ.get("VLLM_MTP_TRACE_DIR")
         if not trace_dir:
             return
@@ -8589,8 +8590,6 @@ class GPUModelRunner(
 
         if self.use_async_scheduling:
             raise ValueError("MTP trace requires --no-async-scheduling")
-        if not self.model_config.enforce_eager:
-            raise ValueError("MTP trace requires --enforce-eager")
         env = os.environ.get
         cfg = MTPTraceConfig(
             out_dir=trace_dir,
@@ -8615,29 +8614,29 @@ class GPUModelRunner(
             ),
             key=lambda m: m.layer_id,
         )
-        capturer.configure_target_layers([m.layer_name for m in runners])
-        for m in runners:
+        capturer.configure_target_layers(
+            [m.layer_name for m in runners],
+            top_k=runners[0].router.top_k,
+            max_tokens=self.max_num_tokens,
+            device=self.device,
+        )
+        for i, m in enumerate(runners):
+            m.router.set_trace_fn(capturer.make_target_trace_fn(i))
 
-            def _trace_fn(
-                topk_ids, topk_weights, router_logits, hidden_states, _name=m.layer_name
-            ):
-                if not capturer.is_active():
-                    return
-                probs = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
-                capturer.capture_target(
-                    _name, topk_ids, topk_weights, hidden_states, probs
-                )
-
-            m.router.set_trace_fn(_trace_fn)
-
-        drafter_model = getattr(getattr(self, "drafter", None), "model", None)
-        if isinstance(drafter_model, nn.Module):
-            capturer.bind_drafter(drafter_model)
+        drafter = getattr(self, "drafter", None)
+        drafter_model = getattr(drafter, "model", None)
+        if drafter is not None and hasattr(drafter, "trace_draft_fn"):
+            drafter.trace_draft_fn = capturer.draft_step
 
         spec = self.speculative_config
         capturer.chunk_extra = {
             "model": self.model_config.model,
             "prob_source": "softmax_fp32(router_logits)",
+            "exec_mode": (
+                "eager"
+                if self.model_config.enforce_eager
+                else f"cudagraph:{self.compilation_config.cudagraph_mode}"
+            ),
             "spec_method": spec.method if spec is not None else None,
             "num_speculative_tokens": (
                 spec.num_speculative_tokens if spec is not None else 0
@@ -8701,7 +8700,7 @@ class GPUModelRunner(
             positions.append(np.arange(start, start + count))
             req_index.append(np.full(count, req_idx, dtype=np.int32))
         if not token_ids:
-            self.mtp_trace_capturer.end_iteration(meta={})
+            self.mtp_trace_capturer.end_iteration(meta={}, num_tokens=0)
             return
         meta = build_iteration_meta(
             req_ids=req_ids,
@@ -8713,7 +8712,9 @@ class GPUModelRunner(
             token_positions=np.concatenate(positions),
             token_req_index=np.concatenate(req_index),
         )
-        self.mtp_trace_capturer.end_iteration(meta)
+        self.mtp_trace_capturer.end_iteration(
+            meta, num_tokens=sum(len(t) for t in token_ids)
+        )
 
     def _bind_routed_experts_capturer(self, capturer: RoutedExpertsCapturer) -> None:
         from vllm.model_executor.layers.fused_moe.layer import MoERunner

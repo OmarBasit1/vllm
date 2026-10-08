@@ -5,6 +5,7 @@ import dataclasses
 import os
 import time
 import types
+from collections.abc import Callable
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, cast
 
@@ -187,6 +188,9 @@ class SpecDecodeBaseProposer:
         # Used by draft models with Q-only attention that share KV
         # with the target and always predict from the same position.
         self.constant_draft_positions: bool = False
+        # MTP expert trace: called after each drafter forward with
+        # (input_ids, input_hidden, model output, real row count).
+        self.trace_draft_fn: Callable[..., None] | None = None
 
         self.parallel_drafting_token_id: int = 0
         self.parallel_drafting_hidden_state_tensor: torch.Tensor | None = None
@@ -911,6 +915,13 @@ class SpecDecodeBaseProposer:
         ):
             with record_function_or_nullcontext("mtp: forward"):
                 ret_hidden_states = self.model(**model_kwargs)
+            if self.trace_draft_fn is not None:
+                self.trace_draft_fn(
+                    model_kwargs.get("input_ids"),
+                    model_kwargs.get("hidden_states"),
+                    ret_hidden_states,
+                    num_tokens,
+                )
             if not self.model_returns_tuple():
                 last_hidden_states = ret_hidden_states
                 hidden_states = last_hidden_states
@@ -1073,6 +1084,13 @@ class SpecDecodeBaseProposer:
             ):
                 with record_function_or_nullcontext("mtp: forward"):
                     ret_hidden_states = self.model(**model_kwargs)
+                if self.trace_draft_fn is not None:
+                    self.trace_draft_fn(
+                        model_kwargs.get("input_ids"),
+                        model_kwargs.get("hidden_states"),
+                        ret_hidden_states,
+                        batch_size,
+                    )
                 if not self.model_returns_tuple():
                     last_hidden_states = ret_hidden_states
                     hidden_states = ret_hidden_states

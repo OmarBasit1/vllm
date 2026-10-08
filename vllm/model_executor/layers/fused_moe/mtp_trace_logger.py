@@ -231,52 +231,50 @@ class _ChunkWriter:
                 self._index_fp.close()
 
 
-class _ForwardPatchHandle:
-    """``.remove()``-compatible handle for the ``forward`` monkey-patch in
-    ``bind_drafter()``, so ``MTPTraceCapturer.close()`` can restore the
-    original bound method the same way it removes real hook handles."""
-
-    def __init__(self, module: torch.nn.Module, original_forward: Any) -> None:
-        self._module = module
-        self._original_forward = original_forward
-
-    def remove(self) -> None:
-        try:
-            del self._module.forward  # type: ignore[union-attr]
-        except AttributeError:
-            self._module.forward = self._original_forward  # type: ignore[method-assign]
-
-
 @dataclass
 class _DraftStep:
-    """One MTP drafter forward pass within an iteration."""
+    """One drafter forward pass within an iteration (real rows only)."""
 
     input_ids: torch.Tensor | None = None
     input_hidden: torch.Tensor | None = None
     output_hidden: torch.Tensor | None = None
     # Second forward output when the drafter returns a tuple (Gemma4MTP).
     output_backbone_hidden: torch.Tensor | None = None
-    topk_ids: torch.Tensor | None = None
-    topk_weights: torch.Tensor | None = None
-    probs: torch.Tensor | None = None
-    prob_ids: torch.Tensor | None = None
-    gate_input: torch.Tensor | None = None
 
 
 @dataclass
 class _IterationState:
     iter_no: int
     t_start_ns: int
-    target: dict[str, tuple[torch.Tensor, ...]] = field(default_factory=dict)
     draft_steps: list[_DraftStep] = field(default_factory=list)
 
 
+@dataclass
+class _TargetBuffers:
+    """Fixed device buffers the routers write every forward, CUDA-graph safe."""
+
+    topk_ids: torch.Tensor  # int16 [T, L, k]
+    topk_weights: torch.Tensor  # fp16 [T, L, k]
+    probs: torch.Tensor  # fp16 [T, L, m]
+    prob_ids: torch.Tensor  # uint8 [T, L, m]
+
+
 class MTPTraceCapturer:
-    """Collects per-iteration MoE routing for the target model and MTP drafter.
+    """Collects per-iteration MoE routing for the target model and the drafter's
+    per-step states, compatible with CUDA graphs and torch.compile.
+
+    Target routing: each MoE layer's router calls the function from
+    :meth:`make_target_trace_fn` inside the MoE op, which writes the step's
+    routing into fixed device buffers with tensor ops only, so graph replays
+    fill them too. :meth:`end_iteration` copies rows ``[:num_tokens]`` (the
+    real, unpadded tokens) to the host. ``prob_ids[..., :k]`` are the router's
+    real top-k ids; ranks k..m-1 are the next experts by probability.
+
+    Drafter: the proposer calls :meth:`draft_step` after each drafter forward,
+    outside any graph, with the real row count.
 
     Only tensor-parallel rank 0 records: the router is replicated across TP
-    ranks and ``topk_ids`` are global expert IDs, so rank 0 already sees the
-    complete routing decision.
+    ranks and ``topk_ids`` are global expert IDs.
     """
 
     def __init__(
@@ -286,6 +284,10 @@ class MTPTraceCapturer:
         hidden_size: int,
         tp_rank: int = 0,
     ) -> None:
+        if cfg.prob_mode != "topm_ids":
+            raise ValueError("graph-mode MTP trace supports prob_mode=topm_ids only")
+        if cfg.gate_input_mode != "none":
+            raise ValueError("graph-mode MTP trace supports gate_input_mode=none only")
         self.cfg = cfg
         self.num_experts = num_experts
         self.hidden_size = hidden_size
@@ -293,12 +295,8 @@ class MTPTraceCapturer:
         self.disabled_reason: str | None = None
 
         self._target_layer_names: list[str] = []
-        self._draft_layer_names: list[str] = []
-        self._gate_input_layers: set[int] = set()
-        self._hook_handles: list[Any] = []
-
+        self._buf: _TargetBuffers | None = None
         self._state: _IterationState | None = None
-        self._in_draft_pass = False
         self._pending: list[dict[str, Any]] = []
         # Extra chunk-level metadata (e.g. model name, how probs were made).
         self.chunk_extra: dict[str, Any] = {}
@@ -309,240 +307,88 @@ class MTPTraceCapturer:
     # ------------------------------------------------------------------
     # binding
     # ------------------------------------------------------------------
-    def configure_target_layers(self, layer_names: list[str]) -> None:
-        """Register the target model's MoE layer names, in layer order.
-
-        This does *not* install any router capture callback -- the target
-        model's routers are already driven by the shared capture closure in
-        ``GPUModelRunner._bind_moe_capture_hooks`` (which also serves the
-        legacy ``RoutedExpertsCapturer`` / ``MoEProfiler``), so a second,
-        independent ``set_capture_fn`` here would silently clobber theirs.
-        Call :meth:`capture_target` from that shared closure instead.
-        """
-        self._target_layer_names = list(layer_names)
-        self._gate_input_layers = set(
-            self.cfg.gate_input_layers(len(self._target_layer_names))
-        )
-
-    def capture_target(
+    def configure_target_layers(
         self,
-        layer_name: str,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor | None,
-        hidden_states: torch.Tensor,
-        expert_probabilities: torch.Tensor | None,
+        layer_names: list[str],
+        top_k: int,
+        max_tokens: int,
+        device: torch.device,
     ) -> None:
-        """Record one target-model MoE layer's routing for the current
-        iteration. Called from the shared capture closure."""
-        state = self._state
-        if state is None:
-            return
-        if layer_name not in self._target_layer_names:
-            # Defensive: the shared capture closure in
-            # GPUModelRunner._bind_moe_capture_hooks walks the same
-            # static_forward_context dict this capturer's target-layer set
-            # was built from, so if that dict ever again ends up containing
-            # a non-target module (e.g. the MTP drafter's own MoE layer --
-            # see the runner's exclusion of self._mtp_drafter_module_ids),
-            # skip it here rather than corrupt state.target.
-            return
-        layer_index = self._target_layer_index(layer_name)
-        gate_input = None
-        if layer_index in self._gate_input_layers:
-            gate_input = hidden_states.detach().to(torch.float16)
-        probs, prob_ids = self._reduce_probs(expert_probabilities, topk_ids)
-        state.target[layer_name] = (
-            topk_ids.detach(),
-            topk_weights.detach() if topk_weights is not None else None,
-            probs,
-            prob_ids,
-            gate_input,
+        """Register the target's MoE layer names (in layer order) and allocate
+        the routing buffers for up to ``max_tokens`` tokens per forward."""
+        self._target_layer_names = list(layer_names)
+        num_layers = len(layer_names)
+        m = min(self.cfg.prob_top_m, self.num_experts)
+        if m < top_k:
+            raise ValueError(f"prob_top_m={m} < top_k={top_k}")
+        shape_k = (max_tokens, num_layers, top_k)
+        shape_m = (max_tokens, num_layers, m)
+        id_dtype = torch.uint8 if self.num_experts <= 256 else torch.int16
+        self._buf = _TargetBuffers(
+            topk_ids=torch.zeros(shape_k, dtype=torch.int16, device=device),
+            topk_weights=torch.zeros(shape_k, dtype=torch.float16, device=device),
+            probs=torch.zeros(shape_m, dtype=torch.float16, device=device),
+            prob_ids=torch.zeros(shape_m, dtype=id_dtype, device=device),
         )
 
-    def bind_drafter(self, drafter_model: torch.nn.Module) -> None:
-        """Install router capture callbacks and a forward wrapper on the MTP
-        drafter model. Fully self-contained: nothing else drives the
-        drafter's router capture_fn or forward wrapper, so no closure sharing
-        is needed here (unlike the target model).
+    def make_target_trace_fn(self, layer_index: int):
+        """Router trace callback for one layer: graph-safe buffer writes."""
+        buf = self._buf
+        assert buf is not None, "configure_target_layers() first"
+        k = buf.topk_ids.shape[-1]
+        m = buf.probs.shape[-1]
 
-        NOTE: this does NOT use ``register_forward_pre_hook``/
-        ``register_forward_hook``. Confirmed via live debugging (a router-
-        level capture_fn fired correctly while these hooks never fired even
-        once): drafter model classes are decorated with
-        ``@support_torch_compile`` (``vllm/compilation/decorators.py``),
-        which replaces the class's ``__call__`` outright
-        (``cls.__call__ = __call__``). Under ``--enforce-eager`` that
-        replacement's first branch is ``return self.forward(*args,
-        **kwargs)`` -- a direct call to ``forward``, bypassing
-        ``nn.Module._call_impl`` entirely, which is what normally runs
-        registered forward hooks. The router capture worked because it's a
-        plain function call inside the router's own ``forward()``, not a
-        PyTorch hook. Fixed by monkey-patching ``drafter_model.forward``
-        itself (an instance-level attribute shadows the class method, and
-        the decorator's eager path calls exactly ``self.forward(...)``, so
-        this is reached regardless of the ``__call__`` override).
-        """
-        # FusedMoE is a factory here; the modules it builds are MoERunners.
-        from vllm.model_executor.layers.fused_moe.layer import MoERunner
-        from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
-
-        draft_moes: list[tuple[str, Any]] = []
-        for name, module in drafter_model.named_modules():
-            if isinstance(module, MoERunner) and isinstance(module.router, BaseRouter):
-                draft_moes.append((name, module))
-        draft_moes.sort(key=lambda item: item[0])
-        self._draft_layer_names = [name for name, _ in draft_moes]
-        for _name, module in draft_moes:
-            module.router.set_capture_fn(self._make_draft_capture_fn())
-
-        original_forward = drafter_model.forward
-
-        def _wrapped_forward(*args: Any, **kwargs: Any) -> Any:
-            self._drafter_pre_hook(drafter_model, args, kwargs)
-            output = original_forward(*args, **kwargs)
-            self._drafter_post_hook(drafter_model, args, kwargs, output)
-            return output
-
-        drafter_model.forward = _wrapped_forward  # type: ignore[method-assign]
-        self._hook_handles.append(_ForwardPatchHandle(drafter_model, original_forward))
-
-        logger.info(
-            "MTP trace capturer bound: %d target MoE layers, %d drafter MoE "
-            "layers, gate_input_mode=%s (%d layers kept), prob_mode=%s",
-            len(self._target_layer_names),
-            len(self._draft_layer_names),
-            self.cfg.gate_input_mode,
-            len(self._gate_input_layers),
-            self.cfg.prob_mode,
-        )
-
-    def _make_draft_capture_fn(self):
-        def _capture(
+        def _trace(
             topk_ids: torch.Tensor,
             topk_weights: torch.Tensor | None,
+            router_logits: torch.Tensor,
             hidden_states: torch.Tensor,
-            expert_probabilities: torch.Tensor | None,
         ) -> None:
-            state = self._state
-            if state is None or not state.draft_steps:
-                return
-            step = state.draft_steps[-1]
-            step.topk_ids = topk_ids.detach()
-            step.topk_weights = (
-                topk_weights.detach() if topk_weights is not None else None
-            )
-            step.probs, step.prob_ids = self._reduce_probs(expert_probabilities, topk_ids)
-            if self.cfg.gate_input_mode != "none":
-                step.gate_input = hidden_states.detach().to(torch.float16)
+            n = topk_ids.shape[0]
+            ids = topk_ids.long()
+            probs = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
+            buf.topk_ids[:n, layer_index].copy_(topk_ids)
+            if topk_weights is not None:
+                buf.topk_weights[:n, layer_index].copy_(topk_weights)
+            buf.probs[:n, layer_index, :k].copy_(probs.gather(-1, ids))
+            buf.prob_ids[:n, layer_index, :k].copy_(topk_ids)
+            if m > k:
+                tail = probs.scatter(-1, ids, float("-inf")).topk(m - k, dim=-1)
+                buf.probs[:n, layer_index, k:].copy_(tail.values)
+                buf.prob_ids[:n, layer_index, k:].copy_(tail.indices)
 
-        return _capture
+        return _trace
 
-    def _target_layer_index(self, layer_name: str) -> int:
-        return self._target_layer_names.index(layer_name)
-
-    def _reduce_probs(
+    def draft_step(
         self,
-        probs: torch.Tensor | None,
-        topk_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Apply the configured probability-retention mode.
-
-        Returns ``(values, ids)``. ``ids`` is only populated for
-        ``prob_mode="topm_ids"`` -- every other mode returns ``None`` there,
-        matching the pre-existing on-disk shape for old readers.
-
-        ``topk_ids`` (the router's REAL, already-selected top-k, k=8 here)
-        is spliced into ranks 0..7 verbatim when given, rather than
-        recomputed by independently top-k'ing ``probs``. This model has no
-        ``e_score_correction_bias`` (confirmed live: routing is plain
-        softmax-of-router_logits, no aux-loss-free bias term), so naively
-        ``probs.topk(m)`` was expected to reproduce ``topk_ids`` exactly --
-        it measured only ~71-75% row-level set overlap on a pilot corpus.
-        Root cause: ``probs`` here comes from a SEPARATE, independent
-        ``torch.softmax(router_logits)`` call (BaseRouter's
-        ``_compute_expert_probability_map``), not the fused CUDA/Triton
-        kernel's own internal top-k selection -- two computations of the
-        same math via different code paths are not guaranteed bit-identical,
-        and with 256 experts (many near-tied in probability, per the
-        existing tail-mass measurements) that's enough drift to reorder the
-        boundary. Splicing the real ``topk_ids``/their probs in guarantees
-        ranks 0..7 always match what the model actually selected, which is
-        what "whatever the actual model uses" means when there's no bias
-        term to align to instead.
-        """
-        if probs is None or self.cfg.prob_mode == "none":
-            return None, None
-        detached = probs.detach()
-        if self.cfg.prob_mode == "full":
-            return detached.to(torch.float16), None
-        # "topm"/"topm_ids": keep the m largest probabilities. Plain "topm"
-        # keeps values only -- the IDs are recoverable from topk_ids for the
-        # first k, and the tail mass is what matters for near-miss analysis.
-        # "topm_ids" additionally keeps which expert each rank belongs to,
-        # since ranks 9..m are otherwise anonymous. Expert ids are <256, so
-        # uint8 is exactly wide enough (32 bytes/layer/token for m=32).
-        m = min(self.cfg.prob_top_m, detached.shape[-1])
-        if self.cfg.prob_mode != "topm_ids" or topk_ids is None:
-            top = detached.topk(m, dim=-1)
-            ids = top.indices.to(torch.uint8) if self.cfg.prob_mode == "topm_ids" else None
-            return top.values.to(torch.float16), ids
-
-        k = topk_ids.shape[-1]
-        real_ids = topk_ids.long()
-        real_vals = detached.gather(-1, real_ids)
-        tail_m = max(m - k, 0)
-        if tail_m == 0:
-            return real_vals[..., :m].to(torch.float16), real_ids[..., :m].to(torch.uint8)
-        # Mask out the real top-k so the tail can't re-list the same experts.
-        masked = detached.scatter(-1, real_ids, float("-inf"))
-        tail = masked.topk(tail_m, dim=-1)
-        values = torch.cat([real_vals, tail.values], dim=-1).to(torch.float16)
-        ids = torch.cat([topk_ids, tail.indices], dim=-1).to(torch.uint8)
-        return values, ids
-
-    # ------------------------------------------------------------------
-    # drafter hooks
-    # ------------------------------------------------------------------
-    def _drafter_pre_hook(self, module, args, kwargs):
+        input_ids: torch.Tensor | None,
+        input_hidden: torch.Tensor | None,
+        output: Any,
+        num_rows: int,
+    ) -> None:
+        """Record one drafter forward; called by the proposer right after it.
+        Inputs and outputs may be graph-owned buffers, so the real rows are
+        copied before the next step reuses them."""
         state = self._state
         if state is None:
-            return None
+            return
+        n = num_rows
         step = _DraftStep()
-        input_ids = kwargs.get("input_ids")
-        if input_ids is None and args:
-            input_ids = args[0]
-        # Clone: the proposer reuses one input buffer for every draft step.
         if isinstance(input_ids, torch.Tensor):
-            step.input_ids = input_ids.detach().clone()
-        hidden = kwargs.get("hidden_states")
-        if isinstance(hidden, torch.Tensor):
-            step.input_hidden = hidden.detach().to(torch.float16, copy=True)
-        state.draft_steps.append(step)
-        self._in_draft_pass = True
-        return None
-
-    def _drafter_post_hook(self, module, args, kwargs, output):
-        state = self._state
-        if state is None or not state.draft_steps:
-            return None
-        tensor = output[0] if isinstance(output, tuple) else output
-        if isinstance(tensor, torch.Tensor):
-            state.draft_steps[-1].output_hidden = tensor.detach().to(torch.float16)
+            step.input_ids = input_ids[:n].clone()
+        if isinstance(input_hidden, torch.Tensor):
+            step.input_hidden = input_hidden[:n].to(torch.float16, copy=True)
+        out = output[0] if isinstance(output, tuple) else output
+        if isinstance(out, torch.Tensor):
+            step.output_hidden = out[:n].to(torch.float16, copy=True)
         if self.cfg.draft_backbone and isinstance(output, tuple) and len(output) > 1:
-            backbone = output[1]
-            if isinstance(backbone, torch.Tensor):
-                state.draft_steps[-1].output_backbone_hidden = backbone.detach().to(
-                    torch.float16
-                )
-        return None
+            if isinstance(output[1], torch.Tensor):
+                step.output_backbone_hidden = output[1][:n].to(torch.float16, copy=True)
+        state.draft_steps.append(step)
 
     # ------------------------------------------------------------------
     # iteration lifecycle
     # ------------------------------------------------------------------
-    def is_active(self) -> bool:
-        """True while an iteration is open (between begin and end)."""
-        return self._state is not None
-
     def should_trace(self) -> bool:
         if not self.enabled or self._writer is None:
             return False
@@ -562,65 +408,32 @@ class MTPTraceCapturer:
             self._state = None
             return
         if self._state is not None:
-            # Requires --no-async-scheduling: with async scheduling on,
-            # execute_model() for this iteration can start before
-            # end_iteration() for the previous one ran, so a still-in-flight
-            # forward pass would keep writing into the state we're about to
-            # replace here and silently corrupt the new iteration with a mix
-            # of two batches' token counts (confirmed via a live crash in
-            # _build_record's torch.stack). Drop the stale state loudly
-            # instead of letting that happen again.
+            # Requires --no-async-scheduling (one open iteration at a time).
             logger.error(
                 "MTPTraceCapturer.begin_iteration(%d) called while iteration "
-                "%d's state was still open -- dropping it. This means "
-                "iterations are overlapping, which corrupts captures; run "
-                "with --no-async-scheduling.",
+                "%d's state was still open -- dropping it. Iterations are "
+                "overlapping; run with --no-async-scheduling.",
                 iter_no,
                 self._state.iter_no,
             )
         self._state = _IterationState(iter_no=iter_no, t_start_ns=time.time_ns())
-        self._in_draft_pass = False
 
-    def end_iteration(self, meta: dict[str, Any]) -> None:
-        """Materialise the iteration record and hand it to the writer."""
+    def end_iteration(self, meta: dict[str, Any], num_tokens: int = 0) -> None:
+        """Materialise the iteration (target rows ``[:num_tokens]``) and hand it
+        to the writer."""
         state = self._state
         self._state = None
-        if state is None or self._writer is None:
+        if state is None or self._writer is None or num_tokens <= 0:
             return
-        if not state.target:
-            return
-
-        record = self._build_record(state, meta)
-        self._pending.append(record)
+        self._pending.append(self._build_record(state, meta, num_tokens))
         if len(self._pending) >= self.cfg.iters_per_chunk:
             self.flush()
 
     def _build_record(
-        self, state: _IterationState, meta: dict[str, Any]
+        self, state: _IterationState, meta: dict[str, Any], num_tokens: int
     ) -> dict[str, Any]:
-        layer_names = [n for n in self._target_layer_names if n in state.target]
-
-        def _stack(slot: int) -> torch.Tensor | None:
-            parts = [state.target[name][slot] for name in layer_names]
-            if any(p is None for p in parts):
-                return None
-            return torch.stack(parts, dim=1)
-
-        topk_ids = _stack(0)
-        topk_weights = _stack(1)
-        probs = _stack(2)
-        prob_ids = _stack(3)
-
-        # Gate inputs are only kept for a subset of layers, so they are stacked
-        # separately along with the layer indices they belong to.
-        gate_layers = [
-            i for i, name in enumerate(layer_names) if state.target[name][4] is not None
-        ]
-        gate_input = None
-        if gate_layers:
-            gate_input = torch.stack(
-                [state.target[layer_names[i]][4] for i in gate_layers], dim=1
-            )
+        buf = self._buf
+        assert buf is not None
 
         def _np(tensor: torch.Tensor | None, dtype=None) -> np.ndarray | None:
             if tensor is None:
@@ -630,16 +443,16 @@ class MTPTraceCapturer:
                 host = host.to(dtype)
             return host.numpy()
 
+        n = num_tokens
         target_block = {
-            "layer_names": layer_names,
-            "topk_ids": _pack(_np(topk_ids, torch.int16)),
-            "topk_weights": _pack(_np(topk_weights, torch.float16)),
-            "probs": _pack(_np(probs)),
-            "prob_ids": _pack(_np(prob_ids, torch.uint8)),
-            "gate_input_layers": _pack(np.asarray(gate_layers, dtype=np.int32)),
-            "gate_input": _pack(_np(gate_input)),
+            "layer_names": self._target_layer_names,
+            "topk_ids": _pack(_np(buf.topk_ids[:n])),
+            "topk_weights": _pack(_np(buf.topk_weights[:n])),
+            "probs": _pack(_np(buf.probs[:n])),
+            "prob_ids": _pack(_np(buf.prob_ids[:n])),
+            "gate_input_layers": _pack(np.asarray([], dtype=np.int32)),
+            "gate_input": None,
         }
-
         draft_block = []
         for spec_step_idx, step in enumerate(state.draft_steps):
             draft_block.append(
@@ -649,14 +462,13 @@ class MTPTraceCapturer:
                     "input_hidden": _pack(_np(step.input_hidden)),
                     "output_hidden": _pack(_np(step.output_hidden)),
                     "output_backbone_hidden": _pack(_np(step.output_backbone_hidden)),
-                    "topk_ids": _pack(_np(step.topk_ids, torch.int16)),
-                    "topk_weights": _pack(_np(step.topk_weights, torch.float16)),
-                    "probs": _pack(_np(step.probs)),
-                    "prob_ids": _pack(_np(step.prob_ids, torch.uint8)),
-                    "gate_input": _pack(_np(step.gate_input)),
+                    "topk_ids": None,
+                    "topk_weights": None,
+                    "probs": None,
+                    "prob_ids": None,
+                    "gate_input": None,
                 }
             )
-
         record: dict[str, Any] = {
             "iter_no": state.iter_no,
             "t_start_ns": state.t_start_ns,
@@ -681,7 +493,7 @@ class MTPTraceCapturer:
             "gate_input_mode": self.cfg.gate_input_mode,
             "draft_backbone": self.cfg.draft_backbone,
             "target_layer_names": self._target_layer_names,
-            "draft_layer_names": self._draft_layer_names,
+            "draft_layer_names": [],
             "iterations": self._pending,
         }
         chunk.update(self.chunk_extra)
@@ -693,9 +505,6 @@ class MTPTraceCapturer:
         if self._writer is not None:
             self._writer.close()
             self._writer = None
-        for handle in self._hook_handles:
-            handle.remove()
-        self._hook_handles = []
 
 
 def build_iteration_meta(

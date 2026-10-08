@@ -8,8 +8,9 @@
 # Env: VENV (default ~/venvs/gemma), HF_HOME (default ~/hf_home), MAX_MODEL_LEN
 # (default 8192), GPU_MEM_UTIL (0.90). Trace knobs (VLLM_MTP_TRACE_*) are read
 # by GPUModelRunner.init_mtp_trace_capturer.
-# Profiling switches: trace_dir "none" serves without the trace; EAGER=0 drops
-# --enforce-eager; ASYNC=1 drops --no-async-scheduling (both need trace off).
+# Switches: trace_dir "none" serves without the trace; EAGER=1 adds
+# --enforce-eager (default off: the trace works under CUDA graphs + compile);
+# ASYNC=1 drops --no-async-scheduling (needs trace off).
 set -euo pipefail
 TRACE_DIR="${1:?usage: serve_trace.sh <trace_dir> [K] [port]}"
 K="${2:-8}"
@@ -28,11 +29,9 @@ export VLLM_MTP_TRACE_GATE_INPUT="${VLLM_MTP_TRACE_GATE_INPUT:-none}"
 export VLLM_MTP_TRACE_DRAFT_BACKBONE="${VLLM_MTP_TRACE_DRAFT_BACKBONE:-0}"
 [[ "${TRACE_DIR}" != none ]] && mkdir -p "${TRACE_DIR}"
 MODE_ARGS=()
-[[ "${EAGER:-1}" == 1 ]] && MODE_ARGS+=(--enforce-eager)
+[[ "${EAGER:-0}" == 1 ]] && MODE_ARGS+=(--enforce-eager)
 [[ "${ASYNC:-0}" == 0 ]] && MODE_ARGS+=(--no-async-scheduling)
 
-# --enforce-eager: the drafter capture patches Gemma4MTP.forward, which CUDA
-#   graphs and torch.compile would bypass.
 # --no-async-scheduling: one trace iteration open at a time.
 # --moe-backend triton: the router path the trace hooks (and the A40 expert
 #   cache) use; a monolithic MoE kernel would route internally.
