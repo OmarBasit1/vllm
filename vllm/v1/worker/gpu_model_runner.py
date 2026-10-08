@@ -8599,6 +8599,7 @@ class GPUModelRunner(
             prob_top_m=int(env("VLLM_MTP_TRACE_TOP_M", "32")),
             iters_per_chunk=int(env("VLLM_MTP_TRACE_ITERS_PER_CHUNK", "64")),
             max_bytes=int(env("VLLM_MTP_TRACE_MAX_BYTES", "0")),
+            draft_backbone=env("VLLM_MTP_TRACE_DRAFT_BACKBONE", "1") == "1",
         )
         capturer = MTPTraceCapturer(
             cfg=cfg,

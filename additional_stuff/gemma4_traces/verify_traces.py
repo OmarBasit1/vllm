@@ -201,9 +201,12 @@ def _process(args):
         steps = it.get("draft") or []
         carried_row, proposals = None, None
         if steps:
-            # The state handed to the next step: Gemma4MTP's backbone output.
-            nxt = "output_backbone_hidden" if steps[0].get("output_backbone_hidden") else "output_hidden"
+            # The state handed to the next step is Gemma4MTP's backbone output;
+            # without it (draft_backbone off) carry/chain cannot be checked.
+            nxt = "output_backbone_hidden"
             s0o = unpack(steps[0].get(nxt))
+            if s0o is None:
+                stats["carry_chain_skipped_no_backbone"] += 1
             s0i = unpack(steps[0].get("input_hidden"))
             for si, stp in enumerate(steps):
                 for nm in ("input_hidden", "output_hidden", "output_backbone_hidden"):
@@ -370,6 +373,7 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
             "frac_acc_changes_between_iters": round(conv["acc_differs_from_prev"] / max(conv["n"], 1), 6),
         },
         "chain_handoffs_checked": stats["chain_handoffs_checked"],
+        "carry_chain_skipped_no_backbone": stats["carry_chain_skipped_no_backbone"],
         "continuity_checked": stats["continuity_checked"], "join_checked": stats["join_checked"],
         "proposal_iters_checked": stats["proposal_iters_checked"],
         # The logger's drafter pre-hook never receives input_ids for this model

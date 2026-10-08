@@ -21,6 +21,9 @@ export HF_HUB_OFFLINE=1
 export VLLM_MTP_TRACE_DIR="${TRACE_DIR}"
 export VLLM_MTP_TRACE_PROB_MODE="${VLLM_MTP_TRACE_PROB_MODE:-topm_ids}"
 export VLLM_MTP_TRACE_GATE_INPUT="${VLLM_MTP_TRACE_GATE_INPUT:-none}"
+# Drafter backbone outputs are redundant and ~35% of raw bytes (pilot,
+# 2026-10-08); off by default for the full corpus.
+export VLLM_MTP_TRACE_DRAFT_BACKBONE="${VLLM_MTP_TRACE_DRAFT_BACKBONE:-0}"
 mkdir -p "${TRACE_DIR}"
 
 # --enforce-eager: the drafter capture patches Gemma4MTP.forward, which CUDA

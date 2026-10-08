@@ -96,6 +96,10 @@ class MTPTraceConfig:
     prob_mode: str = "topm"
     prob_top_m: int = 32
     iters_per_chunk: int = 64
+    # Keep the drafter's second output (Gemma4MTP backbone state). Redundant:
+    # its carried row is the next step's input_hidden, the rest is
+    # post_projection(output_hidden).
+    draft_backbone: bool = True
     # Hard cap on bytes written; tracing self-disables past this. 0 == no cap.
     max_bytes: int = 0
     compression_level: int = 3
@@ -524,7 +528,7 @@ class MTPTraceCapturer:
         tensor = output[0] if isinstance(output, tuple) else output
         if isinstance(tensor, torch.Tensor):
             state.draft_steps[-1].output_hidden = tensor.detach().to(torch.float16)
-        if isinstance(output, tuple) and len(output) > 1:
+        if self.cfg.draft_backbone and isinstance(output, tuple) and len(output) > 1:
             backbone = output[1]
             if isinstance(backbone, torch.Tensor):
                 state.draft_steps[-1].output_backbone_hidden = backbone.detach().to(
@@ -675,6 +679,7 @@ class MTPTraceCapturer:
             "prob_mode": self.cfg.prob_mode,
             "prob_top_m": self.cfg.prob_top_m,
             "gate_input_mode": self.cfg.gate_input_mode,
+            "draft_backbone": self.cfg.draft_backbone,
             "target_layer_names": self._target_layer_names,
             "draft_layer_names": self._draft_layer_names,
             "iterations": self._pending,
