@@ -19,6 +19,8 @@ headline, comparable to Qwen's S9 test), s10, all; each as accepted-only AP
 
 Gemma screens (plan G4 step 4, H=1 per the screening rule):
   --target-hidden   add the target's final hidden state (2816) to the ctx slot
+  --soft-labels     Qwen's soft_bce: true top-8 = 1, teacher ranks 9..T get
+                    lam * (p / p_8) ** tau (Qwen: lam 0.25 / T 16 tied BCE)
 
     python -m gemma4_traces.train_g4 --cache-root DIR/horizon_cache_g4 \
         --prior DIR/token_prior_g4/prior.npz --H 8 --out OUT.json [--save-model DIR]
@@ -55,7 +57,7 @@ class Data:
     with target_hidden), rows in SETS order."""
 
     def __init__(self, root: Path, sets: list[str], H: int, device: str, target: bool,
-                 max_per_set: int | None):
+                 max_per_set: int | None, soft: bool = False):
         self.H, self.T, self.device = H, 1 + H, device
         sl = slice(None, max_per_set)
         ld = lambda s, k: np.load(root / s / f"{k}.npy", mmap_mode="r")[sl]  # noqa: E731
@@ -66,19 +68,25 @@ class Data:
         self.tgt = torch.empty((N, BACKBONE_HIDDEN), dtype=torch.float16, device=device) if target else None
         cols = {k: [] for k in ("last_accepted_prob_ids", "last_accepted_probs", "draft_token_ids",
                                 "bonus_topk", "draft_topk", "label_num_accepted", "split", "request_row")}
+        if soft:
+            cols.update({k: [] for k in ("bonus_prob_ids", "bonus_probs", "draft_prob_ids", "draft_probs")})
         for i, s in enumerate(sets):
             self.hid[off[i]:off[i + 1]] = torch.from_numpy(np.ascontiguousarray(ld(s, "drafter_hidden")[:, :H])).to(device)
             if target:
                 self.tgt[off[i]:off[i + 1]] = torch.from_numpy(np.ascontiguousarray(ld(s, "target_hidden"))).to(device)
             for k in cols:
                 a = ld(s, k)
-                cols[k].append(np.asarray(a[:, :H] if k in ("draft_token_ids", "draft_topk") else a))
+                cols[k].append(np.asarray(a[:, :H] if k.startswith("draft_") else a))
             print(f"  loaded {s}: {n[i]:,} samples", flush=True)
         c = {k: np.concatenate(v) for k, v in cols.items()}
         t = lambda x: torch.from_numpy(np.ascontiguousarray(x)).to(device)  # noqa: E731
         self.ctx_ids, self.ctx_p = t(c["last_accepted_prob_ids"]), t(c["last_accepted_probs"])
         self.dids = t(c["draft_token_ids"])
         self.lab = t(np.concatenate([c["bonus_topk"][:, None], c["draft_topk"]], 1))     # (N,T,L,8)
+        self.t_ids = self.t_p = None
+        if soft:                                                                    # (N,T,L,32)
+            self.t_ids = t(np.concatenate([c["bonus_prob_ids"][:, None], c["draft_prob_ids"]], 1))
+            self.t_p = t(np.concatenate([c["bonus_probs"][:, None], c["draft_probs"]], 1))
         acc = torch.from_numpy(c["label_num_accepted"].astype(np.int64)).to(device)
         self.acc_mask = acc[:, None] >= torch.arange(self.T, device=device)[None, :]
         self.split = c["split"]
@@ -95,6 +103,14 @@ class Data:
         b = len(idx)
         return torch.zeros(b, self.T, NUM_LAYERS, NUM_EXPERTS, device=self.device).scatter_(
             3, self.lab[idx].long(), 1.0)
+
+    def y_soft(self, idx, T: int, lam: float, tau: float):
+        """Qwen Data.y_soft: hard top-8 = 1; teacher ranks 9..T (disjoint from
+        the top-8) get lam * (p / p_8) ** tau, capped at 1."""
+        y = self.y(idx)
+        p = self.t_p[idx].float()
+        v = (p[..., 8:T] / p[..., 7:8].clamp(min=1e-8)).clamp(max=1.0).pow(tau) * lam
+        return y.scatter_(3, self.t_ids[idx][..., 8:T].long(), v)
 
     @staticmethod
     def stats(a: torch.Tensor, idx: torch.Tensor):
@@ -222,7 +238,8 @@ def train(a, data: Data, tr: torch.Tensor, va: torch.Tensor, init_kwargs: dict, 
         for i in range(0, len(perm), a.batch_size):
             b = perm[i:i + a.batch_size]
             m = torch.ones(len(b), data.T, device=data.device) if a.full_labels else data.acc_mask[b].float()
-            per_tok = F.binary_cross_entropy_with_logits(model(*data.x(b)), data.y(b),
+            y = data.y_soft(b, a.soft_T, a.soft_lambda, a.soft_tau) if a.soft_labels else data.y(b)
+            per_tok = F.binary_cross_entropy_with_logits(model(*data.x(b)), y,
                                                          reduction="none").mean((2, 3))
             loss = (per_tok * m).sum() / m.sum()
             opt.zero_grad(set_to_none=True)
@@ -253,6 +270,7 @@ def model_name(a) -> str:
             + ("-plus-targethidden" if a.target_hidden else "")
             + f"__joint-transformer-d{a.d_model}x{a.n_layers}-h{a.n_heads}-{a.mask}mask-ctxbonus"
             + ("-fulllabels" if a.full_labels else "")
+            + (f"-softT{a.soft_T}l{a.soft_lambda}" if a.soft_labels else "")
             + (f"-dec-grouped{a.dec_groups}x{a.dec_hidden}" if a.decoder == "grouped" else ""))
 
 
@@ -307,6 +325,10 @@ def main() -> None:
     ap.add_argument("--accepted-only", dest="full_labels", action="store_false",
                     help="mask rejected draft rows out of the loss (default: full labels, as deployed)")
     ap.add_argument("--target-hidden", action="store_true", help="screen 4a: target hidden state into ctx")
+    ap.add_argument("--soft-labels", action="store_true", help="screen 4b: Qwen's soft_bce targets")
+    ap.add_argument("--soft-T", type=int, default=16)
+    ap.add_argument("--soft-lambda", type=float, default=0.25)
+    ap.add_argument("--soft-tau", type=float, default=4.0)
     ap.add_argument("--max-per-set", type=int, default=None, help="smoke runs: first N samples per set")
     ap.add_argument("--smoke", action="store_true", help="2 epochs")
     a = ap.parse_args()
@@ -317,7 +339,7 @@ def main() -> None:
     t_start = time.time()
     names = token_names(a.H)
     print(f"loading {a.cache_root} sets={a.sets} H={a.H} target_hidden={a.target_hidden}", flush=True)
-    data = Data(a.cache_root, a.sets, a.H, a.device, a.target_hidden, a.max_per_set)
+    data = Data(a.cache_root, a.sets, a.H, a.device, a.target_hidden, a.max_per_set, a.soft_labels)
     prior_split = check_prior_split(a.prior, data, a.max_per_set is not None or a.sets != list(SETS))
     print(f"prior split: {prior_split}", flush=True)
     prior = prior_buffers(a.prior)
@@ -365,7 +387,8 @@ def main() -> None:
                         f"{NUM_EXPERTS} experts), one joint forward pass",
                 "inputs": JointTokenExpertPredictor.__doc__, "init_kwargs": init_kwargs,
                 "train_config": {k: getattr(a, k) for k in ("batch_size", "lr", "dropout", "max_epochs", "patience",
-                                                             "full_labels", "seed")},
+                                                             "full_labels", "seed", "soft_labels", "soft_T",
+                                                             "soft_lambda", "soft_tau")},
                 "best_epoch": hist["best_epoch"], "val_ap_mean_over_tokens": hist["best_val_ap"],
                 "test": per_set, "headline": res["headline"],
                 "data": {"cache": str(a.cache_root), "sets": a.sets, "prior": str(a.prior),
