@@ -8,6 +8,8 @@
 # Env: VENV (default ~/venvs/gemma), HF_HOME (default ~/hf_home), MAX_MODEL_LEN
 # (default 8192), GPU_MEM_UTIL (0.90). Trace knobs (VLLM_MTP_TRACE_*) are read
 # by GPUModelRunner.init_mtp_trace_capturer.
+# Profiling switches: trace_dir "none" serves without the trace; EAGER=0 drops
+# --enforce-eager; ASYNC=1 drops --no-async-scheduling (both need trace off).
 set -euo pipefail
 TRACE_DIR="${1:?usage: serve_trace.sh <trace_dir> [K] [port]}"
 K="${2:-8}"
@@ -18,13 +20,16 @@ export HF_HOME="${HF_HOME:-$HOME/hf_home}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
 export PATH="${VENV}/bin:${CUDA_HOME}/bin:${PATH}"
 export HF_HUB_OFFLINE=1
-export VLLM_MTP_TRACE_DIR="${TRACE_DIR}"
+[[ "${TRACE_DIR}" != none ]] && export VLLM_MTP_TRACE_DIR="${TRACE_DIR}"
 export VLLM_MTP_TRACE_PROB_MODE="${VLLM_MTP_TRACE_PROB_MODE:-topm_ids}"
 export VLLM_MTP_TRACE_GATE_INPUT="${VLLM_MTP_TRACE_GATE_INPUT:-none}"
 # Drafter backbone outputs are redundant and ~35% of raw bytes (pilot,
 # 2026-10-08); off by default for the full corpus.
 export VLLM_MTP_TRACE_DRAFT_BACKBONE="${VLLM_MTP_TRACE_DRAFT_BACKBONE:-0}"
-mkdir -p "${TRACE_DIR}"
+[[ "${TRACE_DIR}" != none ]] && mkdir -p "${TRACE_DIR}"
+MODE_ARGS=()
+[[ "${EAGER:-1}" == 1 ]] && MODE_ARGS+=(--enforce-eager)
+[[ "${ASYNC:-0}" == 0 ]] && MODE_ARGS+=(--no-async-scheduling)
 
 # --enforce-eager: the drafter capture patches Gemma4MTP.forward, which CUDA
 #   graphs and torch.compile would bypass.
@@ -40,8 +45,7 @@ exec "${VENV}/bin/vllm" serve google/gemma-4-26B-A4B-it \
   --max-model-len "${MAX_MODEL_LEN:-8192}" \
   --max-num-seqs 4 \
   --gpu-memory-utilization "${GPU_MEM_UTIL:-0.90}" \
-  --enforce-eager \
-  --no-async-scheduling \
+  "${MODE_ARGS[@]}" \
   --moe-backend triton \
   --generation-config vllm \
   --language-model-only \
