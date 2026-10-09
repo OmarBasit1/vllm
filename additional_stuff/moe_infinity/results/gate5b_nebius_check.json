@@ -1,0 +1,168 @@
+{
+ "text_b1": {
+  "requests": 6,
+  "identical": 6,
+  "differ": []
+ },
+ "dump_b1": {
+  "forecasts": 296,
+  "rows": 296,
+  "probs_max_abs_err": 4.470348358154297e-08,
+  "row_sum_max_err": 2.384185791015625e-07,
+  "graph_vs_eager_max_abs": 0.0
+ },
+ "MI-fc-b1": {
+  "mi_fc": {
+   "table_installs": 2520,
+   "bad_row_sums": 0,
+   "policy_calls": 75289,
+   "policy_unpredicted_calls": 36,
+   "self_check": {
+    "calls": 75289,
+    "victims": 253951,
+    "tie_only": 786
+   }
+  },
+  "forecast": {
+   "published": 2500,
+   "installed": 2499,
+   "dropped": 0,
+   "rebuilds": 21,
+   "schedule_violations": 0,
+   "install_lag_median": 0
+  },
+  "prefetch": {
+   "issued": 274999.0,
+   "candidates": 276066.0,
+   "truncated": 1067.0,
+   "wasted": 48921,
+   "evict_alg1": 274999.0,
+   "stop_no_victim": 351.0,
+   "zero_budget": null
+  },
+  "errors": null
+ },
+ "MI-fc-b1_check1": {
+  "mi_fc": {
+   "table_installs": 2520,
+   "bad_row_sums": 0,
+   "policy_calls": 75865,
+   "policy_unpredicted_calls": 36,
+   "self_check": {
+    "calls": 75865,
+    "victims": 264199,
+    "fail": 786
+   }
+  },
+  "forecast": {
+   "published": 2500,
+   "installed": 2499,
+   "dropped": 0,
+   "rebuilds": 21,
+   "schedule_violations": 0,
+   "install_lag_median": 0
+  },
+  "prefetch": {
+   "issued": 261759.0,
+   "candidates": 262697.0,
+   "truncated": 938.0,
+   "wasted": 46853,
+   "evict_alg1": 261759.0,
+   "stop_no_victim": 313.0,
+   "zero_budget": null
+  },
+  "errors": null
+ },
+ "MI-fc-b2": {
+  "mi_fc": {
+   "table_installs": 3001,
+   "bad_row_sums": 0,
+   "policy_calls": 112308,
+   "policy_unpredicted_calls": 0,
+   "self_check": {
+    "calls": 112308,
+    "victims": 818406,
+    "tie_only": 35
+   }
+  },
+  "forecast": {
+   "published": 2975,
+   "installed": 2974,
+   "dropped": 0,
+   "rebuilds": 27,
+   "schedule_violations": 0,
+   "install_lag_median": 0
+  },
+  "prefetch": {
+   "issued": 462066.0,
+   "candidates": 465261.0,
+   "truncated": 3195.0,
+   "wasted": 83390,
+   "evict_alg1": 462066.0,
+   "stop_no_victim": 971.0,
+   "zero_budget": 41.0
+  },
+  "errors": null
+ },
+ "MI-fc-b2_check1": {
+  "mi_fc": {
+   "table_installs": 3003,
+   "bad_row_sums": 0,
+   "policy_calls": 112668,
+   "policy_unpredicted_calls": 38,
+   "self_check": {
+    "calls": 112668,
+    "victims": 837027,
+    "fail": 73
+   }
+  },
+  "forecast": {
+   "published": 2977,
+   "installed": 2976,
+   "dropped": 0,
+   "rebuilds": 27,
+   "schedule_violations": 0,
+   "install_lag_median": 0
+  },
+  "prefetch": {
+   "issued": 436321.0,
+   "candidates": 439037.0,
+   "truncated": 2716.0,
+   "wasted": 78725,
+   "evict_alg1": 436321.0,
+   "stop_no_victim": 898.0,
+   "zero_budget": 1.0
+  },
+  "errors": null
+ },
+ "MI-fc-b4": {
+  "mi_fc": {
+   "table_installs": 3084,
+   "bad_row_sums": 0,
+   "policy_calls": 117874,
+   "policy_unpredicted_calls": 0,
+   "self_check": {
+    "calls": 117874,
+    "victims": 1906574
+   }
+  },
+  "forecast": {
+   "published": 3046,
+   "installed": 3045,
+   "dropped": 0,
+   "rebuilds": 39,
+   "schedule_violations": 0,
+   "install_lag_median": 0
+  },
+  "prefetch": {
+   "issued": 529971.0,
+   "candidates": 563387.0,
+   "truncated": 33416.0,
+   "wasted": 96560,
+   "evict_alg1": 529971.0,
+   "stop_no_victim": 7748.0,
+   "zero_budget": 41.0
+  },
+  "errors": null
+ }
+}

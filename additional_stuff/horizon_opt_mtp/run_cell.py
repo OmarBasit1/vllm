@@ -74,6 +74,10 @@ EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 MI_EAMC = os.environ.get(
     "HOPT_MI_EAMC", "/export3/obasit/ClusterMoE/moe_infinity/eamc_train_c1000/eamc_counts.npy")
 
+# MoE-Infinity Phase 6 (moe-infinty PLAN L3): V4p's verify forecaster + a pEAM head
+PREDICTOR_PEAM = os.environ.get(
+    "HOPT_PREDICTOR_PEAM", str(HERE / "assets/forecasters/H8-verify-peamhead"))
+
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
 ARMS: dict[str, dict] = {
     "A1-lru": {"policy": "lru"},
@@ -140,6 +144,22 @@ ARMS: dict[str, dict] = {
     "MI": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC}},
     "MI-nopf": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC,
                                                   "VLLM_MOE_INFINITY_PREFETCH": "0"}},
+    # MoE-Infinity Phase 5 (user 2026-10-09, moe-infinty PLAN; not the paper
+    # baseline): Algorithm 1 over V4p's forecaster probabilities, MTP draft 2 /
+    # verify 2 (`k_draft` overrides --k-draft), 7G prefetch with Algorithm 1 victims
+    "MI-fc": {"policy": "moe_infinity_fc", "mtp": True, "verify": True, "forecast": True,
+              "verify_k": 2, "k_draft": 2,
+              "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                      "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                      "VLLM_EC_FC_PREFETCH": "1"}},
+    # MoE-Infinity Phase 6 (user 2026-10-09, moe-infinty PLAN): the paper's
+    # algorithm with a learned PredictEAM (pEAM head on the frozen forecaster),
+    # MTP draft 2 / verify 2, the paper's prefetch under the 7G budget
+    "MI-L": {"policy": "moe_infinity_peam", "mtp": True, "verify": True, "forecast": True,
+             "verify_k": 2, "k_draft": 2, "predictor": PREDICTOR_PEAM,
+             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                     "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                     "VLLM_EC_FC_PREFETCH": "1"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
@@ -148,6 +168,9 @@ ARMS: dict[str, dict] = {
 
 def server_config(a) -> tuple[list[str], dict[str, str]]:
     arm = ARMS[a.arm]
+    if "k_draft" in arm and a.k_draft != arm["k_draft"]:
+        print(f"note: arm {a.arm} drafts {arm['k_draft']} per step (--k-draft {a.k_draft} ignored)")
+        a.k_draft = arm["k_draft"]
     if a.verify_k:
         # 7E: a V4-style arm at another K (verify --verify-k, draft --k-draft)
         if "verify_k" not in arm:
@@ -192,7 +215,7 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         if arm.get("verify"):
             a.h_use = a.k_draft + 1
             if a.predictor == PREDICTOR:
-                a.predictor = PREDICTOR_VERIFY
+                a.predictor = arm.get("predictor", PREDICTOR_VERIFY)
         env["VLLM_MTP_FORECAST_MODEL"] = a.predictor
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
         env["VLLM_MTP_FORECAST_TOP_M"] = str(a.top_m)

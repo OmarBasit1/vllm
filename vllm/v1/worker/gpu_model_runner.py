@@ -5357,13 +5357,15 @@ class GPUModelRunner(
             capture_staged=env.get("VLLM_MTP_CAPTURE_STAGED", "0") == "1",
             side_stream=new_unique_stream(self.device) if self._mtp_side_draft else None,
             stage_max_tokens=max_seqs * (1 + self.num_spec_tokens) if verify else None,
+            emit_probs=mf.wants_probs(sink),
         )
         self._fc_rt.capture_graphs()
         self._fc_rt.log_routes = bool(trace)
         offloader.attach_forecast(self._fc_rt)
         logger.info(
-            "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d",
+            "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d probs=%s",
             model_dir, card.h_model, card.n_hist, card.h_use, card.top_m,
+            self._fc_rt.emit_probs,
         )
         if verify:
             logger.info("MTP forecast in verify mode (7B V1): K=%d", self.num_spec_tokens)

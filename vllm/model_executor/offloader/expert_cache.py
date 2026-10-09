@@ -1373,6 +1373,159 @@ class MoEInfinityEviction(VectorizedEvictionPolicy):
         return f.last_used
 
 
+class MoEInfinityForecastEviction(HorizonOPTEviction):
+    """MoE-Infinity Algorithm 1 on the V4p stack (`agents/paper_mlsys/moe-infinty`
+    PLAN Phase 5, arm `MI-fc`; not the paper baseline).
+
+    The pEAM is the forecaster's probability table (`on_forecast_probs`:
+    per request, slots 0..K summed and row-normalized, summed over
+    requests), kept until the next install or rebuild (U2). Keep-score =
+    `moe_infinity.alg1_keep_score` (U3); exact ties evict the least recently
+    used; without a table every score is 0 (LRU). The horizon-OPT state
+    (`on_forecast` masks -> `_q1`) is inherited only for the 7G prefetch's
+    candidates; it never orders victims here.
+    """
+
+    features = frozenset({"key_id", "last_used"})
+    EPS = _mi.EPS
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._table: np.ndarray | None = None  # summed pEAM, float64 (L * E,)
+        self._row_sum: np.ndarray | None = None
+        self._p: np.ndarray | None = None  # Algorithm 1 keep-score per key id
+        self.version = 0
+        self.calls = 0
+        self.unpredicted_calls = 0
+        self.installs = 0
+        self.bad_row_sums = 0
+
+    def on_forecast_probs(self, table: np.ndarray, rows: np.ndarray | None = None) -> None:
+        E, L = self._num_experts, self._num_layers
+        assert E is not None and L is not None
+        if table.shape != (L * E,):
+            raise ValueError(f"forecast probs shape {table.shape} != ({L * E},)")
+        t: np.ndarray = table.astype(np.float64, copy=False)
+        rs: np.ndarray = t.reshape(L, E).sum(axis=1)
+        self._table, self._row_sum = t, rs
+        # each kept request adds one row-normalized table: row sums are integers
+        if not np.allclose(rs, np.rint(rs), atol=1e-3):
+            self.bad_row_sums += 1
+        self._p = _mi.alg1_keep_score(t, rs, np.arange(L * E), E)
+        self.version += 1
+        self.installs += 1
+
+    @property
+    def has_table(self) -> bool:
+        return self._table is not None
+
+    def clear_forecast(self) -> None:
+        super().clear_forecast()
+        self._table = self._row_sum = self._p = None
+        self.version += 1
+
+    def keep_score(self, key_id: np.ndarray) -> np.ndarray:
+        if self._p is None:
+            return np.zeros(key_id.shape, np.float64)
+        return self._p[key_id]
+
+    def reference_score(self, key_id: np.ndarray, cur_layer: int = 0) -> np.ndarray:
+        """`alg1_keep_score` recomputed from the stored table (self-check)."""
+        if self._table is None or self._row_sum is None:
+            return np.zeros(key_id.shape, np.float64)
+        return _mi.alg1_keep_score(self._table, self._row_sum, key_id, self._num_experts or 0)
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        kid = f.key_ids_or_derive(keys, self._num_experts or 0)
+        self.calls += 1
+        if self._p is None:
+            self.unpredicted_calls += 1
+            return np.zeros(kid.shape, np.float64)
+        return self._p[kid]
+
+    def tiebreak_score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray | None:
+        return f.last_used
+
+
+class MoEInfinityPEAMEviction(MoEInfinityForecastEviction):
+    """MI-L (`agents/paper_mlsys/moe-infinty` PLAN Phase 6): the paper's
+    algorithm over a learned PredictEAM. The table is the summed per-request
+    pEAMs (each layer-normalized) from the forecaster's pEAM head (L1-L5);
+    keep-score = `alg1_keep_score` on it after the paper's layer-proximity
+    scaling at the current layer (Figure 5 step 3); prefetch candidates =
+    each request's top-8 per layer, union ordered by the summed pEAM (L7).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cand: list[np.ndarray] = []
+        self._g: np.ndarray | None = None
+        self._prox: np.ndarray | None = None
+
+    def on_forecast_probs(self, table: np.ndarray, rows: np.ndarray | None = None) -> None:
+        super().on_forecast_probs(table, rows)
+        E, L = self._num_experts, self._num_layers
+        assert E is not None and L is not None
+        if self._prox is None:
+            self._g = 1.0 - np.arange(L) / L
+            self._prox = np.stack([_mi.layer_proximity(i, L) for i in range(L)])
+        x = table.reshape(L, E)
+        r = rows.reshape(-1, L, E) if rows is not None and len(rows) else x[None]
+        top = np.argsort(-r, axis=-1, kind="stable")[..., : _mi.PREFETCH_TOP]   # [R, L, 8]
+        cand = []
+        for layer in range(L):
+            u = np.unique(top[:, layer])
+            cand.append(u[np.lexsort((u, -x[layer, u]))])
+        self._cand = cand
+
+    def clear_forecast(self) -> None:
+        super().clear_forecast()
+        self._cand = []
+
+    def prefetch_candidates(self, layer: int) -> np.ndarray:
+        """Expert ids of `layer`: every request's top-8 by pEAM, union
+        ordered by the summed pEAM (descending, ties to the lower id)."""
+        if not self._cand:
+            return np.zeros(0, np.int64)
+        return self._cand[layer]
+
+    def _scores(self, kid: np.ndarray, cur_layer: int) -> np.ndarray:
+        assert self._table is not None and self._row_sum is not None and self._prox is not None
+        E, L = self._num_experts or 0, self._num_layers or 0
+        f = self._prox[min(max(cur_layer, 0), L - 1)]
+        layer: np.ndarray = kid // E
+        s = (f * self._row_sum)[layer]
+        num = (f[layer] * self._table[kid] + self.EPS) * (1.0 - layer / L)
+        return np.divide(num, s, out=np.zeros(kid.shape, np.float64), where=s > 0)
+
+    def reference_score(self, key_id: np.ndarray, cur_layer: int = 0) -> np.ndarray:
+        if self._table is None or self._row_sum is None or self._prox is None:
+            return np.zeros(key_id.shape, np.float64)
+        E, L = self._num_experts or 0, self._num_layers or 0
+        f = self._prox[min(max(cur_layer, 0), L - 1)]
+        scaled = (f[:, None] * self._table.reshape(L, E)).reshape(-1)
+        return _mi.alg1_keep_score(scaled, f * self._row_sum, key_id, E)
+
+    def keep_score(self, key_id: np.ndarray, cur_layer: int = 0) -> np.ndarray:
+        if self._table is None:
+            return np.zeros(key_id.shape, np.float64)
+        return self._scores(key_id, cur_layer)
+
+    def score(
+        self, keys: list[Key], f: VictimFeatures, ctx: EvictionContext
+    ) -> np.ndarray:
+        kid = f.key_ids_or_derive(keys, self._num_experts or 0)
+        self.calls += 1
+        if self._table is None:
+            self.unpredicted_calls += 1
+            return np.zeros(kid.shape, np.float64)
+        return self._scores(kid, ctx.cur_layer_idx)
+
+
 class ShadowEviction(VectorizedEvictionPolicy):
     """Scores `primary` and `shadow` on every eviction but returns only the
     primary's order (PLAN D9, arm A2f: the full cost of the forecast path
@@ -1455,6 +1608,8 @@ _EVICTION_REGISTRY: dict[str, type[EvictionPolicy]] = {
     "horizon_opt": HorizonOPTEviction,
     "horizon_opt_lfu": HorizonOPTLFUEviction,
     "moe_infinity": MoEInfinityEviction,
+    "moe_infinity_fc": MoEInfinityForecastEviction,
+    "moe_infinity_peam": MoEInfinityPEAMEviction,
 }
 
 
@@ -1483,7 +1638,8 @@ def create_eviction(name: str, distance_weight: float = 0.0) -> EvictionPolicy:
         return MRUEviction()
     if name == "opt":
         return BeladyEviction(os.environ.get("VLLM_EXPERT_CACHE_ORACLE_TABLE", ""))
-    if name in ("horizon_opt", "horizon_opt_lfu", "moe_infinity"):
+    if name in ("horizon_opt", "horizon_opt_lfu", "moe_infinity", "moe_infinity_fc",
+                "moe_infinity_peam"):
         return _EVICTION_REGISTRY[name]()
     return _EVICTION_REGISTRY[name](distance_weight=distance_weight)
 
@@ -1821,6 +1977,10 @@ class _GlobalExpertCache:
         # policy's in-force forecast still predicted (PLAN D5).
         self.evictions_by_bucket: dict[str, int] = defaultdict(int)
         self.evictions_of_forecast = 0
+        # MI-fc Gate 5b (`VLLM_EC_MI_FC_CHECK=1`, debug): every decode eviction
+        # must take the lowest Algorithm 1 scores (ties: least recently used).
+        self.alg1_check = os.environ.get("VLLM_EC_MI_FC_CHECK", "0") == "1"
+        self.alg1_check_stats: dict[str, int] = defaultdict(int)
         self.freq: MutableMapping = _SlotMirrorMap(self, self._slot_freq)
         self.last_used: MutableMapping = _SlotMirrorMap(self, self._slot_last_used)
         self._tick = 0  # monotonic, bumped once per `bump()` call; "now" for LRU/MRU
@@ -2180,6 +2340,8 @@ class _GlobalExpertCache:
         if victims is None:
             victims = self._pick_victims_slow(count, horizon, ctx, ev)
         self.evictions_by_bucket[bucket] += len(victims)
+        if self.alg1_check and isinstance(ev, MoEInfinityForecastEviction):
+            self._alg1_selfcheck(victims, ev, bool(horizon), cur_layer_idx)
         fc = self.eviction
         if bucket == "prefill" and ev is not fc and getattr(fc, "has_block", False):
             # PLAN D5: prefill steps never read the forecast; count what it costs.
@@ -2193,6 +2355,37 @@ class _GlobalExpertCache:
                 (fc.next_tick(ids, self._tick) != _FC_NEVER).sum()  # type: ignore[attr-defined]
             )
         return victims
+
+    def _alg1_selfcheck(
+        self, victims: list[Key], ev: "MoEInfinityForecastEviction", has_horizon: bool,
+        cur_layer: int = 0,
+    ) -> None:
+        st = self.alg1_check_stats
+        if has_horizon:
+            st["skipped_horizon"] += 1
+            return
+        sl = np.flatnonzero(self._occ_mask & ~self._pinned_mask)
+        kid = self._slot_key_id[sl]
+        ref = ev.reference_score(kid, cur_layer)
+        lu = self._slot_last_used[sl]
+        o = np.lexsort((lu, ref))[: len(victims)]
+        want = sorted(kid[o].tolist())
+        E = self.global_num_experts
+        got = sorted(self._layer_idx_of[k[0]] * E + k[1] for k in victims)
+        st["calls"] += 1
+        st["victims"] += len(victims)
+        if want != got:
+            # equal (score, last use) multisets: another pick among exact double
+            # ties, which Algorithm 1 + LRU ties leaves open
+            pos = {k: i for i, k in enumerate(kid.tolist())}
+            gi = np.array([pos[k] for k in got], np.int64)
+            if sorted(zip(ref[o].tolist(), lu[o].tolist())) == sorted(
+                    zip(ref[gi].tolist(), lu[gi].tolist())):
+                st["tie_only"] += 1
+                return
+            st["fail"] += 1
+            if st["fail"] <= 5:
+                logger.warning("MI-fc self-check: victims %s, Algorithm 1 wants %s", got, want)
 
     def _pick_victims_slow(
         self,
@@ -3215,6 +3408,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._fcp_vq_tick = 0
         self._fcp_vq: list[tuple[int, int, float]] = []
         self._fcp_vq_i = 0
+        self._fcp_vq_ver = -1  # MI-fc: table version the queue was built from
         self._fcp_done_ring: list = []
         self._fcp_done_i = 0
 
@@ -4750,7 +4944,16 @@ class ExpertCacheOffloader(BaseOffloader):
         through `_wait_for_pending_prefetch`, for keys it uses)."""
         cache = self._cache
         assert cache is not None
-        q1 = getattr(cache.eviction, "_q1", None)
+        pol = cache.eviction
+        if isinstance(pol, MoEInfinityPEAMEviction):
+            st = fcp.stats
+            t_host = time.perf_counter()
+            try:
+                self._mil_prefetch_issue(cur_idx, fcp, cache, pol, st, fork)
+            finally:
+                st["host_ms"] += 1e3 * (time.perf_counter() - t_host)
+            return
+        q1 = getattr(pol, "_q1", None)
         if q1 is None:
             return
         st = fcp.stats
@@ -4785,11 +4988,20 @@ class ExpertCacheOffloader(BaseOffloader):
         if not len(kid):
             return
         keys = [(order[k // E], k % E) for k in kid.tolist()]
-        floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
         st["ahead_ticks_sum"] += int(tk.sum()) - now * len(tk)
         t_load = time.perf_counter()
         ev = self._fcp_next_done_event()
-        if cache._lean_stats and not cache._stateful_policies:
+        pol = cache.eviction
+        if isinstance(pol, MoEInfinityForecastEviction):
+            # PLAN Phase 5 U5: lowest Algorithm 1 score first; a key may evict
+            # only a victim scoring <= its own score (else the batch stops)
+            if not (cache._lean_stats and not cache._stateful_policies):
+                raise RuntimeError("moe_infinity_fc prefetch needs the lean path (VLLM_EC_LEAN=1)")
+            loaded = cache.fc_prefetch_load(
+                keys, pol.keep_score(kid).tolist(), self._fcp_next_victim_alg1, fork, ev
+            )
+        elif cache._lean_stats and not cache._stateful_policies:
+            floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
             if (self._fcp_vq_i >= len(self._fcp_vq)
                     or cache._tick - self._fcp_vq_tick >= L):
                 self._fcp_build_victims(q1)
@@ -4797,6 +5009,7 @@ class ExpertCacheOffloader(BaseOffloader):
                 keys, floor, lambda f: self._fcp_next_victim(q1, f), fork, ev
             )
         else:
+            floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
             got = cache.load(
                 keys, _NO_HORIZON, cur_idx, "decode", source="prefetch",
                 spare_until=dict(zip(keys, floor)), done_event=ev, fork_event=fork,
@@ -4813,6 +5026,45 @@ class ExpertCacheOffloader(BaseOffloader):
         cache.fc_prefetch_unused.update(loaded)
         self._pending_prefetch.append((ev, frozenset(loaded)))
         self._fcp_last_ev = ev
+
+    def _mil_prefetch_issue(self, cur_idx, fcp, cache, pol, st, fork) -> None:
+        """MI-L (PLAN L7): the paper's prefetch -- each request's top-8 experts
+        of layer l+1 by pEAM, union ordered by the summed pEAM, resident ones
+        skipped, none after the last layer (O6) -- capped by the 7G budget;
+        victims exactly like a demand load (Algorithm 1, O4)."""
+        nxt = cur_idx + 1
+        if nxt >= len(self._layer_order) or not pol.has_table:
+            return
+        budget = fcp.budget(cur_idx)
+        if budget <= 0:
+            st["zero_budget"] += 1
+            return
+        name = self._layer_order[nxt]
+        k2s = cache.key_to_slot
+        cand = [(name, g) for g in pol.prefetch_candidates(nxt).tolist() if (name, g) not in k2s]
+        st["budget_sum"] += budget
+        st["budget_layer_steps"] += 1
+        st["candidates"] += len(cand)
+        if not cand:
+            return
+        keys = cand[:budget]
+        st["truncated"] += len(cand) - len(keys)
+        t_load = time.perf_counter()
+        ev = cache.load(
+            keys, _NO_HORIZON, cur_idx, "decode", source="prefetch",
+            done_event=self._fcp_next_done_event(), fork_event=fork,
+        )
+        st["load_ms"] += 1e3 * (time.perf_counter() - t_load)
+        st["issued"] += len(keys)
+        cache.fc_prefetch_unused.update(keys)
+        nbytes = len(keys) * cache.per_expert_bytes
+        self.prefetch_loaded += len(keys)
+        self.bucket_stats["decode"]["prefetch_loaded"] += len(keys)
+        self.bytes_streamed += nbytes
+        self.btype_prefetch["unclassified"].bytes_prefetch += nbytes
+        if ev is not None:
+            self._pending_prefetch.append((ev, frozenset(keys)))
+            self._fcp_last_ev = ev
 
     _FCP_VQ_LEN = 128
 
@@ -4888,6 +5140,59 @@ class ExpertCacheOffloader(BaseOffloader):
                 st["stop_no_victim"] += 1
                 return -1
             self._fcp_build_victims(q1)
+
+    def _fcp_build_victims_alg1(self) -> None:
+        """MI-fc prefetch victim queue: the `_FCP_VQ_LEN` unpinned residents
+        with the lowest Algorithm 1 scores, ties least recently used first
+        (exact order, `_smallest_lex`); rebuilt at every layer-step and table
+        install, so the order is the live one at the batch's start."""
+        c = self._cache
+        assert c is not None
+        pol = c.eviction
+        assert isinstance(pol, MoEInfinityForecastEviction)
+        t_vq = time.perf_counter()
+        slots = np.flatnonzero(c._occ_mask & ~c._pinned_mask)
+        kid = c._slot_key_id[slots]
+        sc = pol.keep_score(kid)
+        picks = _GlobalExpertCache._smallest_lex(
+            None, sc, c._slot_last_used[slots], min(self._FCP_VQ_LEN, len(slots))
+        )
+        self._fcp_vq = [(int(slots[i]), int(kid[i]), float(sc[i])) for i in picks]
+        self._fcp_vq_i = 0
+        self._fcp_vq_tick = c._tick
+        self._fcp_vq_ver = pol.version
+        if self._fcp is not None:
+            self._fcp.stats["victim_queue_builds"] += 1
+            self._fcp.stats["vq_ms"] += 1e3 * (time.perf_counter() - t_vq)
+
+    def _fcp_next_victim_alg1(self, floor: float) -> int:
+        """Next queued slot still holding the same unpinned key if its score
+        is <= `floor` (the prefetched key's score); -1 otherwise (every later
+        entry scores at least as high: stop) or when the queue is spent."""
+        c = self._cache
+        assert c is not None
+        pol = c.eviction
+        assert isinstance(pol, MoEInfinityForecastEviction)
+        st = self._fcp.stats if self._fcp is not None else defaultdict(float)
+        if self._fcp_vq_tick != c._tick or self._fcp_vq_ver != pol.version:
+            self._fcp_build_victims_alg1()
+        vq, i = self._fcp_vq, self._fcp_vq_i
+        while i < len(vq):
+            slot, kid, sc = vq[i]
+            if not (c._occ_mask[slot] and not c._pinned_mask[slot]
+                    and c._slot_key_id[slot] == kid):
+                i += 1
+                continue
+            self._fcp_vq_i = i
+            if sc > floor:
+                st["stop_no_victim"] += 1
+                return -1
+            self._fcp_vq_i = i + 1
+            st["evict_alg1"] += 1
+            return slot
+        self._fcp_vq_i = i
+        st["stop_no_victim"] += 1
+        return -1
 
     def _fcp_next_done_event(self) -> "torch.cuda.Event":
         """Ring of completion events for prefetch batches (one per layer-step
@@ -5290,6 +5595,14 @@ class ExpertCacheOffloader(BaseOffloader):
                 "policy_unpredicted_calls": getattr(ev, "unpredicted_calls", 0),
                 "pf_wasted": cache.fc_prefetch_wasted,
                 "pf_unused_resident": len(cache.fc_prefetch_unused),
+            }
+        if isinstance(ev, MoEInfinityForecastEviction) and cache is not None:
+            out["moe_infinity_fc"] = {
+                "table_installs": ev.installs,
+                "bad_row_sums": ev.bad_row_sums,
+                "policy_calls": ev.calls,
+                "policy_unpredicted_calls": ev.unpredicted_calls,
+                "self_check": dict(cache.alg1_check_stats),
             }
         rt = self._forecast_rt
         if rt is not None:

@@ -1,0 +1,70 @@
+{
+ "args": {
+  "cache": "/home/obasit/mi_l/peam_cache",
+  "stage9": "/home/obasit/mi_l/qwen3_5_mtp",
+  "base_model": "/home/obasit/vllm-MoE-mi/additional_stuff/horizon_opt_mtp/assets/forecasters/H8_per-token-routing_9-tokens-bonus+draft1-8__in-drafterhidden-8steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-nomask-ctxbonus-fulllabels-dec-grouped8x256",
+  "export": "/home/obasit/vllm-MoE-mi/additional_stuff/horizon_opt_mtp/assets/forecasters/H8-verify-peamhead",
+  "eamc": "/home/obasit/mi_l/eamc_counts.npy",
+  "out": "/home/obasit/mi_l/train",
+  "hidden": "2048",
+  "dropout": "0.1",
+  "lr": "0.001",
+  "batch": "1024",
+  "max_epochs": "40",
+  "patience": "3",
+  "seed": "0"
+ },
+ "train": {
+  "history": [
+   {
+    "epoch": 0,
+    "train_ce": 4.6628305849267875,
+    "val_ce": 4.759292375586812
+   },
+   {
+    "epoch": 1,
+    "train_ce": 4.602263757610627,
+    "val_ce": 4.768283064765712
+   },
+   {
+    "epoch": 2,
+    "train_ce": 4.590837092910715,
+    "val_ce": 4.774938046044593
+   },
+   {
+    "epoch": 3,
+    "train_ce": 4.584308188248395,
+    "val_ce": 4.780135490903276
+   }
+  ],
+  "best_epoch": 0,
+  "val_ce": 4.759292375586812,
+  "val_label_entropy": 4.49963903427124,
+  "val_kl": 0.2596533413155715
+ },
+ "eval_val24": {
+  "rows": 6166,
+  "tokens_per_row": 3,
+  "mi_l_peam": {
+   "recall@8": 0.31254071386095794,
+   "recall@77": 0.8221816209860525
+  },
+  "mi_fc_table": {
+   "recall@8": 0.551118195210293,
+   "recall@77": 0.9792295112985188
+  },
+  "eamc_average": {
+   "recall@8": 0.09730764812412153,
+   "recall@77": 0.5681683492810033
+  },
+  "own_final_hindsight": {
+   "recall@8": 0.3128834874040437,
+   "recall@77": 0.8366867364039355
+  }
+ },
+ "export_check": {
+  "logits_max_abs_vs_base": 0.0,
+  "peam_max_abs_vs_trained": 0.002703636884689331,
+  "peam_row_sum_max_err": 2.384185791015625e-07
+ }
+}

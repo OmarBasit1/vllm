@@ -76,6 +76,8 @@ class ForecastCard:
         n_hist: History slots before the ctx token (0 = no history input).
         h_use: Depths kept in the masks, `0 .. h_use-1` (`1 <= h_use <= T`).
         top_m: Experts per (token, layer) taken from the logits.
+        peam: The model has a MoE-Infinity pEAM head (`forward_peam`; card
+            key `peam_head`): its pEAM is the probability table (Phase 6).
     """
 
     model_dir: str
@@ -83,6 +85,7 @@ class ForecastCard:
     n_hist: int
     h_use: int
     top_m: int = 8
+    peam: bool = False
 
     @property
     def T(self) -> int:
@@ -117,6 +120,7 @@ class ForecastCard:
             n_hist=n_hist,
             h_use=1 + h_model if h_use is None else int(h_use),
             top_m=top_m,
+            peam=bool(card.get("peam_head")),
         )
 
 
@@ -287,6 +291,21 @@ def depth_masks(logits: torch.Tensor, top_m: int, h_use: int) -> torch.Tensor:
     return (sel << shifts).sum(1, dtype=torch.int32)
 
 
+def depth_probs(logits: torch.Tensor, h_use: int) -> torch.Tensor:
+    """(B, T, 40, 256) logits -> (B, NUM_KEYS) float32: per request, the
+    sigmoid probabilities of depths `0 .. h_use-1` summed, each layer row
+    normalized to sum 1 (MoE-Infinity Phase 5 U1: the pEAM that Algorithm 1
+    reads, `agents/paper_mlsys/moe-infinty/PLAN.md`)."""
+    p = torch.sigmoid(logits[:, :h_use].float()).sum(1)
+    return (p / p.sum(-1, keepdim=True)).reshape(p.shape[0], NUM_KEYS)
+
+
+def sum_probs(probs: np.ndarray, keep: np.ndarray) -> np.ndarray:
+    """Sum the kept contributors' row-normalized tables (Phase 5 U1: the
+    batch's pEAM, float64 (NUM_KEYS,))."""
+    return probs[keep].sum(axis=0, dtype=np.float64)
+
+
 def verify_step_masks(masks: np.ndarray, verify_k: int | None) -> np.ndarray:
     """Verified drafts: depth bits (one per forecast token) -> step bits (one
     per upcoming verify step). With `verify_k` = k, step j runs depths
@@ -413,6 +432,8 @@ class _Block:
     masks: np.ndarray | None = None  # private copy once installed
     keep: np.ndarray | None = None
     mask_id: int = -1
+    host_probs: np.ndarray | None = None  # Phase 5: pinned view, float32
+    probs: np.ndarray | None = None  # private copy once installed
 
 
 class MaskSidecar:
@@ -460,6 +481,12 @@ def load_mask_sidecar(path: str) -> dict[str, np.ndarray]:
 
 class ForecastSink(Protocol):
     def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None: ...
+
+
+def wants_probs(sink: Any) -> bool:
+    """Phase 5: a sink with `on_forecast_probs` also gets the summed
+    probability table after each `on_forecast`."""
+    return callable(getattr(sink, "on_forecast_probs", None))
 
 
 class ForecastManager:
@@ -551,6 +578,7 @@ class ForecastManager:
             self._free_d2h.append(b.d2h_slot)
             b.d2h_slot = None
             b.host_masks = None
+            b.host_probs = None
 
     def publish(
         self,
@@ -562,10 +590,12 @@ class ForecastManager:
         d2h_slot: int,
         host_masks: np.ndarray,
         done: EventLike,
+        host_probs: np.ndarray | None = None,
     ) -> None:
         self.stats["published"] += 1
         self.pending.append(
-            _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks)
+            _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks,
+                   host_probs=host_probs)
         )
         self._emit({
             "type": "fc_publish",
@@ -609,6 +639,8 @@ class ForecastManager:
         b = done[-1]
         assert b.host_masks is not None
         b.masks = np.array(b.host_masks[: len(b.contributors)], dtype=np.uint16)
+        if b.host_probs is not None:
+            b.probs = np.array(b.host_probs[: len(b.contributors)], dtype=np.float32)
         if self.verify:
             b.masks = verify_step_masks(b.masks, self.verify_k)
         self._release_d2h(b)
@@ -621,6 +653,9 @@ class ForecastManager:
             self.sidecar.add(f"r{b.seq}", b.masks.reshape(-1))
         b.mask_id = self._new_mask_id(mask)
         self.sink.on_forecast(mask, b.t0, now_tick)
+        if b.probs is not None:
+            self.sink.on_forecast_probs(  # type: ignore[attr-defined]
+                sum_probs(b.probs, b.keep), b.probs[b.keep])
         self.in_force = b
         lag = now_tick - b.t0
         h = self.stats["install_lag_hist"]
@@ -657,6 +692,9 @@ class ForecastManager:
         mask = or_masks(b.masks, b.keep)
         b.mask_id = self._new_mask_id(mask)
         self.sink.on_forecast(mask, b.t0, now_tick)
+        if b.probs is not None:
+            self.sink.on_forecast_probs(  # type: ignore[attr-defined]
+                sum_probs(b.probs, b.keep), b.probs[b.keep])
         self.stats["rebuilds"] += 1
         self._emit({
             "type": "fc_rebuild",
@@ -861,6 +899,7 @@ class ForecastRuntime:
         capture_staged: bool = False,
         side_stream: torch.cuda.Stream | None = None,
         stage_max_tokens: int | None = None,
+        emit_probs: bool = False,
     ):
         self.card = card
         self.manager = manager
@@ -934,6 +973,11 @@ class ForecastRuntime:
                        for k in range(n_buf) for b in self.buckets}
         self._bits = {(k, b): z(b, NUM_KEYS, dtype=torch.int16)
                       for k in range(n_buf) for b in self.buckets}
+        # Phase 5 (MoE-Infinity on the V4p stack): per-request probability
+        # tables (`depth_probs`) for a sink with `on_forecast_probs`.
+        self.emit_probs = emit_probs
+        self._probs = {(k, b): z(b, NUM_KEYS, dtype=torch.float32)
+                       for k in range(n_buf) for b in self.buckets} if emit_probs else {}
         self._graphs: dict[tuple[str, int, int], Any] = {}
         n_d2h = len(manager._free_d2h)
         self.d2h = [
@@ -941,6 +985,11 @@ class ForecastRuntime:
             for _ in range(n_d2h)
         ]
         self.d2h_np = [t.numpy().view(np.uint16) for t in self.d2h]
+        self.d2h_probs = [
+            torch.zeros(max_num_seqs, NUM_KEYS, dtype=torch.float32, pin_memory=self.cuda)
+            for _ in range(n_d2h)
+        ] if emit_probs else []
+        self.d2h_probs_np = [t.numpy() for t in self.d2h_probs]
         # S3 passes a unique stream: the side programs' graphs (captured on it)
         # then run concurrently with the target without sharing its cuBLAS
         # workspace, which a pooled stream could.
@@ -1192,6 +1241,10 @@ class ForecastRuntime:
                 self.d2h[d2h][: len(dec)].copy_(
                     self._bits[(k, fb)][: len(dec)], non_blocking=self.cuda
                 )
+                if self.emit_probs:
+                    self.d2h_probs[d2h][: len(dec)].copy_(
+                        self._probs[(k, fb)][: len(dec)], non_blocking=self.cuda
+                    )
                 if self.checksum_path and self.cuda:
                     self._accumulate_checksum(k, fb, len(dec), len(plan.reqs), it)
                 if self.race_path and self.cuda:
@@ -1212,6 +1265,7 @@ class ForecastRuntime:
             with nvtx_scope("fc: publish"):
                 mgr.publish(
                     seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
+                    host_probs=self.d2h_probs_np[d2h] if self.emit_probs else None,
                 )
         self._step = None
 
@@ -1402,12 +1456,19 @@ class ForecastRuntime:
         hid = self.drafter_hidden[k].index_select(0, dec)
         dids = self.draft_ids[k].index_select(0, dec)
         kw = predictor_kwargs(inp)
-        if self.autocast_dtype is not None:
-            with torch.autocast(self.device.type, dtype=self.autocast_dtype, cache_enabled=False):
-                logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
-        else:
-            logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
+        peam_out = self.emit_probs and card.peam
+        fn = self.predictor.forward_peam if peam_out else self.predictor  # type: ignore[attr-defined]
+        ctx = (torch.autocast(self.device.type, dtype=self.autocast_dtype, cache_enabled=False)
+               if self.autocast_dtype is not None else contextlib.nullcontext())
+        with ctx:
+            res = fn(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
+        logits = res[0] if peam_out else res
         self._bits[(k, b)].copy_(depth_masks(logits.float(), card.top_m, card.h_use))
+        if peam_out:
+            # Phase 6: the learned pEAM (softmax per layer) is the table
+            self._probs[(k, b)].copy_(res[1].reshape(b, NUM_KEYS))
+        elif self.emit_probs:
+            self._probs[(k, b)].copy_(depth_probs(logits, card.h_use))
         out = self._logits_out.get((k, b))
         if out is not None:
             out.copy_(logits.float())
@@ -1454,6 +1515,8 @@ class ForecastRuntime:
                 logits_live=self._logits_out[(k, fb)][:nd].to("cpu", copy=True),
                 bits_live=self._bits[(k, fb)][:nd].to("cpu", copy=True),
             )
+            if self.emit_probs:
+                rec["probs_live"] = self._probs[(k, fb)][:nd].to("cpu", copy=True)
             ctx: Any = (torch.cuda.stream(self.side_stream) if self.cuda
                         else contextlib.nullcontext())
             with ctx:
