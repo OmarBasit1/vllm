@@ -81,6 +81,8 @@ class ForecastCard:
         top_m: Experts per (token, layer) taken from the logits.
         num_layers / num_experts: The served model's MoE shape.
         drafter_dim: Width of one `drafter_hidden` row.
+        router_logits_dtype: dtype of the router logits the forecaster was
+            trained on (Gemma-4: "float32"); None = the model dtype.
     """
 
     model_dir: str
@@ -91,6 +93,7 @@ class ForecastCard:
     num_layers: int = 40
     num_experts: int = 256
     drafter_dim: int = 2048
+    router_logits_dtype: str | None = None
 
     @property
     def T(self) -> int:
@@ -130,6 +133,7 @@ class ForecastCard:
             num_layers=int(card.get("num_layers", 40)),
             num_experts=int(card.get("num_experts", 256)),
             drafter_dim=int(init.get("drafter_dim", 2048)),
+            router_logits_dtype=card.get("router_logits_dtype"),
         )
         configure_shapes(out.num_layers, out.num_experts)
         return out

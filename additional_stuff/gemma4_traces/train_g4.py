@@ -382,6 +382,8 @@ def main() -> None:
     if a.save_model:
         card = {"name": res["name"], "model": "google/gemma-4-26B-A4B-it", "drafter": "google/gemma-4-26B-A4B-it-assistant",
                 "H": a.H, "tokens": names, "num_layers": NUM_LAYERS, "num_experts": NUM_EXPERTS, "top_k": 8,
+                # the trace logger took the router's fp32 logits; the live capture must match
+                "router_logits_dtype": "float32",
                 "task": f"per-token top-8 expert-routing prediction for the {1 + a.H} tokens of the next K={a.H} "
                         f"spec-decode chunk {names} (per token: multi-label over {NUM_LAYERS} layers x "
                         f"{NUM_EXPERTS} experts), one joint forward pass",

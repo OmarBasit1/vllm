@@ -193,7 +193,10 @@ from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.v1.spec_decode.draft_model import DraftModelProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
-from vllm.v1.spec_decode.llm_base_proposer import new_unique_stream
+from vllm.v1.spec_decode.llm_base_proposer import (
+    SpecDecodeBaseProposer,
+    new_unique_stream,
+)
 from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
 from vllm.v1.spec_decode.medusa import MedusaProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -5381,7 +5384,13 @@ class GPUModelRunner(
             n_buf=int(env.get("VLLM_MTP_FORECAST_NBUF", "2")),
             drafter_dim=card.drafter_dim,
             hidden_dtype=self.dtype,
-            logits_dtype=self.dtype,
+            # the capture keeps the router's own precision (Gemma4: fp32), as
+            # the training traces did
+            logits_dtype=(
+                getattr(torch, card.router_logits_dtype)
+                if card.router_logits_dtype
+                else self.dtype
+            ),
             timing=bool(trace),
             autocast_dtype=torch.bfloat16,
             use_graphs=env.get("VLLM_MTP_FORECAST_GRAPHS", "1") == "1",
@@ -5526,6 +5535,16 @@ class GPUModelRunner(
             ids = self.input_batch.req_ids
             self._draft_keep = {ids[i]: n for i, n in kept}
 
+    def _snap_drafter_block_tables(self, snap) -> None:
+        """Side-stream drafting: block tables a drafter holds by reference
+        (Gemma4: one per KV-cache group, sliding and full attention) are
+        rewritten by the next step's input preparation while the drafter may
+        still be reading them, so this proposal gets snapshots."""
+        tables = getattr(self.drafter, "_per_group_block_tables", None)
+        if tables:
+            for gid, t in list(tables.items()):
+                tables[gid] = snap(t)
+
     def _propose_do_side_stream(
         self,
         scheduler_output: "SchedulerOutput",
@@ -5543,7 +5562,7 @@ class GPUModelRunner(
         stream first; clones and the sampled ids are `record_stream`ed so the
         allocator keeps them until the drafter is done. The drafter's CUDA
         graphs use their own memory pool in this mode (compilation/backends)."""
-        assert isinstance(self.drafter, EagleProposer)
+        assert isinstance(self.drafter, SpecDecodeBaseProposer)
         assert self.speculative_config is not None
         assert not self.speculative_config.disable_padded_drafter_batch
         assert not self.use_aux_hidden_state_outputs
@@ -5593,6 +5612,7 @@ class GPUModelRunner(
             slot_mappings = {k: snap(v) for k, v in slot_mappings.items()}
         elif isinstance(slot_mappings, list):
             slot_mappings = [{k: snap(v) for k, v in d.items()} for d in slot_mappings]
+        self._snap_drafter_block_tables(snap)
         mm_embed_inputs = None
         if self.supports_mm_inputs and self.drafter.supports_mm_inputs:
             mm_embed_inputs = self._gather_mm_embeddings(
@@ -5657,7 +5677,7 @@ class GPUModelRunner(
         K_verify drafts once they are sampled (`take_early_drafts`); the other
         drafts and the forecast finish beside the next target step. Inputs the
         next step rewrites are cloned first, as in `_propose_do_side_stream`."""
-        assert isinstance(self.drafter, EagleProposer)
+        assert isinstance(self.drafter, SpecDecodeBaseProposer)
         if self._draft_stream is None:
             self._draft_stream = self.drafter.s3_stream
             assert self._draft_stream is not None
@@ -5690,6 +5710,7 @@ class GPUModelRunner(
             slot_mappings = {k: snap(v) for k, v in slot_mappings.items()}
         elif isinstance(slot_mappings, list):
             slot_mappings = [{k: snap(v) for k, v in d.items()} for d in slot_mappings]
+        self._snap_drafter_block_tables(snap)
         ds.wait_stream(torch.cuda.current_stream())
         for t in keep:
             t.record_stream(ds)

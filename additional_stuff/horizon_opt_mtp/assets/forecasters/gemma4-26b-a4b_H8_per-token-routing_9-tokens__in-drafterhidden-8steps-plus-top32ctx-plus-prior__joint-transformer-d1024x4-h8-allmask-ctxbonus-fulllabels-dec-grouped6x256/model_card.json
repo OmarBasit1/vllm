@@ -815,5 +815,6 @@
     "test_s9": 96751,
     "test_s10": 184581,
     "test_all": 281332
-  }
+  },
+  "router_logits_dtype": "float32"
 }
