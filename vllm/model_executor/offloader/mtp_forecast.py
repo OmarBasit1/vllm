@@ -49,6 +49,9 @@ _RT_ROWS = 16384
 def nvtx_scope(name: str) -> contextlib.AbstractContextManager:
     return torch.cuda.nvtx.range(name) if _NVTX else contextlib.nullcontext()
 
+# The served model's MoE shape. Defaults are Qwen3.5-35B-A3B; `ForecastCard.load`
+# resets them from the forecaster card (one model per process), and every user
+# reads them at call time.
 NUM_LAYERS = 40
 NUM_EXPERTS = 256
 NUM_KEYS = NUM_LAYERS * NUM_EXPERTS
@@ -76,6 +79,8 @@ class ForecastCard:
         n_hist: History slots before the ctx token (0 = no history input).
         h_use: Depths kept in the masks, `0 .. h_use-1` (`1 <= h_use <= T`).
         top_m: Experts per (token, layer) taken from the logits.
+        num_layers / num_experts: The served model's MoE shape.
+        drafter_dim: Width of one `drafter_hidden` row.
     """
 
     model_dir: str
@@ -83,6 +88,9 @@ class ForecastCard:
     n_hist: int
     h_use: int
     top_m: int = 8
+    num_layers: int = 40
+    num_experts: int = 256
+    drafter_dim: int = 2048
 
     @property
     def T(self) -> int:
@@ -101,7 +109,7 @@ class ForecastCard:
             raise ValueError(f"T={self.T} does not fit a uint16 depth mask")
         if not 1 <= self.h_use <= self.T:
             raise ValueError(f"H_use={self.h_use} must be in [1, {self.T}]")
-        if not 1 <= self.top_m <= NUM_EXPERTS:
+        if not 1 <= self.top_m <= self.num_experts:
             raise ValueError(f"top_m={self.top_m} out of range")
 
     @classmethod
@@ -111,13 +119,29 @@ class ForecastCard:
         card = json.loads((Path(model_dir) / "model_card.json").read_text())
         h_model = int(card["H"])
         n_hist = int(card.get("arch", {}).get("n_hist", 0))
-        return cls(
+        # Cards without these keys are the Qwen3.5 ones.
+        init = card.get("init_kwargs", {})
+        out = cls(
             model_dir=str(model_dir),
             h_model=h_model,
             n_hist=n_hist,
             h_use=1 + h_model if h_use is None else int(h_use),
             top_m=top_m,
+            num_layers=int(card.get("num_layers", 40)),
+            num_experts=int(card.get("num_experts", 256)),
+            drafter_dim=int(init.get("drafter_dim", 2048)),
         )
+        configure_shapes(out.num_layers, out.num_experts)
+        return out
+
+
+def configure_shapes(num_layers: int, num_experts: int) -> None:
+    """Set the module's MoE shape (keys are `layer * num_experts + expert`)."""
+    global NUM_LAYERS, NUM_EXPERTS, NUM_KEYS
+    if num_experts > 256:
+        raise ValueError(f"{num_experts} experts do not fit the uint8 expert ids")
+    NUM_LAYERS, NUM_EXPERTS = num_layers, num_experts
+    NUM_KEYS = num_layers * num_experts
 
 
 def load_predictor_for(card: ForecastCard, device: str | torch.device = "cpu"):
@@ -481,12 +505,12 @@ class ForecastManager:
         n_d2h: int = 2,
         write_event: Callable[[dict], None] | None = None,
         sidecar: MaskSidecar | None = None,
-        num_layers: int = NUM_LAYERS,
+        num_layers: int | None = None,
     ):
         self.card = card
         self.sink = sink
         self.pool = pool
-        self.num_layers = num_layers
+        self.num_layers = NUM_LAYERS if num_layers is None else num_layers
         # Phase 7B V1 (verified drafts): the forecast covers the next step's
         # bonus + K draft rows, which all run in ONE forward, so every depth
         # bit maps to depth 0 (the next iteration) at install, and a live

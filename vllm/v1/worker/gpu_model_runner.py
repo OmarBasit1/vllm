@@ -5379,6 +5379,7 @@ class GPUModelRunner(
             quarantine=pool.n_slots - max_seqs,
             device=self.device,
             n_buf=int(env.get("VLLM_MTP_FORECAST_NBUF", "2")),
+            drafter_dim=card.drafter_dim,
             hidden_dtype=self.dtype,
             logits_dtype=self.dtype,
             timing=bool(trace),

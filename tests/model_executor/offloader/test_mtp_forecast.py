@@ -30,6 +30,34 @@ def test_card_asserts():
     assert (c.T, c.k_draft, c.ring_len, c.h_use) == (7, 6, 11, 7)
 
 
+def test_card_load_sets_model_shapes(tmp_path):
+    """A card that names its MoE shape (Gemma-4-26B-A4B: 30 x 128 experts,
+    1024-wide drafter rows) resets the module shape used by the masks; a card
+    without those keys (Qwen3.5) gets 40 x 256 and 2048."""
+    import json
+
+    try:
+        (tmp_path / "model_card.json").write_text(json.dumps(
+            {"H": 8, "num_layers": 30, "num_experts": 128, "init_kwargs": {"drafter_dim": 1024}}))
+        c = mf.ForecastCard.load(tmp_path, h_use=3)
+        assert (c.num_layers, c.num_experts, c.drafter_dim) == (30, 128, 1024)
+        assert (mf.NUM_LAYERS, mf.NUM_EXPERTS, mf.NUM_KEYS) == (30, 128, 3840)
+        logits = torch.randn(2, c.T, 30, 128, generator=torch.Generator().manual_seed(0))
+        bits = mf.depth_masks(logits, 8, c.h_use).to(torch.int16).numpy().view(np.uint16)
+        top = logits.topk(8, -1).indices
+        for d in range(3):
+            want = np.zeros((2, 3840), bool)
+            for b in range(2):
+                for layer in range(30):
+                    want[b, layer * 128 + top[b, d, layer].numpy()] = True
+            assert np.array_equal((bits >> d) & 1 == 1, want), d
+        (tmp_path / "model_card.json").write_text(json.dumps({"H": 8}))
+        c = mf.ForecastCard.load(tmp_path)
+        assert (mf.NUM_LAYERS, mf.NUM_EXPERTS, c.drafter_dim) == (40, 256, 2048)
+    finally:
+        mf.configure_shapes(40, 256)
+
+
 def test_reduce_router_rows_splices_real_topk():
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(5, 3, E, generator=g)

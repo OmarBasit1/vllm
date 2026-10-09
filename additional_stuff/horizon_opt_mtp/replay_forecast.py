@@ -146,8 +146,8 @@ def replay_log(
     records: list[dict],
     masks: dict[str, np.ndarray] | None,
     capacity: int,
-    num_layers: int = mf.NUM_LAYERS,
-    num_experts: int = mf.NUM_EXPERTS,
+    num_layers: int | None = None,
+    num_experts: int | None = None,
     decode_policy: str = "horizon_opt",
     prefill_policy: str | None = "mru",
     mode: str = "predicted",
@@ -158,6 +158,8 @@ def replay_log(
     install_delay: int = 0,
 ) -> dict:
     """Replay `records`; pass `replay` to inspect it afterwards (tests)."""
+    num_layers = mf.NUM_LAYERS if num_layers is None else num_layers
+    num_experts = mf.NUM_EXPERTS if num_experts is None else num_experts
     er = replay or EngineReplay(capacity, num_layers, num_experts, create_eviction(decode_policy),
                                 create_eviction(prefill_policy) if prefill_policy else None)
     publish: dict[int, dict] = {}
@@ -233,7 +235,10 @@ def main() -> None:
     ap.add_argument("--install-delay-layers", type=int, nargs="+", default=[0],
                     help="Phase 5e X1: apply installs N layer-steps late (one replay per N)")
     ap.add_argument("--out", default="")
+    ap.add_argument("--num-layers", type=int, default=40, help="MoE layers (Gemma-4-26B-A4B: 30)")
+    ap.add_argument("--num-experts", type=int, default=256, help="experts per layer (Gemma: 128)")
     a = ap.parse_args()
+    mf.configure_shapes(a.num_layers, a.num_experts)
     records = list(read_trace(a.trace))
     masks = mf.load_mask_sidecar(a.masks or f"{a.trace}.fc_masks")
     routes = truth_routes(records)

@@ -70,6 +70,25 @@ if PHASE6_FAST_LOCK.exists():
 INHERITED_FEATURE_PREFIXES = ("VLLM_MTP_", "VLLM_EXPERT_CACHE_", "VLLM_HB_", "VLLM_RGP_",
                               "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_")
 EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
+GEMMA4_FORECASTER = HERE / "assets/forecasters" / (
+    "gemma4-26b-a4b_H8_per-token-routing_9-tokens__in-drafterhidden-8steps-plus-top32ctx-plus-prior"
+    "__joint-transformer-d1024x4-h8-allmask-ctxbonus-fulllabels-dec-grouped6x256")
+# --model-profile (more_models_support PLAN section 14): everything model-specific a cell needs.
+# qwen35 reproduces every earlier cell's command exactly.
+PROFILES: dict[str, dict] = {
+    "qwen35": {"model": MODEL, "expert_bytes": EXPERT_BYTES, "spec": {"method": "qwen3_5_mtp"},
+               "chat_kwargs": {"enable_thinking": False}, "serve_args": [],
+               "predictor_verify": PREDICTOR_VERIFY},
+    # Gemma-4-26B-A4B-it: 30 x 128 experts of 3 x 2816 x 704 bf16; separate drafter
+    # ("assistant"); Triton MoE kernel (the cache needs it); text-only; greedy defaults
+    "gemma4": {"model": "google/gemma-4-26B-A4B-it", "expert_bytes": 11.89e6,
+               "spec": {"method": "mtp", "model": "google/gemma-4-26B-A4B-it-assistant"},
+               "chat_kwargs": {"enable_thinking": False},
+               "serve_args": ["--language-model-only", "--moe-backend", "triton",
+                              "--generation-config", "vllm"],
+               "predictor_verify": os.environ.get("HOPT_PREDICTOR_VERIFY", str(GEMMA4_FORECASTER))},
+}
+PROFILE = PROFILES["qwen35"]
 
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
 ARMS: dict[str, dict] = {
@@ -183,11 +202,11 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         if arm.get("verify"):
             a.h_use = a.k_draft + 1
             if a.predictor == PREDICTOR:
-                a.predictor = PREDICTOR_VERIFY
+                a.predictor = PROFILE["predictor_verify"]
         env["VLLM_MTP_FORECAST_MODEL"] = a.predictor
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
         env["VLLM_MTP_FORECAST_TOP_M"] = str(a.top_m)
-    budget = round(a.cap * EXPERT_BYTES / 1e9 * 1.02, 3)
+    budget = round(a.cap * PROFILE["expert_bytes"] / 1e9 * 1.02, 3)
     nsys = []
     if a.profile_iters:
         env["VLLM_NVTX_SCOPES_FOR_PROFILING"] = "1"
@@ -210,10 +229,11 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         pyspy = [PYSPY, "record", "--subprocesses", "--nonblocking", "--idle",
                  "--rate", str(a.pyspy_rate), "--format", "raw", "-o", str(out / "pyspy.txt"), "--"]
     cmd = [
-        *pyspy, str(ENV_BIN / "numactl"), f"--cpunodebind={a.numa}",
+        *pyspy, str(ENV_BIN / "numactl") if (ENV_BIN / "numactl").exists() else "numactl",
+        f"--cpunodebind={a.numa}",
         {"local": "--localalloc", "preferred": f"--preferred={a.numa}",
          "interleave": "--interleave=all"}[a.numa_mem], *nsys,
-        str(ENV_BIN / "vllm"), "serve", MODEL,
+        str(ENV_BIN / "vllm"), "serve", PROFILE["model"],
         "--port", str(a.port), "--dtype", "bfloat16",
         "--max-model-len", str(a.max_model_len),
         "--max-num-seqs", str(a.batch),
@@ -232,7 +252,7 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     ]
     if arm.get("mtp"):
         cmd += ["--speculative-config",
-                json.dumps({"method": "qwen3_5_mtp", "num_speculative_tokens": a.k_draft})]
+                json.dumps({**PROFILE["spec"], "num_speculative_tokens": a.k_draft})]
     if a.profile_iters:
         cmd += ["--profiler-config",
                 json.dumps({"profiler": "cuda", "max_iterations": a.profile_iters})]
@@ -250,7 +270,7 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
             "mode": 3, "backend": "eager", "cudagraph_mode": "PIECEWISE",
             "cudagraph_capture_sizes": sizes, "max_cudagraph_capture_size": max(sizes),
             "compile_sizes": []})]
-    cmd += shlex.split(a.extra_args)
+    cmd += PROFILE["serve_args"] + shlex.split(a.extra_args)
     return cmd, env
 
 
@@ -264,13 +284,13 @@ def stream_one(port: int, req: dict, max_tokens: int, tag: str) -> dict:
     import requests
 
     body = {
-        "model": MODEL,
+        "model": PROFILE["model"],
         "messages": [{"role": "user", "content": req["prompt"]}],
         "max_tokens": max_tokens,
         "temperature": 0,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": PROFILE["chat_kwargs"],
     }
     t0 = time.perf_counter()
     first = last = None
@@ -485,6 +505,9 @@ def load_manifest(path: str, n: int | None) -> list[dict]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--arm", required=True, choices=sorted(ARMS))
+    ap.add_argument("--model-profile", choices=sorted(PROFILES),
+                    default=os.environ.get("HOPT_MODEL_PROFILE", "qwen35"),
+                    help="model-specific settings (more_models_support PLAN section 14)")
     ap.add_argument("--cap", type=int, default=3072)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--run-type", choices=["L", "T", "P"], default="L",
@@ -537,7 +560,8 @@ def main() -> None:
                     help="diagnostic: nsys over the whole run (hang hunting)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    global SAVE_TEXT
+    global SAVE_TEXT, PROFILE
+    PROFILE = PROFILES[a.model_profile]
     SAVE_TEXT = a.save_text
     if (a.run_type == "P") != bool(a.profile_iters):
         raise SystemExit("--run-type P and --profile-iters go together")
@@ -621,7 +645,8 @@ def main() -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         log.close()
     rec = {
-        "arm": a.arm, "label": a.label, "cap": a.cap, "batch": a.batch, "run_type": a.run_type, "repeat": a.repeat,
+        "arm": a.arm, "model_profile": a.model_profile, "model": PROFILE["model"],
+        "label": a.label, "cap": a.cap, "batch": a.batch, "run_type": a.run_type, "repeat": a.repeat,
         "h_use": a.h_use, "top_m": a.top_m, "k_draft": a.k_draft, "verify_k": a.verify_k, "prefill_policy": a.prefill_policy,
         "waves": a.waves, "profile_iters": a.profile_iters, "predictor": a.predictor if ARMS[a.arm].get("forecast") else None,
         "manifest": a.manifest, "n_requests": len(reqs), "cmd": cmd, "env": changed,

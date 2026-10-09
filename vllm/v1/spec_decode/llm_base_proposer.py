@@ -977,6 +977,11 @@ class SpecDecodeBaseProposer:
             sample_hidden_states, sampling_metadata
         )
         draft_probs_list = None if draft_probs is None else [draft_probs]
+        # Forecast rows: the state each draft token was sampled from. Tuple
+        # drafters (Gemma4) carry a different, wider state between steps.
+        fc_state = (
+            sample_hidden_states if self.model_returns_tuple() else hidden_states
+        )
 
         if self.allowed_attn_types is not None:
             for group_md in per_group_attn_metadata:
@@ -1049,7 +1054,7 @@ class SpecDecodeBaseProposer:
             self.input_ids[:batch_size] = input_ids
             self.hidden_states[:batch_size] = hidden_states
             if self._fc_hidden_out is not None:
-                self._fc_hidden_out[:batch_size, token_index].copy_(hidden_states)
+                self._fc_hidden_out[:batch_size, token_index].copy_(fc_state)
             if self.supports_mm_inputs:
                 self.inputs_embeds[:batch_size] = self.model.embed_input_ids(input_ids)
 
@@ -1098,6 +1103,11 @@ class SpecDecodeBaseProposer:
                     last_hidden_states, hidden_states = ret_hidden_states
 
             hidden_states = hidden_states[:batch_size]
+            fc_state = (
+                last_hidden_states[:batch_size]
+                if self.model_returns_tuple()
+                else hidden_states
+            )
             s3_beacons.beacon("draft.fwd")
             draft_token_ids, draft_probs = self._sample_draft_tokens(
                 last_hidden_states[:batch_size], sampling_metadata
@@ -1110,7 +1120,7 @@ class SpecDecodeBaseProposer:
 
         if self._fc_hidden_out is not None:
             self._fc_hidden_out[:batch_size, self.num_speculative_tokens - 1].copy_(
-                hidden_states
+                fc_state
             )
 
         # [batch_size, num_speculative_tokens]

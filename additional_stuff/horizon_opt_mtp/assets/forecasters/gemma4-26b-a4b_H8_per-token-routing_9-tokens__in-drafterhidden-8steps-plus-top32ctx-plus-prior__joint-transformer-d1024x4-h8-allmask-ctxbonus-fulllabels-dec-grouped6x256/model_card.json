@@ -1,0 +1,819 @@
+{
+  "name": "gemma4-26b-a4b_H8_per-token-routing_9-tokens__in-drafterhidden-8steps-plus-top32ctx-plus-prior__joint-transformer-d1024x4-h8-allmask-ctxbonus-fulllabels-dec-grouped6x256",
+  "model": "google/gemma-4-26B-A4B-it",
+  "drafter": "google/gemma-4-26B-A4B-it-assistant",
+  "H": 8,
+  "tokens": [
+    "bonus",
+    "draft_1",
+    "draft_2",
+    "draft_3",
+    "draft_4",
+    "draft_5",
+    "draft_6",
+    "draft_7",
+    "draft_8"
+  ],
+  "num_layers": 30,
+  "num_experts": 128,
+  "top_k": 8,
+  "task": "per-token top-8 expert-routing prediction for the 9 tokens of the next K=8 spec-decode chunk ['bonus', 'draft_1', 'draft_2', 'draft_3', 'draft_4', 'draft_5', 'draft_6', 'draft_7', 'draft_8'] (per token: multi-label over 30 layers x 128 experts), one joint forward pass",
+  "inputs": "forward(drafter_hidden, ctx_prob_ids, ctx_probs, draft_token_ids, target_hidden=None)\n        -> logits (B, 1+H, L, E), axis 1 = [bonus, draft_1 .. draft_H]\n\n      drafter_hidden  (B, H, drafter_dim) float. Gemma: row i = the drafter's\n          output_hidden (1024) of draft step i at the carried row (step 0: row\n          num_accepted, or the last prompt row after a prefill; steps >= 1: row 0)\n          -- the state whose logits picked draft i+1. Raw; z-scored inside.\n      ctx_prob_ids    (B, L, 32) int: expert ids of the target's top-32 router\n          probabilities for the LAST ACCEPTED real token (ranks 0..7 = its top-8).\n      ctx_probs       (B, L, 32) float: the matching probabilities.\n      draft_token_ids (B, H) int: the drafts about to be verified.\n      target_hidden   (B, target_dim) float, only when target_dim > 0: the\n          target's final hidden state at the last accepted token. Raw.\n    ",
+  "init_kwargs": {
+    "horizon": 8,
+    "d_model": 1024,
+    "n_layers": 4,
+    "n_heads": 8,
+    "drafter_dim": 1024,
+    "num_layers": 30,
+    "num_experts": 128,
+    "vocab_size": 2,
+    "mask": "all",
+    "n_prior_rows": 20001,
+    "lut_size": 255973,
+    "bonus_slot": "ctx",
+    "drop_draft_embed": true,
+    "decoder": "grouped",
+    "dec_hidden": 256,
+    "dec_groups": 6,
+    "target_dim": 0
+  },
+  "train_config": {
+    "batch_size": 512,
+    "lr": 0.0003,
+    "dropout": 0.1,
+    "max_epochs": 80,
+    "patience": 3,
+    "full_labels": true,
+    "seed": 0
+  },
+  "best_epoch": 34,
+  "val_ap_mean_over_tokens": 0.8976348561382496,
+  "test": {
+    "s9": {
+      "accepted": {
+        "ap_per_token": {
+          "bonus": 0.9024693311066744,
+          "draft_1": 0.8986898121010208,
+          "draft_2": 0.8992971711414843,
+          "draft_3": 0.8958141149787265,
+          "draft_4": 0.8884130200012439,
+          "draft_5": 0.8844330857624223,
+          "draft_6": 0.8806938254878142,
+          "draft_7": 0.8755964030265878,
+          "draft_8": 0.8575465462461296
+        },
+        "ap_mean_over_tokens": 0.8869948122057894,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.81,
+            "coverage_at_16_mean": 0.9601,
+            "coverage_at_24_mean": 0.9847,
+            "coverage_at_32_mean": 0.9925
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8062,
+            "coverage_at_16_mean": 0.9555,
+            "coverage_at_24_mean": 0.9818,
+            "coverage_at_32_mean": 0.9907
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8066,
+            "coverage_at_16_mean": 0.9543,
+            "coverage_at_24_mean": 0.9809,
+            "coverage_at_32_mean": 0.9901
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8029,
+            "coverage_at_16_mean": 0.9504,
+            "coverage_at_24_mean": 0.9782,
+            "coverage_at_32_mean": 0.9883
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.7951,
+            "coverage_at_16_mean": 0.9444,
+            "coverage_at_24_mean": 0.9744,
+            "coverage_at_32_mean": 0.9859
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.791,
+            "coverage_at_16_mean": 0.9415,
+            "coverage_at_24_mean": 0.9728,
+            "coverage_at_32_mean": 0.985
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.7872,
+            "coverage_at_16_mean": 0.9388,
+            "coverage_at_24_mean": 0.9712,
+            "coverage_at_32_mean": 0.9838
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.7818,
+            "coverage_at_16_mean": 0.9352,
+            "coverage_at_24_mean": 0.9691,
+            "coverage_at_32_mean": 0.9827
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7649,
+            "coverage_at_16_mean": 0.924,
+            "coverage_at_24_mean": 0.9626,
+            "coverage_at_32_mean": 0.9788
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 96751,
+          "draft_1": 73451,
+          "draft_2": 55025,
+          "draft_3": 41559,
+          "draft_4": 32025,
+          "draft_5": 25159,
+          "draft_6": 19671,
+          "draft_7": 15331,
+          "draft_8": 11714
+        }
+      },
+      "rejected": {
+        "ap_per_token": {
+          "bonus": null,
+          "draft_1": 0.9014436894011383,
+          "draft_2": 0.9022952506321434,
+          "draft_3": 0.9015765469133306,
+          "draft_4": 0.8991615853438796,
+          "draft_5": 0.8966971613607746,
+          "draft_6": 0.8939417935257002,
+          "draft_7": 0.8899451859111122,
+          "draft_8": 0.872954047008063
+        },
+        "ap_mean_over_tokens": 0.8947519075120177,
+        "coverage_per_token": {
+          "bonus": null,
+          "draft_1": {
+            "coverage_at_8_mean": 0.8098,
+            "coverage_at_16_mean": 0.9617,
+            "coverage_at_24_mean": 0.9864,
+            "coverage_at_32_mean": 0.9937
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8108,
+            "coverage_at_16_mean": 0.9614,
+            "coverage_at_24_mean": 0.9861,
+            "coverage_at_32_mean": 0.9937
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.81,
+            "coverage_at_16_mean": 0.96,
+            "coverage_at_24_mean": 0.9852,
+            "coverage_at_32_mean": 0.993
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8075,
+            "coverage_at_16_mean": 0.9577,
+            "coverage_at_24_mean": 0.9839,
+            "coverage_at_32_mean": 0.9922
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8048,
+            "coverage_at_16_mean": 0.9557,
+            "coverage_at_24_mean": 0.9827,
+            "coverage_at_32_mean": 0.9915
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.8019,
+            "coverage_at_16_mean": 0.9538,
+            "coverage_at_24_mean": 0.9817,
+            "coverage_at_32_mean": 0.9909
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.7978,
+            "coverage_at_16_mean": 0.9514,
+            "coverage_at_24_mean": 0.9804,
+            "coverage_at_32_mean": 0.9902
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7812,
+            "coverage_at_16_mean": 0.9411,
+            "coverage_at_24_mean": 0.9751,
+            "coverage_at_32_mean": 0.9873
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 0,
+          "draft_1": 23300,
+          "draft_2": 41726,
+          "draft_3": 55192,
+          "draft_4": 64726,
+          "draft_5": 71592,
+          "draft_6": 77080,
+          "draft_7": 81420,
+          "draft_8": 85037
+        }
+      },
+      "combined": {
+        "ap_per_token": {
+          "bonus": 0.9024693311066744,
+          "draft_1": 0.899377621756173,
+          "draft_2": 0.9006267884114066,
+          "draft_3": 0.8991564844846317,
+          "draft_4": 0.8956898986912754,
+          "draft_5": 0.8935972272599434,
+          "draft_6": 0.8913308004302581,
+          "draft_7": 0.8877468484289458,
+          "draft_8": 0.8711464267435561
+        },
+        "ap_mean_over_tokens": 0.8934601585903182,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.81,
+            "coverage_at_16_mean": 0.9601,
+            "coverage_at_24_mean": 0.9847,
+            "coverage_at_32_mean": 0.9925
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8071,
+            "coverage_at_16_mean": 0.957,
+            "coverage_at_24_mean": 0.9829,
+            "coverage_at_32_mean": 0.9914
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8084,
+            "coverage_at_16_mean": 0.9574,
+            "coverage_at_24_mean": 0.9832,
+            "coverage_at_32_mean": 0.9916
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.807,
+            "coverage_at_16_mean": 0.9559,
+            "coverage_at_24_mean": 0.9822,
+            "coverage_at_32_mean": 0.991
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8034,
+            "coverage_at_16_mean": 0.9533,
+            "coverage_at_24_mean": 0.9807,
+            "coverage_at_32_mean": 0.9901
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8012,
+            "coverage_at_16_mean": 0.952,
+            "coverage_at_24_mean": 0.9801,
+            "coverage_at_32_mean": 0.9898
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.7989,
+            "coverage_at_16_mean": 0.9508,
+            "coverage_at_24_mean": 0.9795,
+            "coverage_at_32_mean": 0.9895
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.7953,
+            "coverage_at_16_mean": 0.9488,
+            "coverage_at_24_mean": 0.9786,
+            "coverage_at_32_mean": 0.989
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7792,
+            "coverage_at_16_mean": 0.9391,
+            "coverage_at_24_mean": 0.9736,
+            "coverage_at_32_mean": 0.9862
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 96751,
+          "draft_1": 96751,
+          "draft_2": 96751,
+          "draft_3": 96751,
+          "draft_4": 96751,
+          "draft_5": 96751,
+          "draft_6": 96751,
+          "draft_7": 96751,
+          "draft_8": 96751
+        }
+      }
+    },
+    "s10": {
+      "accepted": {
+        "ap_per_token": {
+          "bonus": 0.9068666736511873,
+          "draft_1": 0.9046721946231244,
+          "draft_2": 0.9061268160068665,
+          "draft_3": 0.9043890065867954,
+          "draft_4": 0.9008020825545452,
+          "draft_5": 0.8981715367068451,
+          "draft_6": 0.8957352767290475,
+          "draft_7": 0.8927536753089788,
+          "draft_8": 0.8806410525385552
+        },
+        "ap_mean_over_tokens": 0.8989064794117717,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.8151,
+            "coverage_at_16_mean": 0.9629,
+            "coverage_at_24_mean": 0.9864,
+            "coverage_at_32_mean": 0.9935
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8129,
+            "coverage_at_16_mean": 0.9598,
+            "coverage_at_24_mean": 0.9844,
+            "coverage_at_32_mean": 0.9923
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8146,
+            "coverage_at_16_mean": 0.9593,
+            "coverage_at_24_mean": 0.9838,
+            "coverage_at_32_mean": 0.9919
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8128,
+            "coverage_at_16_mean": 0.9567,
+            "coverage_at_24_mean": 0.9822,
+            "coverage_at_32_mean": 0.9909
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8088,
+            "coverage_at_16_mean": 0.9536,
+            "coverage_at_24_mean": 0.9803,
+            "coverage_at_32_mean": 0.9899
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8064,
+            "coverage_at_16_mean": 0.9513,
+            "coverage_at_24_mean": 0.9788,
+            "coverage_at_32_mean": 0.9889
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.8038,
+            "coverage_at_16_mean": 0.9498,
+            "coverage_at_24_mean": 0.9781,
+            "coverage_at_32_mean": 0.9885
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.8008,
+            "coverage_at_16_mean": 0.9477,
+            "coverage_at_24_mean": 0.977,
+            "coverage_at_32_mean": 0.9878
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7886,
+            "coverage_at_16_mean": 0.941,
+            "coverage_at_24_mean": 0.9737,
+            "coverage_at_32_mean": 0.986
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 184581,
+          "draft_1": 140280,
+          "draft_2": 105425,
+          "draft_3": 79750,
+          "draft_4": 61369,
+          "draft_5": 47755,
+          "draft_6": 37000,
+          "draft_7": 28191,
+          "draft_8": 21174
+        }
+      },
+      "rejected": {
+        "ap_per_token": {
+          "bonus": null,
+          "draft_1": 0.9022208873785718,
+          "draft_2": 0.9032775623970404,
+          "draft_3": 0.9035717092314266,
+          "draft_4": 0.9016833425609684,
+          "draft_5": 0.8993892239553242,
+          "draft_6": 0.8970024612609087,
+          "draft_7": 0.894197730572338,
+          "draft_8": 0.8784925172151933
+        },
+        "ap_mean_over_tokens": 0.8974794293214714,
+        "coverage_per_token": {
+          "bonus": null,
+          "draft_1": {
+            "coverage_at_8_mean": 0.8109,
+            "coverage_at_16_mean": 0.9615,
+            "coverage_at_24_mean": 0.9862,
+            "coverage_at_32_mean": 0.9937
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.812,
+            "coverage_at_16_mean": 0.9615,
+            "coverage_at_24_mean": 0.9862,
+            "coverage_at_32_mean": 0.9936
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8124,
+            "coverage_at_16_mean": 0.9609,
+            "coverage_at_24_mean": 0.9857,
+            "coverage_at_32_mean": 0.9933
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8104,
+            "coverage_at_16_mean": 0.9591,
+            "coverage_at_24_mean": 0.9846,
+            "coverage_at_32_mean": 0.9927
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.808,
+            "coverage_at_16_mean": 0.9571,
+            "coverage_at_24_mean": 0.9835,
+            "coverage_at_32_mean": 0.992
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.8054,
+            "coverage_at_16_mean": 0.9556,
+            "coverage_at_24_mean": 0.9827,
+            "coverage_at_32_mean": 0.9916
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.8024,
+            "coverage_at_16_mean": 0.9539,
+            "coverage_at_24_mean": 0.982,
+            "coverage_at_32_mean": 0.9913
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7868,
+            "coverage_at_16_mean": 0.9444,
+            "coverage_at_24_mean": 0.977,
+            "coverage_at_32_mean": 0.9885
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 0,
+          "draft_1": 44301,
+          "draft_2": 79156,
+          "draft_3": 104831,
+          "draft_4": 123212,
+          "draft_5": 136826,
+          "draft_6": 147581,
+          "draft_7": 156390,
+          "draft_8": 163407
+        }
+      },
+      "combined": {
+        "ap_per_token": {
+          "bonus": 0.9068666736511873,
+          "draft_1": 0.9041160995750218,
+          "draft_2": 0.9049613493380811,
+          "draft_3": 0.9039903016548251,
+          "draft_4": 0.9014511399636526,
+          "draft_5": 0.8991325837004336,
+          "draft_6": 0.8967992661447437,
+          "draft_7": 0.8940203700973995,
+          "draft_8": 0.8787793871295274
+        },
+        "ap_mean_over_tokens": 0.898901907917208,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.8151,
+            "coverage_at_16_mean": 0.9629,
+            "coverage_at_24_mean": 0.9864,
+            "coverage_at_32_mean": 0.9935
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8124,
+            "coverage_at_16_mean": 0.9602,
+            "coverage_at_24_mean": 0.9848,
+            "coverage_at_32_mean": 0.9927
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8135,
+            "coverage_at_16_mean": 0.9602,
+            "coverage_at_24_mean": 0.9848,
+            "coverage_at_32_mean": 0.9927
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8126,
+            "coverage_at_16_mean": 0.9591,
+            "coverage_at_24_mean": 0.9842,
+            "coverage_at_32_mean": 0.9923
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8099,
+            "coverage_at_16_mean": 0.9572,
+            "coverage_at_24_mean": 0.9832,
+            "coverage_at_32_mean": 0.9918
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8076,
+            "coverage_at_16_mean": 0.9556,
+            "coverage_at_24_mean": 0.9823,
+            "coverage_at_32_mean": 0.9912
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.8051,
+            "coverage_at_16_mean": 0.9544,
+            "coverage_at_24_mean": 0.9818,
+            "coverage_at_32_mean": 0.991
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.8022,
+            "coverage_at_16_mean": 0.953,
+            "coverage_at_24_mean": 0.9813,
+            "coverage_at_32_mean": 0.9908
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.787,
+            "coverage_at_16_mean": 0.944,
+            "coverage_at_24_mean": 0.9766,
+            "coverage_at_32_mean": 0.9882
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 184581,
+          "draft_1": 184581,
+          "draft_2": 184581,
+          "draft_3": 184581,
+          "draft_4": 184581,
+          "draft_5": 184581,
+          "draft_6": 184581,
+          "draft_7": 184581,
+          "draft_8": 184581
+        }
+      }
+    },
+    "all": {
+      "accepted": {
+        "ap_per_token": {
+          "bonus": 0.905367637292228,
+          "draft_1": 0.9026341946203442,
+          "draft_2": 0.9038083776323281,
+          "draft_3": 0.90148469536789,
+          "draft_4": 0.8966167110825598,
+          "draft_5": 0.8935120430753181,
+          "draft_6": 0.8906055186563117,
+          "draft_7": 0.8868246545988698,
+          "draft_8": 0.8725931598449342
+        },
+        "ap_mean_over_tokens": 0.8948274435745316,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.8133,
+            "coverage_at_16_mean": 0.962,
+            "coverage_at_24_mean": 0.9858,
+            "coverage_at_32_mean": 0.9932
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8106,
+            "coverage_at_16_mean": 0.9583,
+            "coverage_at_24_mean": 0.9835,
+            "coverage_at_32_mean": 0.9918
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8119,
+            "coverage_at_16_mean": 0.9576,
+            "coverage_at_24_mean": 0.9828,
+            "coverage_at_32_mean": 0.9913
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8094,
+            "coverage_at_16_mean": 0.9546,
+            "coverage_at_24_mean": 0.9808,
+            "coverage_at_32_mean": 0.99
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8041,
+            "coverage_at_16_mean": 0.9504,
+            "coverage_at_24_mean": 0.9783,
+            "coverage_at_32_mean": 0.9885
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8011,
+            "coverage_at_16_mean": 0.9479,
+            "coverage_at_24_mean": 0.9768,
+            "coverage_at_32_mean": 0.9876
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.7981,
+            "coverage_at_16_mean": 0.946,
+            "coverage_at_24_mean": 0.9757,
+            "coverage_at_32_mean": 0.9869
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.7941,
+            "coverage_at_16_mean": 0.9433,
+            "coverage_at_24_mean": 0.9742,
+            "coverage_at_32_mean": 0.986
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7802,
+            "coverage_at_16_mean": 0.9349,
+            "coverage_at_24_mean": 0.9697,
+            "coverage_at_32_mean": 0.9834
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 281332,
+          "draft_1": 213731,
+          "draft_2": 160450,
+          "draft_3": 121309,
+          "draft_4": 93394,
+          "draft_5": 72914,
+          "draft_6": 56671,
+          "draft_7": 43522,
+          "draft_8": 32888
+        }
+      },
+      "rejected": {
+        "ap_per_token": {
+          "bonus": null,
+          "draft_1": 0.901968646089148,
+          "draft_2": 0.9029499505974488,
+          "draft_3": 0.902893195144482,
+          "draft_4": 0.9008230242412968,
+          "draft_5": 0.8984731807477662,
+          "draft_6": 0.8959626329363471,
+          "draft_7": 0.8927547240372866,
+          "draft_8": 0.8766164341375055
+        },
+        "ap_mean_over_tokens": 0.89655522349141,
+        "coverage_per_token": {
+          "bonus": null,
+          "draft_1": {
+            "coverage_at_8_mean": 0.8105,
+            "coverage_at_16_mean": 0.9616,
+            "coverage_at_24_mean": 0.9863,
+            "coverage_at_32_mean": 0.9937
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8116,
+            "coverage_at_16_mean": 0.9615,
+            "coverage_at_24_mean": 0.9862,
+            "coverage_at_32_mean": 0.9936
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8116,
+            "coverage_at_16_mean": 0.9606,
+            "coverage_at_24_mean": 0.9855,
+            "coverage_at_32_mean": 0.9932
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8094,
+            "coverage_at_16_mean": 0.9586,
+            "coverage_at_24_mean": 0.9844,
+            "coverage_at_32_mean": 0.9925
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8069,
+            "coverage_at_16_mean": 0.9566,
+            "coverage_at_24_mean": 0.9832,
+            "coverage_at_32_mean": 0.9919
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.8042,
+            "coverage_at_16_mean": 0.955,
+            "coverage_at_24_mean": 0.9824,
+            "coverage_at_32_mean": 0.9914
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.8009,
+            "coverage_at_16_mean": 0.9531,
+            "coverage_at_24_mean": 0.9815,
+            "coverage_at_32_mean": 0.9909
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7849,
+            "coverage_at_16_mean": 0.9433,
+            "coverage_at_24_mean": 0.9764,
+            "coverage_at_32_mean": 0.9881
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 0,
+          "draft_1": 67601,
+          "draft_2": 120882,
+          "draft_3": 160023,
+          "draft_4": 187938,
+          "draft_5": 208418,
+          "draft_6": 224661,
+          "draft_7": 237810,
+          "draft_8": 248444
+        }
+      },
+      "combined": {
+        "ap_per_token": {
+          "bonus": 0.905367637292228,
+          "draft_1": 0.9025008723898859,
+          "draft_2": 0.9034834406710713,
+          "draft_3": 0.9023411547265255,
+          "draft_4": 0.8994868093927884,
+          "draft_5": 0.8972454063559951,
+          "draft_6": 0.8949350680322308,
+          "draft_7": 0.8918825318891759,
+          "draft_8": 0.8761813428017131
+        },
+        "ap_mean_over_tokens": 0.8970471403946237,
+        "coverage_per_token": {
+          "bonus": {
+            "coverage_at_8_mean": 0.8133,
+            "coverage_at_16_mean": 0.962,
+            "coverage_at_24_mean": 0.9858,
+            "coverage_at_32_mean": 0.9932
+          },
+          "draft_1": {
+            "coverage_at_8_mean": 0.8106,
+            "coverage_at_16_mean": 0.9591,
+            "coverage_at_24_mean": 0.9842,
+            "coverage_at_32_mean": 0.9922
+          },
+          "draft_2": {
+            "coverage_at_8_mean": 0.8117,
+            "coverage_at_16_mean": 0.9593,
+            "coverage_at_24_mean": 0.9843,
+            "coverage_at_32_mean": 0.9923
+          },
+          "draft_3": {
+            "coverage_at_8_mean": 0.8107,
+            "coverage_at_16_mean": 0.958,
+            "coverage_at_24_mean": 0.9835,
+            "coverage_at_32_mean": 0.9918
+          },
+          "draft_4": {
+            "coverage_at_8_mean": 0.8076,
+            "coverage_at_16_mean": 0.9559,
+            "coverage_at_24_mean": 0.9824,
+            "coverage_at_32_mean": 0.9912
+          },
+          "draft_5": {
+            "coverage_at_8_mean": 0.8054,
+            "coverage_at_16_mean": 0.9544,
+            "coverage_at_24_mean": 0.9815,
+            "coverage_at_32_mean": 0.9907
+          },
+          "draft_6": {
+            "coverage_at_8_mean": 0.803,
+            "coverage_at_16_mean": 0.9532,
+            "coverage_at_24_mean": 0.981,
+            "coverage_at_32_mean": 0.9905
+          },
+          "draft_7": {
+            "coverage_at_8_mean": 0.7998,
+            "coverage_at_16_mean": 0.9516,
+            "coverage_at_24_mean": 0.9803,
+            "coverage_at_32_mean": 0.9902
+          },
+          "draft_8": {
+            "coverage_at_8_mean": 0.7843,
+            "coverage_at_16_mean": 0.9423,
+            "coverage_at_24_mean": 0.9756,
+            "coverage_at_32_mean": 0.9875
+          }
+        },
+        "n_rows_per_token": {
+          "bonus": 281332,
+          "draft_1": 281332,
+          "draft_2": 281332,
+          "draft_3": 281332,
+          "draft_4": 281332,
+          "draft_5": 281332,
+          "draft_6": 281332,
+          "draft_7": 281332,
+          "draft_8": 281332
+        }
+      }
+    }
+  },
+  "headline": {
+    "test_set": "s9",
+    "accepted_ap_mean": 0.8869948122057894,
+    "accepted_ap_per_token": {
+      "bonus": 0.9024693311066744,
+      "draft_1": 0.8986898121010208,
+      "draft_2": 0.8992971711414843,
+      "draft_3": 0.8958141149787265,
+      "draft_4": 0.8884130200012439,
+      "draft_5": 0.8844330857624223,
+      "draft_6": 0.8806938254878142,
+      "draft_7": 0.8755964030265878,
+      "draft_8": 0.8575465462461296
+    },
+    "hit_at_8_per_token": {
+      "bonus": 0.81,
+      "draft_1": 0.8062,
+      "draft_2": 0.8066,
+      "draft_3": 0.8029,
+      "draft_4": 0.7951,
+      "draft_5": 0.791,
+      "draft_6": 0.7872,
+      "draft_7": 0.7818,
+      "draft_8": 0.7649
+    }
+  },
+  "data": {
+    "cache": "/home/obasit/gemma4_traces/horizon_cache_g4",
+    "sets": [
+      "s9-codegen",
+      "s9-sharegpt",
+      "s9-wildchat",
+      "s10-codegen",
+      "s10-sharegpt",
+      "s10-wildchat"
+    ],
+    "prior": "/home/obasit/gemma4_traces/token_prior_g4/prior.npz",
+    "split": "Qwen forecaster split by prompt (split_by_line.json)",
+    "train": 1328041,
+    "val": 278487,
+    "val_select": 60000,
+    "test_s9": 96751,
+    "test_s10": 184581,
+    "test_all": 281332
+  }
+}
