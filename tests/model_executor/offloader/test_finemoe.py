@@ -195,6 +195,24 @@ def test_prefetch_queue_priority_by_hand():
     np.testing.assert_array_equal(q.ordered(0), [8, 9])
 
 
+def test_prefetch_queue_top_equals_ordered_prefix():
+    """The live issue path's partial sort must pick exactly what the full
+    sort does, ties at the cut included (coarse p makes them common)."""
+    rng = np.random.default_rng(5)
+    for _ in range(300):
+        q = fm.PrefetchQueue(num_layers=L, num_experts=J)
+        for layer in rng.choice(L, size=rng.integers(1, L + 1), replace=False):
+            p = rng.integers(0, 4, size=J) / 4.0
+            q.add_row(int(layer), p, rng.random(J) < 0.5)
+        q.discard(rng.choice(L * J, size=10))
+        now = int(rng.integers(-1, L))
+        resident = rng.random(L * J) < 0.5 if rng.random() < 0.7 else None
+        for k in (0, 1, 2, 3, 8, 1000):
+            np.testing.assert_array_equal(
+                q.top(now, resident, k), q.ordered(now, resident)[:k]
+            )
+
+
 def test_store_save_load_roundtrip(tmp_path):
     rng = np.random.default_rng(5)
     s = _store(rng, 9)
@@ -460,6 +478,59 @@ def test_graphed_search_matches_eager():
     assert int(gs.ins_idx) == int(want_idx)
     assert torch.equal(gs.g.maps, eager.maps) and torch.equal(gs.g.maps_lm, eager.maps_lm)
     torch.testing.assert_close(gs.g.pnorm, eager.pnorm)
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="CUDA graphs")
+def test_runtime_step_matches_numpy_predictor(tmp_path, monkeypatch):
+    """The live per-layer path (side-stream replays, host pack, queue) yields
+    the numpy predictor's sets and leaves the caller's stream current."""
+    import torch
+
+    from vllm.model_executor.offloader import finemoe_runtime as fr
+
+    load = fm.ExpertMapStore.load
+    monkeypatch.setattr(
+        fm.ExpertMapStore, "load", staticmethod(lambda path: load(path, 40))
+    )
+    rng = np.random.default_rng(11)
+    s = _store(rng, 40)
+    s.save(str(tmp_path / "store.npz"))
+    table = torch.tensor(rng.normal(size=(50, H)), dtype=torch.float32, device="cuda")
+    rt = fr.FineMoERuntime(
+        str(tmp_path / "store.npz"), torch.device("cuda"), max_batch=3,
+        embed_fn=lambda ids: table[ids], top_k=2,
+    )
+    ref = fm.ExpertMapStore.load(str(tmp_path / "store.npz"))
+    main = torch.cuda.Stream()
+    n_pred = 0
+    # (rows of this forward, row index of each request): identity, then gather
+    for n_tok, rows_at, tok in ((2, [0, 1], [3, 7]), (3, [2], [9])):
+        rows = [fr.CaptureRow(f"r{i}", fr.KIND_DECODE, r, 5, t)
+                for i, (r, t) in enumerate(zip(rows_at, tok))]
+        cur = _maps(rng, n_tok)  # (n_tok, L, J)
+        emb = table[tok].double().cpu().numpy()
+        pred = fm.FineMoEPredictor(ref, top_k=2)
+        want = pred.begin(emb)
+        with torch.cuda.stream(main):
+            rt.begin_step(rows, has_prompt=False, new_prompt=False)
+            for m in range(L):
+                rt.consume(m)
+                logits = torch.tensor(np.log(cur[:, m]), device="cuda")
+                rt.capture_layer(m, logits)
+                assert torch.cuda.current_stream() == main
+                x = pred.observe(m, cur[rows_at, m])
+                if x is not None:
+                    want.append(x)
+            rt.end_step()
+        torch.cuda.synchronize()
+        n_pred += len(want)
+        assert rt.stats["predictions"] == n_pred
+        ref.insert_batch(emb, cur[rows_at])  # the runtime's end_step inserts
+        for w in want:
+            np.testing.assert_array_equal(rt.queue._pending[w.layer], w.mask)
+            np.testing.assert_allclose(
+                rt.queue._p[w.layer][w.mask], w.p[w.mask], rtol=1e-5, atol=1e-6
+            )
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="Triton")

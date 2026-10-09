@@ -250,10 +250,20 @@ class FineMoERuntime:
         torch.cuda.current_stream(device).wait_stream(self.stream)
         self._ev = [torch.cuda.Event() for _ in range(L + 1)]  # L = semantic
         self._main_ev = torch.cuda.Event()
+        self._main = torch.cuda.current_stream(device)
+        # per batch size b: views and bound replays, built once (host cost)
+        s = self.search
+        self._lin = [[s.logits_in[m, :b] for m in range(L)] for b in range(max_batch + 1)]
+        self._obs = [
+            [s.graph_observe(b, m).replay for m in range(L)] if b else []
+            for b in range(max_batch + 1)
+        ]
+        self._mask: np.ndarray = np.zeros(J, bool)
         self.queue = fm.PrefetchQueue(L, J)
         self.shield: set[tuple[str, int]] = set()
         self.policy = None  # FineMoEEviction, bound by the offloader
         self._rows_dev = torch.zeros(max_batch, dtype=torch.long, device=device)
+        self._rows_idx = [self._rows_dev[:b] for b in range(max_batch + 1)]
         self._rows: list[CaptureRow] = []
         self._rows_identity = False
         self._search_on = False
@@ -326,13 +336,13 @@ class FineMoERuntime:
     def _apply(self, t: int) -> None:
         row, J = self._hp[t], self.J
         p = row[:J]
-        mask = row[J : 2 * J] > 0.5
+        mask = np.greater(row[J : 2 * J], 0.5, out=self._mask)
         if self.policy is not None:
             self.policy.set_layer_p(t, p)
         self.queue.add_row(t, p, mask)
         st = self.stats
         st["predictions"] += 1
-        st["pred_set_size_sum"] += int(mask.sum())
+        st["pred_set_size_sum"] += np.count_nonzero(mask)
         st["score_sum"] += float(row[2 * J])
 
     def end_step(self) -> None:
@@ -371,22 +381,29 @@ class FineMoERuntime:
         self.stats["layer_calls"] += 1
 
     def _capture_layer(self, layer: int, router_logits: torch.Tensor, r: int) -> None:
-        dst = self.search.logits_in[layer, :r]
+        dst = self._lin[r][layer]
         if self._rows_identity and router_logits.shape[0] == r:
             dst.copy_(router_logits)  # decode-only step: rows are 0..r-1
         elif router_logits.dtype == dst.dtype:
-            torch.index_select(router_logits, 0, self._rows_dev[:r], out=dst)
+            torch.index_select(router_logits, 0, self._rows_idx[r], out=dst)
         else:
-            dst.copy_(router_logits.index_select(0, self._rows_dev[:r]))
+            dst.copy_(router_logits.index_select(0, self._rows_idx[r]))
         if not self._search_on:
             return
-        self._main_ev.record(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(self.stream):
-            self.stream.wait_event(self._main_ev)
-            self.search.observe(r, layer)  # also copies row layer + d to host_pack
+        if layer == 0:
+            self._main = torch.cuda.current_stream(self.device)
+        main, side = self._main, self.stream
+        main.record_event(self._main_ev)
+        # set_stream, not `with torch.cuda.stream()`: ~10 us less per layer
+        torch.cuda.set_stream(side)
+        try:
+            side.wait_event(self._main_ev)
+            self._obs[r][layer]()  # also copies row layer + d to host_pack
             if layer + self.d < self.L:
-                self._ev[layer].record(self.stream)
+                side.record_event(self._ev[layer])
                 self._pending = layer
+        finally:
+            torch.cuda.set_stream(main)
 
     def consume(self, layer: int) -> None:
         """At `layer`'s entry: apply the prediction made after `layer - 1`."""

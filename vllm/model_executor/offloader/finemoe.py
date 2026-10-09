@@ -374,3 +374,21 @@ class PrefetchQueue:
         layers = keys // self.num_experts
         pri = self._p.reshape(-1)[keys] / (layers - now)
         return keys[np.lexsort((keys, -pri))]
+
+    def top(self, now: int, resident: np.ndarray | None, k: int) -> np.ndarray:
+        """`ordered(now, resident)[:k]` without sorting the whole queue: only
+        the keys at or above the k-th highest priority are sorted."""
+        if k <= 0:
+            return np.zeros(0, np.int64)
+        lo = max(now + 1, 0) * self.num_experts
+        flat = self._pending.reshape(-1)[lo:]
+        if resident is not None:
+            flat = flat & ~resident[lo:]
+        keys = np.flatnonzero(flat) + lo
+        if keys.size == 0:
+            return keys
+        pri = self._p.reshape(-1)[keys] / (keys // self.num_experts - now)
+        if keys.size > k:
+            sel = pri >= -np.partition(-pri, k - 1)[k - 1]
+            keys, pri = keys[sel], pri[sel]
+        return keys[np.lexsort((keys, -pri))][:k]

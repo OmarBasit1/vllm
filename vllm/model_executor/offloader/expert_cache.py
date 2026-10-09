@@ -2407,6 +2407,7 @@ class _GlobalExpertCache:
         spare_until: "dict[Key, int] | None" = None,
         done_event: "torch.cuda.Event | None" = None,
         fork_event: "torch.cuda.Event | None" = None,
+        foreach: bool | None = None,
     ) -> "torch.cuda.Event | None":
         """Make ``keys`` resident, evicting as needed, and return a completion
         event (None on CPU / when nothing to load).
@@ -2429,7 +2430,8 @@ class _GlobalExpertCache:
         ``_eviction_for``). ``source`` ("demand"|"prefetch"|"warm") and
         ``btype`` are stats-only labels (Phase 8): they feed
         ``btype_cache_stats``/``slot_source`` and never affect what gets
-        loaded or evicted.
+        loaded or evicted. ``foreach`` overrides the copy launch mode
+        (`_copy_into`) for this call only.
         """
         to_load = [k for k in keys if k not in self.key_to_slot]
         if not to_load:
@@ -2566,7 +2568,7 @@ class _GlobalExpertCache:
                     t0 = torch.cuda.Event(enable_timing=True)
                     t0.record(self._copy_stream)
                 with torch.cuda.stream(self._copy_stream):
-                    self._copy_into(to_load, free, source, btype, cstats)
+                    self._copy_into(to_load, free, source, btype, cstats, foreach)
                 if sample:
                     t1 = torch.cuda.Event(enable_timing=True)
                     t1.record(self._copy_stream)
@@ -2586,7 +2588,7 @@ class _GlobalExpertCache:
             if _NVTX:
                 _nvtx_push("ec: copy_submit")
             with torch.cuda.stream(self._copy_stream):
-                self._copy_into(to_load, free, source, btype, cstats)
+                self._copy_into(to_load, free, source, btype, cstats, foreach)
             if _NVTX:
                 _nvtx_pop()
             self._notify_admit(stateful, to_load, cur_layer_idx)
@@ -3409,6 +3411,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._finemoe = None
         self._fm_t_begin: float | None = None
         self._fm_w0: float | None = None  # EMA ms, step start -> layer 0 entry
+        self._fm_resident: np.ndarray | None = None  # scratch, flat key ids
         # agents_horizon_opt_MTP Phase 6 knobs, resolved in `post_init`.
         self._lean = False
         self._route_bufs: dict[torch.dtype, torch.Tensor] | None = None
@@ -4367,10 +4370,10 @@ class ExpertCacheOffloader(BaseOffloader):
         cache.bump(layer, needed)
         if fmr is not None and fmr.shield:
             # C3: a prefetched key is shielded until its layer has run
-            fmr.stats["prefetch_used"] += sum((layer, g) in fmr.shield for g in hits)
-            fmr.shield.difference_update(
-                (layer, g) for g in range(cache.global_num_experts)
-            )
+            done = [k for k in fmr.shield if k[0] == layer]
+            if done:
+                fmr.stats["prefetch_used"] += sum(k[1] in resident for k in done)
+                fmr.shield.difference_update(done)
         self.hot_hits += len(hits)
         self.cold_streamed += len(misses)
         self.bucket_stats[bucket]["hits"] += len(hits)
@@ -5173,17 +5176,21 @@ class ExpertCacheOffloader(BaseOffloader):
         if budget <= 0:
             return
         E = cache.global_num_experts
-        resident = np.zeros(len(self._layer_order) * E, dtype=bool)
+        resident = self._fm_resident
+        if resident is None:
+            resident = self._fm_resident = np.zeros(len(self._layer_order) * E, bool)
+        resident[:] = False
         resident[cache._slot_key_id[cache._occ_mask]] = True
-        kid = fmr.queue.ordered(cur_idx, resident)[:budget]
+        kid = fmr.queue.top(cur_idx, resident, budget)
         if not len(kid):
             return
         order = self._layer_order
         keys = [(order[k // E], k % E) for k in kid.tolist()]
         ev = self._fcp_next_done_event()
+        # one `_foreach_copy_` launch, as V4p's `fc_prefetch_load`
         got = cache.load(
             keys, fmr.shield, max(cur_idx, 0), "decode", source="prefetch",
-            done_event=ev, fork_event=fork,
+            done_event=ev, fork_event=fork, foreach=True,
         )
         k2s = cache.key_to_slot
         loaded = [k for k in keys if k in k2s]

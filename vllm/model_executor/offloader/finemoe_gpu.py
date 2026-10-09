@@ -337,6 +337,10 @@ class GraphedSearch:
     def observe(self, b: int, m: int) -> None:
         self._obs[(b, m)].replay()
 
+    def graph_observe(self, b: int, m: int) -> torch.cuda.CUDAGraph:
+        self.capture(b)
+        return self._obs[(b, m)]
+
     def insert(self) -> None:
         assert self._ins is not None, "capture() first"
         self._ins.replay()
