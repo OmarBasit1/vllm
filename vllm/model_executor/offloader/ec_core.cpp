@@ -1,0 +1,942 @@
+// agents_horizon_opt_MTP 7H N1: native decode layer-step path of
+// `_GlobalExpertCache` / `ExpertCacheOffloader` (expert_cache.py), lean mode.
+//
+// Same decisions as the Python path, up to ties between equal eviction
+// scores (Python breaks those by numpy's introselect order, here by lower
+// slot), and the Python residency containers (`key_to_slot`, `slot_to_key`,
+// the slot sets and numpy mirrors, `last_used`, `fc_prefetch_unused`) are
+// written through, so the Python paths (prefill, stats, tests) see the same
+// state. Copies go out as one cudaMemcpyBatchAsync per batch.
+//
+// Horizon-OPT's next-use tables (q1/q2) live here when the native core is on;
+// `HorizonOPTEviction` exposes them as numpy views. The installed forecast is
+// also kept as entries sorted by (tick, key id), so a layer-step's prefetch
+// candidates are a walk from the first tick after now instead of a scan of
+// every key: an entry is a candidate iff it is its key's live q1 tick and
+// the key is not resident, which is exactly `fc_prefetch_candidates`.
+//
+// MoE-Infinity MI-L (agents/paper_mlsys/moe-infinty PLAN Phase 9, `enable_mil`):
+// demand and prefetch victims by `MoEInfinityPEAMEviction` (Algorithm 1 over
+// the summed pEAM with layer proximity at the current layer, ties to the
+// least recently used, then the lower slot), the same double operations in
+// the same order as `_scores`; prefetch = `_mil_prefetch_issue`'s candidates
+// through `load`'s free-slot order and victim rule, one batched copy.
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace py = pybind11;
+
+namespace {
+
+constexpr double kOff = 4.0e15;  // HorizonOPTEviction._OFF
+constexpr int kMaxDepths = 16;   // _FC_MAX_DEPTHS
+constexpr size_t kVqLen = 128;   // ExpertCacheOffloader._FCP_VQ_LEN
+const double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+void ck(cudaError_t e, const char* what) {
+  if (e != cudaSuccess) {
+    throw std::runtime_error(std::string("ec_core ") + what + ": " +
+                             cudaGetErrorString(e));
+  }
+}
+
+int64_t floordiv(int64_t a, int64_t b) {
+  int64_t q = a / b;
+  if ((a % b != 0) && ((a < 0) != (b < 0))) --q;
+  return q;
+}
+
+template <class T>
+T* data_of(py::array& a, const char* name) {
+  if (!(a.flags() & py::array::c_style) || a.itemsize() != sizeof(T)) {
+    throw std::invalid_argument(std::string("ec_core: bad array ") + name);
+  }
+  return static_cast<T*>(a.mutable_data());
+}
+
+cudaStream_t as_stream(uint64_t h) { return reinterpret_cast<cudaStream_t>(h); }
+cudaEvent_t as_event(uint64_t h) { return reinterpret_cast<cudaEvent_t>(h); }
+
+struct VqEntry {
+  int32_t slot;
+  int64_t kid;
+  double lu;  // last_used when queued (unpredicted), -1 for predicted
+  double q;   // q1 when queued (predicted), NaN for unpredicted
+};
+
+struct Pending {
+  uint64_t ev;
+  int64_t seq;
+};
+
+class Core {
+ public:
+  Core(py::object cache, int L, int E, int P, py::list key_objs)
+      : L_(L), E_(E), P_(P), K_(int64_t(L) * E) {
+    cache_ = cache;
+    k2s_ = cache.attr("key_to_slot");
+    s2k_ = cache.attr("slot_to_key");
+    free_set_ = cache.attr("_free_slots_set");
+    occ_set_ = cache.attr("_occupied_slots");
+    last_used_ = cache.attr("last_used").attr("_d");
+    freq_ = cache.attr("freq").attr("_d");
+    occ_a_ = cache.attr("_occ_mask");
+    pin_a_ = cache.attr("_pinned_mask");
+    skid_a_ = cache.attr("_slot_key_id");
+    slu_a_ = cache.attr("_slot_last_used");
+    slayer_a_ = cache.attr("_slot_layer_idx");
+    sload_a_ = cache.attr("_slot_load_tick");
+    sfreq_a_ = cache.attr("_slot_freq");
+    occ_ = data_of<bool>(occ_a_, "_occ_mask");
+    pin_ = data_of<bool>(pin_a_, "_pinned_mask");
+    skid_ = data_of<int64_t>(skid_a_, "_slot_key_id");
+    slu_ = data_of<double>(slu_a_, "_slot_last_used");
+    slayer_ = data_of<int64_t>(slayer_a_, "_slot_layer_idx");
+    sload_ = data_of<double>(sload_a_, "_slot_load_tick");
+    sfreq_ = data_of<double>(sfreq_a_, "_slot_freq");
+    if (py::len(key_objs) != size_t(K_)) throw std::invalid_argument("key_objs");
+    key_obj_.reserve(K_);
+    for (auto o : key_objs) key_obj_.push_back(py::reinterpret_borrow<py::object>(o));
+    slot_obj_.reserve(P);
+    for (int s = 0; s < P; ++s) slot_obj_.push_back(py::int_(s));
+    key_slot_.assign(K_, -1);
+    pin_gen_.assign(K_, 0);
+    pend_seq_.assign(K_, -1);
+    q1_ = py::array_t<double>(K_);
+    q2_ = py::array_t<double>(K_);
+    q1p_ = static_cast<double*>(q1_.mutable_data());
+    q2p_ = static_cast<double*>(q2_.mutable_data());
+    std::fill(q1p_, q1p_ + K_, kNaN);
+    std::fill(q2p_, q2p_ + K_, kNaN);
+    resync();
+  }
+
+  // -- setup ----------------------------------------------------------------
+  void bind_copies(py::list dst_base, py::list dst_stride, py::list src_base,
+                   py::list src_stride, py::list nbytes, uint64_t copy_stream) {
+    np_ = int(py::len(dst_base));
+    dst_base_.clear();
+    dst_stride_.clear();
+    src_stride_.clear();
+    nbytes_.clear();
+    for (int p = 0; p < np_; ++p) {
+      dst_base_.push_back(dst_base[p].cast<uint64_t>());
+      dst_stride_.push_back(dst_stride[p].cast<uint64_t>());
+      src_stride_.push_back(src_stride[p].cast<uint64_t>());
+      nbytes_.push_back(nbytes[p].cast<size_t>());
+    }
+    src_base_.assign(size_t(L_) * np_, 0);
+    for (int l = 0; l < L_; ++l) {
+      py::list row = src_base[l];
+      for (int p = 0; p < np_; ++p) src_base_[size_t(l) * np_ + p] = row[p].cast<uint64_t>();
+    }
+    copy_stream_ = copy_stream;
+    attr_ = cudaMemcpyAttributes{};
+    attr_.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attr_.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+  }
+
+  void bind_map(py::list dev_ptrs, py::list stage_host, py::list stage_events) {
+    map_dev_.clear();
+    for (auto o : dev_ptrs) map_dev_.push_back(o.cast<uint64_t>());
+    stage_host_.clear();
+    stage_ev_.clear();
+    for (auto o : stage_host) stage_host_.push_back(o.cast<uint64_t>());
+    for (auto o : stage_events) stage_ev_.push_back(o.cast<uint64_t>());
+    stage_i_ = 0;
+  }
+
+  // key_slot from the slot mirrors (after any Python-path residency change)
+  void resync() {
+    std::fill(key_slot_.begin(), key_slot_.end(), -1);
+    n_occ_ = 0;
+    for (int s = 0; s < P_; ++s) {
+      if (occ_[s]) {
+        key_slot_[skid_[s]] = s;
+        ++n_occ_;
+      }
+    }
+  }
+
+  // -- horizon-OPT tables ---------------------------------------------------
+  void set_forecast(py::array mask, int64_t t0, int64_t now_tick) {
+    if (mask.size() != K_) throw std::invalid_argument("forecast mask size");
+    mask_.resize(K_);
+    auto m = py::array_t<uint16_t, py::array::c_style | py::array::forcecast>::ensure(mask);
+    std::copy(m.data(), m.data() + K_, mask_.begin());
+    t0_ = t0;
+    has_block_ = true;
+    recompute(now_tick + 1);
+    // entries by (tick, key id): bucket b = d * L + l has tick t0 + 1 + b
+    const int nb = kMaxDepths * L_;
+    bstart_.assign(nb + 1, 0);
+    for (int64_t k = 0; k < K_; ++k) {
+      uint32_t x = mask_[k];
+      const int l = int(k / E_);
+      while (x) {
+        ++bstart_[__builtin_ctz(x) * L_ + l + 1];
+        x &= x - 1;
+      }
+    }
+    for (int b = 0; b < nb; ++b) bstart_[b + 1] += bstart_[b];
+    ent_.assign(bstart_[nb], 0);
+    std::vector<int32_t> pos(bstart_.begin(), bstart_.end() - 1);
+    for (int64_t k = 0; k < K_; ++k) {
+      uint32_t x = mask_[k];
+      const int l = int(k / E_);
+      while (x) {
+        ent_[pos[__builtin_ctz(x) * L_ + l]++] = int32_t(k);
+        x &= x - 1;
+      }
+    }
+  }
+
+  void clear_forecast() {
+    has_block_ = false;
+    std::fill(q1p_, q1p_ + K_, kNaN);
+    std::fill(q2p_, q2p_ + K_, kNaN);
+  }
+
+  // HorizonOPTEviction._recompute
+  void recompute(int64_t threshold) {
+    for (int l = 0; l < L_; ++l) {
+      const int64_t base = t0_ + 1 + l;
+      int64_t dmin = -floordiv(base - threshold, L_);
+      dmin = std::min<int64_t>(std::max<int64_t>(dmin, 0), kMaxDepths);
+      const uint32_t keep = dmin >= kMaxDepths ? 0u : (0xFFFFu & ~((1u << dmin) - 1u));
+      const double off = kOff - double(base);
+      const int64_t o = int64_t(l) * E_;
+      for (int e = 0; e < E_; ++e) {
+        const uint32_t m1 = mask_[o + e] & keep;
+        const uint32_t m2 = m1 & (m1 - 1);
+        q1p_[o + e] = m1 ? off - double(__builtin_ctz(m1)) * L_ : kNaN;
+        q2p_[o + e] = m2 ? off - double(__builtin_ctz(m2)) * L_ : kNaN;
+      }
+    }
+    recomputed_at_ = threshold;
+  }
+
+  // HorizonOPTEviction.on_step
+  void on_step(int layer, int64_t tick) {
+    const int prev = prev_layer_;
+    prev_layer_ = layer;
+    if (!has_block_) return;
+    if ((layer == 0 && tick != recomputed_at_) || tick - recomputed_at_ >= L_) {
+      recompute(tick);
+    } else if (prev >= 0 && tick > recomputed_at_) {
+      const double done = kOff - double(tick - 1);
+      double* q1 = q1p_ + int64_t(prev) * E_;
+      const double* q2 = q2p_ + int64_t(prev) * E_;
+      for (int e = 0; e < E_; ++e) {
+        if (q1[e] == done) q1[e] = q2[e];
+      }
+    }
+  }
+
+  // -- decode layer-step ----------------------------------------------------
+  // Pending-prefetch wait, hit/miss split, bump (tick already advanced by the
+  // caller), pin. `route` is the pinned routing readback (int32 or int64).
+  // Returns (needed, hits, misses, prefetched-unused hits, late wait).
+  py::tuple begin_layer(int layer, uint64_t route_ptr, int64_t n_route, int itemsize,
+                        int64_t tick, uint64_t cur_stream, bool count_used,
+                        bool step_policy) {
+    needed_.clear();
+    if (itemsize == 4) {
+      const int32_t* r = reinterpret_cast<const int32_t*>(route_ptr);
+      needed_.assign(r, r + n_route);
+    } else {
+      const int64_t* r = reinterpret_cast<const int64_t*>(route_ptr);
+      needed_.assign(r, r + n_route);
+    }
+    std::sort(needed_.begin(), needed_.end());
+    needed_.erase(std::unique(needed_.begin(), needed_.end()), needed_.end());
+    const int64_t kbase = int64_t(layer) * E_;
+    last_tick_ = tick;
+    const int late = wait_pending_needed(kbase, cur_stream);
+
+    ++gen_;
+    misses_.clear();
+    int hits = 0, used = 0;
+    const bool any_unused = count_used && PySet_GET_SIZE(fc_unused().ptr()) > 0;
+    for (int64_t g : needed_) {
+      const int64_t kid = kbase + g;
+      pin_gen_[kid] = gen_;
+      const int32_t s = key_slot_[kid];
+      if (s >= 0) {
+        ++hits;
+        if (any_unused) {
+          int r = PySet_Discard(fc_unused_.ptr(), key_obj_[kid].ptr());
+          if (r < 0) throw py::error_already_set();
+          used += r;
+        }
+      } else {
+        misses_.push_back(g);
+      }
+    }
+    if (step_policy) on_step(layer, tick);
+    py::int_ t(tick);
+    for (int64_t g : needed_) {
+      const int64_t kid = kbase + g;
+      if (PyDict_SetItem(last_used_.ptr(), key_obj_[kid].ptr(), t.ptr()) < 0)
+        throw py::error_already_set();
+      const int32_t s = key_slot_[kid];
+      if (s >= 0) {
+        slu_[s] = double(tick);
+        pin_[s] = true;
+        pinned_.push_back(s);
+      }
+    }
+    return py::make_tuple(needed_.size(), hits, misses_.size(), used, late);
+  }
+
+  // Demand load of this layer-step's misses (`_GlobalExpertCache.load`, lean):
+  // victims = the `n - free` lowest-scored unpinned residents (LRU:
+  // last_used; horizon-OPT: fmax(q1, last_used)). Returns (free slots before
+  // the load, victims, prefetched-unused victims); 0 misses: (-1, 0, 0), no
+  // events recorded.
+  py::tuple load_misses(int layer, int64_t tick, uint64_t cur_stream, uint64_t fork_ev,
+                        uint64_t done_ev, uint64_t t0_ev, uint64_t t1_ev, bool hopt) {
+    const size_t n = misses_.size();
+    if (n == 0) return py::make_tuple(-1, 0, 0);
+    const int free_total = P_ - n_occ_;
+    slots_.clear();
+    free_slots(n, slots_);
+    const int n_free = int(slots_.size());
+    int n_vict = 0, wasted = 0;
+    if (slots_.size() < n) {
+      const size_t need = n - slots_.size();
+      if (mil_) {
+        mil_victims(need, layer, vict_);
+        for (int32_t v : vict_) {
+          wasted += evict(v);
+          slots_.push_back(v);
+          ++n_vict;
+        }
+      } else {
+      cand_.clear();
+      const bool q = hopt && has_block_;
+      for (int s = 0; s < P_; ++s) {
+        if (!occ_[s] || pin_[s]) continue;
+        double sc = slu_[s];
+        if (q) sc = std::fmax(q1p_[skid_[s]], sc);
+        cand_.emplace_back(sc, s);
+      }
+      if (cand_.size() < need) throw std::runtime_error("ec_core: pool exhausted");
+      if (cand_.size() > need) {
+        std::nth_element(cand_.begin(), cand_.begin() + need, cand_.end());
+        cand_.resize(need);
+      }
+      std::sort(cand_.begin(), cand_.end());
+      for (auto& c : cand_) {
+        wasted += evict(c.second);
+        slots_.push_back(c.second);
+        ++n_vict;
+      }
+      }
+    }
+    ck(cudaEventRecord(as_event(fork_ev), as_stream(cur_stream)), "record fork");
+    ck(cudaStreamWaitEvent(as_stream(copy_stream_), as_event(fork_ev), 0), "wait fork");
+    if (t0_ev) ck(cudaEventRecord(as_event(t0_ev), as_stream(copy_stream_)), "record t0");
+    const int64_t kbase = int64_t(layer) * E_;
+    for (size_t i = 0; i < n; ++i)
+      admit(kbase + misses_[i], slots_[i], layer, tick, int(i) < n_free);
+    submit(kbase, misses_.data(), n);
+    if (t1_ev) ck(cudaEventRecord(as_event(t1_ev), as_stream(copy_stream_)), "record t1");
+    ck(cudaEventRecord(as_event(done_ev), as_stream(copy_stream_)), "record done");
+    return py::make_tuple(free_total, n_vict, wasted);
+  }
+
+  // 7G forecast prefetch (`_fc_prefetch_issue` + `fc_prefetch_load`, lean):
+  // up to `budget` candidates nearest first (ticks <= max_tick unless < 0),
+  // each into a free slot or `_fcp_next_victim`'s slot for its floor, until
+  // one has none. Returns (candidates, loaded, prefetched-unused victims,
+  // sum of candidate ticks ahead of now, unpredicted victims, predicted
+  // victims, stops, victim-queue builds).
+  py::tuple fc_prefetch(int cur_layer, int64_t now, int64_t budget, int64_t max_tick,
+                        uint64_t cur_stream, uint64_t fork_ev, uint64_t done_ev) {
+    cands_.clear();
+    cand_ticks_.clear();
+    if (has_block_ && budget > 0) {
+      const int nb = kMaxDepths * L_;
+      int64_t b = std::max<int64_t>(now - t0_, 0);  // first bucket with tick > now
+      for (; b < nb && int64_t(cands_.size()) < budget; ++b) {
+        const int64_t t = t0_ + 1 + b;
+        if (max_tick >= 0 && t > max_tick) break;
+        const double qt = kOff - double(t);
+        for (int32_t i = bstart_[b]; i < bstart_[b + 1]; ++i) {
+          const int32_t kid = ent_[i];
+          if (q1p_[kid] != qt || key_slot_[kid] >= 0) continue;
+          cands_.push_back(kid);
+          cand_ticks_.push_back(t);
+          if (int64_t(cands_.size()) >= budget) break;
+        }
+      }
+    }
+    const size_t nc = cands_.size();
+    int64_t ahead = 0;
+    for (int64_t t : cand_ticks_) ahead += t - now;
+    stop_ = evict_unpred_ = evict_pred_ = vq_builds_ = 0;
+    if (nc == 0) return py::make_tuple(0, 0, 0, 0, 0, 0, 0, 0);
+    const int64_t base = now - cur_layer;
+    if (vq_i_ >= vq_.size() || now - vq_tick_ >= L_) build_victims(now);
+    slots_.clear();
+    free_slots(nc, slots_, /*highest_first=*/true);
+    const size_t n_free = slots_.size();
+    int wasted = 0;
+    for (size_t i = slots_.size(); i < nc; ++i) {
+      const int64_t floor = base + (floordiv(cand_ticks_[i] - base, L_) + 1) * L_;
+      const int32_t v = next_victim(floor, now);
+      if (v < 0) break;
+      wasted += evict(v);
+      slots_.push_back(v);
+    }
+    const size_t n = slots_.size();
+    if (n == 0)
+      return py::make_tuple(nc, 0, 0, ahead, evict_unpred_, evict_pred_, stop_, vq_builds_);
+    ck(cudaEventRecord(as_event(fork_ev), as_stream(cur_stream)), "record fc fork");
+    ck(cudaStreamWaitEvent(as_stream(copy_stream_), as_event(fork_ev), 0), "wait fc fork");
+    const int64_t tick = now;
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t kid = cands_[i];
+      admit(kid, slots_[i], int(kid / E_), tick, i < n_free);
+      if (PySet_Add(fc_unused().ptr(), key_obj_[kid].ptr()) < 0) throw py::error_already_set();
+    }
+    submit_kids(cands_.data(), n);
+    ck(cudaEventRecord(as_event(done_ev), as_stream(copy_stream_)), "record fc done");
+    const int64_t seq = next_seq_++;
+    pending_.push_back({done_ev, seq});
+    for (size_t i = 0; i < n; ++i) pend_seq_[cands_[i]] = seq;
+    return py::make_tuple(nc, n, wasted, ahead, evict_unpred_, evict_pred_, stop_,
+                          vq_builds_);
+  }
+
+  // Wait for this layer-step's miss copies (if any), then `publish` with the
+  // static map: fill a pinned staging map, one async upload.
+  void publish(int layer, uint64_t cur_stream, uint64_t miss_ev) {
+    cudaStream_t cs = as_stream(cur_stream);
+    if (miss_ev) ck(cudaStreamWaitEvent(cs, as_event(miss_ev), 0), "wait miss");
+    const size_t i = stage_i_;
+    stage_i_ = (stage_i_ + 1) % stage_host_.size();
+    ck(cudaEventSynchronize(as_event(stage_ev_[i])), "stage sync");
+    int32_t* host = reinterpret_cast<int32_t*>(stage_host_[i]);
+    std::fill(host, host + E_, -1);
+    const int64_t kbase = int64_t(layer) * E_;
+    for (int64_t g : needed_) host[g] = key_slot_[kbase + g];
+    ck(cudaMemcpyAsync(reinterpret_cast<void*>(map_dev_[layer]), host, sizeof(int32_t) * E_,
+                       cudaMemcpyHostToDevice, cs),
+       "map upload");
+    ck(cudaEventRecord(as_event(stage_ev_[i]), cs), "stage record");
+  }
+
+  void end_layer() {
+    for (int32_t s : pinned_) pin_[s] = false;
+    pinned_.clear();
+    ++gen_;  // nothing pinned between layer-steps
+  }
+
+  // Python-path layer-step: wait for pending prefetch batches holding any of
+  // `kids`; returns 1 if the newest such batch was still in flight.
+  int wait_pending(py::array_t<int64_t, py::array::c_style | py::array::forcecast> kids,
+                   uint64_t cur_stream) {
+    drop_done();
+    if (pending_.empty()) return 0;
+    int64_t best = -1;
+    auto k = kids.unchecked<1>();
+    for (py::ssize_t i = 0; i < k.shape(0); ++i) best = std::max(best, pend_seq_[k(i)]);
+    return wait_through(best, cur_stream);
+  }
+
+  // -- MoE-Infinity MI-L -------------------------------------------------------
+  // Victims by MI-L's keep-score from now on; `prox` = the policy's `_prox`
+  // ([L, L], row = current layer), `eps` = Algorithm 1's epsilon.
+  void enable_mil(py::array prox, double eps) {
+    mil_px_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(prox);
+    if (!mil_px_ || mil_px_.size() != int64_t(L_) * L_) throw std::invalid_argument("prox");
+    mil_px_p_ = mil_px_.data();
+    mil_eps_ = eps;
+    mil_ = true;
+  }
+
+  // `on_forecast_probs`: the summed pEAM (L * E) and its row sums (L).
+  void set_mil_table(py::array table, py::array row_sum) {
+    mil_t_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(table);
+    mil_rs_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(row_sum);
+    if (!mil_t_ || mil_t_.size() != K_ || !mil_rs_ || mil_rs_.size() != L_)
+      throw std::invalid_argument("mil table");
+    mil_t_p_ = mil_t_.data();
+    mil_rs_p_ = mil_rs_.data();
+    has_mil_table_ = true;
+  }
+
+  void clear_mil_table() {
+    has_mil_table_ = false;
+    mil_t_ = py::array_t<double>();
+    mil_rs_ = py::array_t<double>();
+  }
+
+  // MI-L prefetch (`_mil_prefetch_issue` -> `load`, lean): layer `nxt`'s
+  // candidate expert ids `gids` in order, resident ones skipped, the first
+  // `budget`; free slots lowest first, then `mil_victims` at `cur_layer`.
+  // Returns (non-resident candidates, loaded, free slots before the load,
+  // victims, prefetched-unused victims).
+  py::tuple mil_prefetch(int cur_layer, int nxt,
+                         py::array_t<int64_t, py::array::c_style | py::array::forcecast> gids,
+                         int64_t budget, uint64_t cur_stream, uint64_t fork_ev,
+                         uint64_t done_ev) {
+    mil_candidates(nxt, gids, budget, cands_);
+    const int64_t nc = mil_nc_;
+    const size_t n = cands_.size();
+    if (n == 0) return py::make_tuple(nc, 0, 0, 0, 0);
+    const int free_total = P_ - n_occ_;
+    slots_.clear();
+    free_slots(n, slots_);
+    int wasted = 0, n_vict = 0;
+    if (slots_.size() < n) {
+      mil_victims(n - slots_.size(), cur_layer, vict_);
+      for (int32_t v : vict_) {
+        wasted += evict(v);
+        slots_.push_back(v);
+        ++n_vict;
+      }
+    }
+    ck(cudaEventRecord(as_event(fork_ev), as_stream(cur_stream)), "record mil fork");
+    ck(cudaStreamWaitEvent(as_stream(copy_stream_), as_event(fork_ev), 0), "wait mil fork");
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t kid = cands_[i];
+      admit(kid, slots_[i], nxt, last_tick_, int(i) < free_total);
+      if (PySet_Add(fc_unused().ptr(), key_obj_[kid].ptr()) < 0) throw py::error_already_set();
+    }
+    submit_kids(cands_.data(), n);
+    ck(cudaEventRecord(as_event(done_ev), as_stream(copy_stream_)), "record mil done");
+    const int64_t seq = next_seq_++;
+    pending_.push_back({done_ev, seq});
+    for (size_t i = 0; i < n; ++i) pend_seq_[cands_[i]] = seq;
+    return py::make_tuple(nc, int64_t(n), free_total, n_vict, wasted);
+  }
+
+  // Check mode / tests (no side effects): MI-L scores of `kids` at
+  // `cur_layer`, the victims a load needing `need` slots would take, the
+  // keys `mil_prefetch` would load.
+  py::array_t<double> mil_scores(
+      py::array_t<int64_t, py::array::c_style | py::array::forcecast> kids, int cur_layer) {
+    auto k = kids.unchecked<1>();
+    py::array_t<double> out(k.shape(0));
+    double* o = out.mutable_data();
+    for (py::ssize_t i = 0; i < k.shape(0); ++i) o[i] = mil_score(k(i), cur_layer);
+    return out;
+  }
+
+  py::array_t<int32_t> mil_peek_victims(int64_t need, int cur_layer) {
+    std::vector<int32_t> v;
+    mil_victims(need, cur_layer, v);
+    py::array_t<int32_t> out(v.size());
+    std::copy(v.begin(), v.end(), out.mutable_data());
+    return out;
+  }
+
+  py::array_t<int64_t> mil_peek_prefetch(
+      int nxt, py::array_t<int64_t, py::array::c_style | py::array::forcecast> gids,
+      int64_t budget) {
+    std::vector<int64_t> c;
+    mil_candidates(nxt, gids, budget, c);
+    py::array_t<int64_t> out(c.size());
+    std::copy(c.begin(), c.end(), out.mutable_data());
+    return out;
+  }
+
+  // -- views / introspection --------------------------------------------------
+  py::array q1() { return q1_; }
+  py::array q2() { return q2_; }
+  bool has_block() const { return has_block_; }
+  int64_t recomputed_at() const { return recomputed_at_; }
+  int prev_layer() const { return prev_layer_; }
+  size_t n_pending() const { return pending_.size(); }
+  py::array_t<int32_t> key_slot() {
+    return py::array_t<int32_t>(K_, key_slot_.data());
+  }
+  // Candidate list the next `fc_prefetch` would use (no side effects).
+  py::tuple peek_candidates(int64_t now, int64_t budget, int64_t max_tick) {
+    std::vector<int64_t> k, t;
+    if (has_block_) {
+      const int nb = kMaxDepths * L_;
+      for (int64_t b = std::max<int64_t>(now - t0_, 0);
+           b < nb && int64_t(k.size()) < budget; ++b) {
+        const int64_t tt = t0_ + 1 + b;
+        if (max_tick >= 0 && tt > max_tick) break;
+        for (int32_t i = bstart_[b]; i < bstart_[b + 1] && int64_t(k.size()) < budget; ++i) {
+          const int32_t kid = ent_[i];
+          if (q1p_[kid] != kOff - double(tt) || key_slot_[kid] >= 0) continue;
+          k.push_back(kid);
+          t.push_back(tt);
+        }
+      }
+    }
+    py::array_t<int64_t> ka(k.size()), ta(t.size());
+    std::copy(k.begin(), k.end(), ka.mutable_data());
+    std::copy(t.begin(), t.end(), ta.mutable_data());
+    return py::make_tuple(ka, ta);
+  }
+
+ private:
+  // `MoEInfinityPEAMEviction._scores` for one key: same operations, same order.
+  double mil_score(int64_t kid, int cur_layer) const {
+    if (!has_mil_table_) return 0.0;
+    const int c = std::min(std::max(cur_layer, 0), L_ - 1);
+    const int l = int(kid / E_);
+    const double f = mil_px_p_[int64_t(c) * L_ + l];
+    const double s = f * mil_rs_p_[l];
+    if (!(s > 0)) return 0.0;
+    const double num = (f * mil_t_p_[kid] + mil_eps_) * (1.0 - double(l) / double(L_));
+    return num / s;
+  }
+
+  // The `need` unpinned residents with the lowest (score, last_used, slot),
+  // in that order (`_smallest_lex`; exact double ties to the lower slot).
+  void mil_victims(int64_t need, int cur_layer, std::vector<int32_t>& out) {
+    out.clear();
+    if (need <= 0) return;
+    mcand_.clear();
+    for (int s = 0; s < P_; ++s) {
+      if (!occ_[s] || pin_[s]) continue;
+      mcand_.emplace_back(mil_score(skid_[s], cur_layer), slu_[s], s);
+    }
+    if (int64_t(mcand_.size()) < need) throw std::runtime_error("ec_core: pool exhausted");
+    if (int64_t(mcand_.size()) > need) {
+      std::nth_element(mcand_.begin(), mcand_.begin() + need, mcand_.end());
+      mcand_.resize(need);
+    }
+    std::sort(mcand_.begin(), mcand_.end());
+    for (auto& c : mcand_) out.push_back(std::get<2>(c));
+  }
+
+  // `_mil_prefetch_issue`'s key list: layer `nxt`'s `gids` not resident, the
+  // first `budget` of them; `mil_nc_` = all non-resident candidates.
+  void mil_candidates(int nxt, py::array_t<int64_t, py::array::c_style | py::array::forcecast>& gids,
+                      int64_t budget, std::vector<int64_t>& out) {
+    out.clear();
+    mil_nc_ = 0;
+    auto g = gids.unchecked<1>();
+    const int64_t kbase = int64_t(nxt) * E_;
+    for (py::ssize_t i = 0; i < g.shape(0); ++i) {
+      const int64_t kid = kbase + g(i);
+      if (key_slot_[kid] >= 0) continue;
+      ++mil_nc_;
+      if (int64_t(out.size()) < budget) out.push_back(kid);
+    }
+  }
+
+  py::object& fc_unused() {
+    if (!fc_unused_) fc_unused_ = cache_.attr("fc_prefetch_unused");
+    return fc_unused_;
+  }
+
+  // Up to `n` free slots (only while the pool is filling), lowest first
+  // (`load`'s `list(free set)` order) or highest first (`fc_prefetch_load`
+  // pops that list).
+  void free_slots(size_t n, std::vector<int32_t>& out, bool highest_first = false) {
+    if (n_occ_ >= P_) return;
+    if (highest_first) {
+      for (int s = P_ - 1; s >= 0 && out.size() < n; --s) {
+        if (!occ_[s]) out.push_back(s);
+      }
+      return;
+    }
+    for (int s = 0; s < P_ && out.size() < n; ++s) {
+      if (!occ_[s]) out.push_back(s);
+    }
+  }
+
+  // Evict slot `s`'s key. The slot is refilled in the same call, so the
+  // Python slot sets (occupied/free) are left as they are; the mirrors mark
+  // it free meanwhile (a victim-queue rebuild must not offer it again).
+  // Returns 1 if the key was a prefetched, still-unused one.
+  int evict(int32_t s) {
+    const int64_t vkid = skid_[s];
+    PyObject* vkey = key_obj_[vkid].ptr();
+    if (PyDict_DelItem(k2s_.ptr(), vkey) < 0) throw py::error_already_set();
+    key_slot_[vkid] = -1;
+    int wasted = 0;
+    if (PySet_GET_SIZE(fc_unused().ptr()) > 0) {
+      wasted = PySet_Discard(fc_unused_.ptr(), vkey);
+      if (wasted < 0) throw py::error_already_set();
+    }
+    if (PyList_SetItem(s2k_.ptr(), s, py::none().release().ptr()) < 0)
+      throw py::error_already_set();
+    occ_[s] = false;
+    --n_occ_;
+    return wasted;
+  }
+
+  // `_GlobalExpertCache._copy_into` bookkeeping (lean) for one key.
+  // `was_free`: a free slot (not one `evict` emptied in this call).
+  void admit(int64_t kid, int32_t s, int layer, int64_t tick, bool was_free) {
+    PyObject* key = key_obj_[kid].ptr();
+    if (PyList_SetItem(s2k_.ptr(), s, py::reinterpret_borrow<py::object>(key).release().ptr()) < 0)
+      throw py::error_already_set();
+    if (PyDict_SetItem(k2s_.ptr(), key, slot_obj_[s].ptr()) < 0) throw py::error_already_set();
+    if (was_free) {
+      if (PySet_Discard(free_set_.ptr(), slot_obj_[s].ptr()) < 0) throw py::error_already_set();
+      if (PySet_Add(occ_set_.ptr(), slot_obj_[s].ptr()) < 0) throw py::error_already_set();
+    }
+    occ_[s] = true;
+    ++n_occ_;
+    key_slot_[kid] = s;
+    if (pin_gen_[kid] == gen_) {
+      pin_[s] = true;
+      pinned_.push_back(s);
+    }
+    sfreq_[s] = dict_float(freq_.ptr(), key);
+    slu_[s] = dict_float(last_used_.ptr(), key);
+    slayer_[s] = layer;
+    sload_[s] = double(tick);
+    skid_[s] = kid;
+  }
+
+  static double dict_float(PyObject* d, PyObject* key) {
+    PyObject* v = PyDict_GetItemWithError(d, key);
+    if (v == nullptr) {
+      if (PyErr_Occurred()) throw py::error_already_set();
+      return 0.0;
+    }
+    const double x = PyFloat_AsDouble(v);
+    if (x == -1.0 && PyErr_Occurred()) throw py::error_already_set();
+    return x;
+  }
+
+  void submit(int64_t kbase, const int64_t* gids, size_t n) {
+    kids_tmp_.resize(n);
+    for (size_t i = 0; i < n; ++i) kids_tmp_[i] = kbase + gids[i];
+    submit_kids(kids_tmp_.data(), n);
+  }
+
+  // One cudaMemcpyBatchAsync for keys `kids` into `slots_` (same order).
+  void submit_kids(const int64_t* kids, size_t n) {
+    const size_t m = n * np_;
+    dsts_.resize(m);
+    srcs_.resize(m);
+    sizes_.resize(m);
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t kid = kids[i];
+      const int l = int(kid / E_);
+      const uint64_t g = uint64_t(kid % E_);
+      const uint64_t s = uint64_t(slots_[i]);
+      for (int p = 0; p < np_; ++p) {
+        const size_t j = i * np_ + p;
+        dsts_[j] = reinterpret_cast<void*>(dst_base_[p] + s * dst_stride_[p]);
+        srcs_[j] = reinterpret_cast<const void*>(src_base_[size_t(l) * np_ + p] +
+                                                 g * src_stride_[p]);
+        sizes_[j] = nbytes_[p];
+      }
+    }
+    size_t attr_idx = 0;
+    ck(cudaMemcpyBatchAsync(dsts_.data(), srcs_.data(), sizes_.data(), m, &attr_, &attr_idx,
+                            1, as_stream(copy_stream_)),
+       "cudaMemcpyBatchAsync");
+  }
+
+  void drop_done() {
+    while (!pending_.empty()) {
+      const cudaError_t e = cudaEventQuery(as_event(pending_.front().ev));
+      if (e == cudaErrorNotReady) break;
+      ck(e, "query pending");
+      pending_.pop_front();
+    }
+  }
+
+  int wait_pending_needed(int64_t kbase, uint64_t cur_stream) {
+    drop_done();
+    if (pending_.empty()) return 0;
+    int64_t best = -1;
+    for (int64_t g : needed_) best = std::max(best, pend_seq_[kbase + g]);
+    return wait_through(best, cur_stream);
+  }
+
+  // `_wait_for_pending_prefetch`: batch `seq` is the newest pending one
+  // holding a needed key; wait for it and drop it and every older one.
+  int wait_through(int64_t seq, uint64_t cur_stream) {
+    if (seq < 0 || pending_.empty() || seq < pending_.front().seq) return 0;
+    const size_t idx = size_t(seq - pending_.front().seq);  // seqs are consecutive
+    const cudaError_t e = cudaEventQuery(as_event(pending_[idx].ev));
+    int late = 0;
+    if (e == cudaErrorNotReady) {
+      late = 1;
+    } else {
+      ck(e, "query pending");
+    }
+    ck(cudaStreamWaitEvent(as_stream(cur_stream), as_event(pending_[idx].ev), 0),
+       "wait pending");
+    pending_.erase(pending_.begin(), pending_.begin() + idx + 1);
+    return late;
+  }
+
+  // `_fcp_build_victims`
+  void build_victims(int64_t now) {
+    std::vector<std::pair<double, int32_t>> un, pr;
+    for (int s = 0; s < P_; ++s) {
+      if (!occ_[s] || pin_[s]) continue;
+      const double q = q1p_[skid_[s]];
+      if (std::isnan(q)) {
+        un.emplace_back(slu_[s], s);
+      } else {
+        pr.emplace_back(q, s);
+      }
+    }
+    const size_t n_un = un.size();
+    if (un.size() > kVqLen) {
+      std::nth_element(un.begin(), un.begin() + kVqLen, un.end());
+      un.resize(kVqLen);
+    }
+    std::sort(un.begin(), un.end());
+    vq_.clear();
+    for (auto& x : un) vq_.push_back({x.second, skid_[x.second], x.first, kNaN});
+    if (n_un <= kVqLen) {
+      if (pr.size() > kVqLen) {
+        std::nth_element(pr.begin(), pr.begin() + kVqLen, pr.end());
+        pr.resize(kVqLen);
+      }
+      std::sort(pr.begin(), pr.end());
+      for (auto& x : pr) vq_.push_back({x.second, skid_[x.second], -1.0, x.first});
+    }
+    vq_i_ = 0;
+    vq_tick_ = now;
+    ++vq_builds_;
+  }
+
+  // `_fcp_next_victim`
+  int32_t next_victim(int64_t floor, int64_t now) {
+    while (true) {
+      size_t i = vq_i_;
+      while (i < vq_.size()) {
+        const VqEntry& v = vq_[i];
+        if (!std::isnan(v.q) && kOff - v.q < double(floor)) {
+          vq_i_ = i;
+          ++stop_;
+          return -1;
+        }
+        ++i;
+        const int32_t s = v.slot;
+        if (!(occ_[s] && !pin_[s] && skid_[s] == v.kid)) continue;
+        if (std::isnan(v.q)) {
+          if (slu_[s] == v.lu && std::isnan(q1p_[v.kid])) {
+            vq_i_ = i;
+            ++evict_unpred_;
+            return s;
+          }
+        } else if (q1p_[v.kid] == v.q) {
+          vq_i_ = i;
+          ++evict_pred_;
+          return s;
+        }
+      }
+      vq_i_ = i;
+      if (vq_tick_ == now) {
+        ++stop_;
+        return -1;
+      }
+      build_victims(now);
+    }
+  }
+
+  const int L_, E_, P_;
+  const int64_t K_;
+  py::object cache_, k2s_, s2k_, free_set_, occ_set_, last_used_, freq_, fc_unused_;
+  py::array occ_a_, pin_a_, skid_a_, slu_a_, slayer_a_, sload_a_, sfreq_a_;
+  bool *occ_ = nullptr, *pin_ = nullptr;
+  int64_t *skid_ = nullptr, *slayer_ = nullptr;
+  double *slu_ = nullptr, *sload_ = nullptr, *sfreq_ = nullptr;
+  std::vector<py::object> key_obj_, slot_obj_;
+  std::vector<int32_t> key_slot_;
+  std::vector<uint32_t> pin_gen_;
+  uint32_t gen_ = 1;
+  std::vector<int32_t> pinned_;
+  int n_occ_ = 0;
+  // copies
+  int np_ = 0;
+  std::vector<uint64_t> dst_base_, dst_stride_, src_base_, src_stride_;
+  std::vector<size_t> nbytes_;
+  uint64_t copy_stream_ = 0;
+  cudaMemcpyAttributes attr_{};
+  std::vector<void*> dsts_;
+  std::vector<const void*> srcs_;
+  std::vector<size_t> sizes_;
+  std::vector<int64_t> kids_tmp_;
+  // static map
+  std::vector<uint64_t> map_dev_, stage_host_, stage_ev_;
+  size_t stage_i_ = 0;
+  // horizon-OPT
+  std::vector<uint16_t> mask_;
+  int64_t t0_ = 0, recomputed_at_ = 0;
+  int prev_layer_ = -1;
+  bool has_block_ = false;
+  py::array_t<double> q1_, q2_;
+  double *q1p_ = nullptr, *q2p_ = nullptr;
+  std::vector<int32_t> bstart_, ent_;
+  // per-call scratch
+  std::vector<int64_t> needed_, misses_, cands_, cand_ticks_;
+  std::vector<int32_t> slots_;
+  std::vector<std::pair<double, int32_t>> cand_;
+  // prefetch victims / pending batches
+  std::vector<VqEntry> vq_;
+  size_t vq_i_ = 0;
+  int64_t vq_tick_ = std::numeric_limits<int64_t>::min() / 2;
+  int stop_ = 0, evict_unpred_ = 0, evict_pred_ = 0, vq_builds_ = 0;
+  std::deque<Pending> pending_;
+  std::vector<int64_t> pend_seq_;
+  int64_t next_seq_ = 0;
+  // MoE-Infinity MI-L
+  bool mil_ = false, has_mil_table_ = false;
+  double mil_eps_ = 0.0;
+  py::array_t<double> mil_px_, mil_t_, mil_rs_;
+  const double *mil_px_p_ = nullptr, *mil_t_p_ = nullptr, *mil_rs_p_ = nullptr;
+  std::vector<std::tuple<double, double, int32_t>> mcand_;
+  std::vector<int32_t> vict_;
+  int64_t mil_nc_ = 0, last_tick_ = 0;
+};
+
+}  // namespace
+
+PYBIND11_MODULE(_ec_core, m) {
+  py::class_<Core>(m, "Core")
+      .def(py::init<py::object, int, int, int, py::list>())
+      .def("bind_copies", &Core::bind_copies)
+      .def("bind_map", &Core::bind_map)
+      .def("resync", &Core::resync)
+      .def("set_forecast", &Core::set_forecast)
+      .def("clear_forecast", &Core::clear_forecast)
+      .def("recompute", &Core::recompute)
+      .def("on_step", &Core::on_step)
+      .def("begin_layer", &Core::begin_layer)
+      .def("load_misses", &Core::load_misses)
+      .def("fc_prefetch", &Core::fc_prefetch)
+      .def("publish", &Core::publish)
+      .def("end_layer", &Core::end_layer)
+      .def("wait_pending", &Core::wait_pending)
+      .def("q1", &Core::q1)
+      .def("q2", &Core::q2)
+      .def("key_slot", &Core::key_slot)
+      .def("peek_candidates", &Core::peek_candidates)
+      .def("enable_mil", &Core::enable_mil)
+      .def("set_mil_table", &Core::set_mil_table)
+      .def("clear_mil_table", &Core::clear_mil_table)
+      .def("mil_prefetch", &Core::mil_prefetch)
+      .def("mil_scores", &Core::mil_scores)
+      .def("mil_peek_victims", &Core::mil_peek_victims)
+      .def("mil_peek_prefetch", &Core::mil_peek_prefetch)
+      .def_property_readonly("has_block", &Core::has_block)
+      .def_property_readonly("recomputed_at", &Core::recomputed_at)
+      .def_property_readonly("prev_layer", &Core::prev_layer)
+      .def_property_readonly("n_pending", &Core::n_pending);
+}

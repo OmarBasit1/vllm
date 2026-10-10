@@ -277,6 +277,11 @@ class SpecDecodeBaseProposer:
         # pinned host memory and record `_early_event` (the runner hands them
         # to the scheduler while the remaining drafts continue).
         self._early_k = verify_bg_k()
+        # 7H: drafts after the first `_early_k` (never verified, forecast input
+        # only) take the argmax over the first VLLM_MTP_FC_SUBHEAD vocabulary
+        # rows (BPE ids are in merge order, so the most common tokens; a view
+        # of the lm_head, no copy) instead of the full ~1 GB head
+        self._fc_subhead = int(os.environ.get("VLLM_MTP_FC_SUBHEAD", "0") or 0)
         self._early_event: torch.Event | None = None
         self._early_host: torch.Tensor | None = None
         self._early_b = 0
@@ -1081,9 +1086,15 @@ class SpecDecodeBaseProposer:
 
             hidden_states = hidden_states[:batch_size]
             s3_beacons.beacon("draft.fwd")
-            draft_token_ids, draft_probs = self._sample_draft_tokens(
-                last_hidden_states[:batch_size], sampling_metadata
-            )
+            if (self._fc_subhead and self._early_k and token_index + 2 > self._early_k
+                    and draft_probs_list is None):
+                w = self.model.lm_head.weight[: self._fc_subhead]
+                draft_token_ids = (last_hidden_states[:batch_size] @ w.T).argmax(dim=-1)
+                draft_probs = None
+            else:
+                draft_token_ids, draft_probs = self._sample_draft_tokens(
+                    last_hidden_states[:batch_size], sampling_metadata
+                )
             if draft_probs is not None:
                 assert draft_probs_list is not None
                 draft_probs_list.append(draft_probs)
