@@ -72,6 +72,13 @@ INHERITED_FEATURE_PREFIXES = ("VLLM_MTP_", "VLLM_EXPERT_CACHE_", "VLLM_HB_", "VL
 EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
+# 7G (user 2026-09-30): V4 + forecast-driven prefetch (budgeted to the copy engine's
+# idle window, behind demand copies; evicts unpredicted only)
+_V4P = {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
+        "verify_k": 2,
+        "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                "VLLM_EC_FC_PREFETCH": "1"}}
 ARMS: dict[str, dict] = {
     "A1-lru": {"policy": "lru"},
     "A1-lfu": {"policy": "lfu"},
@@ -126,11 +133,32 @@ ARMS: dict[str, dict] = {
                    "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2"}},
     # 7G (user 2026-09-30): V4 + forecast-driven prefetch (budgeted to the
     # copy engine's idle window, behind demand copies; evicts unpredicted only)
-    "V4p": {"policy": "horizon_opt", "mtp": True, "verify": True, "forecast": True,
-            "verify_k": 2,
-            "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
-                    "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
-                    "VLLM_EC_FC_PREFETCH": "1"}},
+    "V4p": _V4P,
+    # 7H (user 2026-10-10): V4p + candidate preselection in the routing wait
+    # (s), + per-layer-step cost/benefit prefetch gate (g), both (a)
+    **{name: {**_V4P, "env": {**_V4P["env"], **extra}} for name, extra in (
+        ("V4ps", {"VLLM_EC_FC_PRESELECT": "1"}),
+        ("V4pg", {"VLLM_EC_FC_GATE": "1"}),
+        ("V4pa", {"VLLM_EC_FC_PRESELECT": "1", "VLLM_EC_FC_GATE": "1"}),
+        # + draft depth picked per step from measured step time (2, 4 or 6)
+        ("V4pd", {"VLLM_MTP_DEPTH_CTRL": "2,4,6"}),
+        # V4pad / V4pah / V4padh: gate (no preselect: it moved host time, saved
+        # none, PROGRESS 7H) + depth control (d) and/or forecast-only drafts
+        # 3..K from the first 32,768 vocabulary rows (h)
+        ("V4pad", {"VLLM_EC_FC_GATE": "1", "VLLM_MTP_DEPTH_CTRL": "2,4,6"}),
+        ("V4pah", {"VLLM_EC_FC_GATE": "1", "VLLM_MTP_FC_SUBHEAD": "32768"}),
+        ("V4padh", {"VLLM_EC_FC_GATE": "1", "VLLM_MTP_DEPTH_CTRL": "2,4,6",
+                    "VLLM_MTP_FC_SUBHEAD": "32768"}),
+        # V4pA: as V4padh, and the controller may also turn forecasting off
+        # (depth 0: 2 verified drafts, LRU eviction, no prefetch = LRU + drafts)
+        ("V4pA", {"VLLM_EC_FC_GATE": "1", "VLLM_MTP_DEPTH_CTRL": "0,2,4,6",
+                  "VLLM_MTP_FC_SUBHEAD": "32768"}),
+        # V4pB: V4pA with every depth drafted on the main stream (forecast alone
+        # on the side stream) and prefetch batches as one cudaMemcpyBatchAsync
+        ("V4pB", {"VLLM_EC_FC_GATE": "1", "VLLM_MTP_DEPTH_CTRL": "0,2,4,6",
+                  "VLLM_MTP_FC_SUBHEAD": "32768", "VLLM_MTP_BG_MAIN": "1",
+                  "VLLM_EC_FC_BATCH_COPY": "1"}),
+    )},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
