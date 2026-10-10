@@ -260,8 +260,9 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         "--expert-cache-predict-k", "0", "--expert-cache-prefetch-horizon", "0",
         "--expert-cache-predictor", "first_k",
         "--expert-cache-eviction-policy", arm["policy"],
-        "--expert-cache-eviction-policy-prefill", a.prefill_policy,
     ]
+    if a.prefill_policy != "same":
+        cmd += ["--expert-cache-eviction-policy-prefill", a.prefill_policy]
     if arm.get("mtp"):
         cmd += ["--speculative-config",
                 json.dumps({"method": "qwen3_5_mtp", "num_speculative_tokens": a.k_draft})]
@@ -530,7 +531,8 @@ def main() -> None:
                     help="V4 arms: verified drafts per step (default: the arm's, 2)")
     ap.add_argument("--save-text", action="store_true", help="keep each request's output text in cell.json")
     ap.add_argument("--predictor", default=PREDICTOR)
-    ap.add_argument("--prefill-policy", default="mru")
+    ap.add_argument("--prefill-policy", default="mru",
+                    help="policy for prompt-including steps; same = the decode policy object")
     ap.add_argument("--waves", type=int, default=1)
     ap.add_argument("--oracle-table", default="")
     ap.add_argument("--truth-table", default="")

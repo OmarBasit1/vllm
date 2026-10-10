@@ -1,0 +1,30 @@
+# system cap batch (MoE-Infinity PLAN Phase 8). 30% at batch 1/2/4, then batch 1 at
+# 10/20/40/50%; system order shuffled per (cap, batch), seed 20261009
+lru-draft 3072 1
+v4p 3072 1
+mil 3072 1
+lru 3072 1
+lru 3072 2
+mil 3072 2
+v4p 3072 2
+lru-draft 3072 2
+lru 3072 4
+lru-draft 3072 4
+v4p 3072 4
+mil 3072 4
+v4p 1024 1
+lru 1024 1
+lru-draft 1024 1
+mil 1024 1
+v4p 2048 1
+mil 2048 1
+lru 2048 1
+lru-draft 2048 1
+v4p 4096 1
+lru-draft 4096 1
+lru 4096 1
+mil 4096 1
+mil 5120 1
+lru 5120 1
+lru-draft 5120 1
+v4p 5120 1
