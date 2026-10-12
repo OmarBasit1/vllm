@@ -3537,22 +3537,34 @@ def test_horizon_opt_recompute_bitwise_equals_int64_form():
 # ---------------------------------------------------------------------------
 
 
+_FC_STAT_KEYS = ("issued", "used", "candidates", "truncated", "budget_sum",
+                 "evict_unpredicted", "evict_predicted", "stop_no_victim",
+                 "victim_queue_builds", "ahead_ticks_sum")
+
+
 def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
-                eviction=None, forecasts=None) -> dict:
+                eviction=None, forecasts=None, fc_budget: int | None = None) -> dict:
     """Drive `steps` (per step: one topk tensor per layer) through a fresh
     cache (LRU decode unless `eviction`, MRU prefill, frequent eviction) and
     record every published map, the pool weights behind it, and the residency
     after each layer-step. `forecasts[(step, layer)] = mask` installs a
     forecast block (T0 = the step's layer-0 tick) before that layer-step, as
-    `ForecastManager.poll` does."""
+    `ForecastManager.poll` does. `fc_budget`: 7G prefetch budget per decode
+    layer-step, fixed (no timing; the guard always allows)."""
     for k in ("VLLM_EC_LEAN", "VLLM_EC_ROUTE_PINNED", "VLLM_EC_STATIC_MAP",
-              "VLLM_EC_FOREACH_COPY"):
+              "VLLM_EC_FOREACH_COPY", "VLLM_EC_FC_PREFETCH", "VLLM_EC_NATIVE",
+              "VLLM_EC_NATIVE_CHECK"):
         monkeypatch.setenv(k, knobs.get(k, "0"))
     off, cache, mods = _wire(num_layers=4, E=16, pool_experts=20, waves=waves,
                              eviction=eviction)
     off._detailed_stats = False
     cache.eviction_prefill = MRUEviction()
     off._resolve_fast_paths()
+    if fc_budget is not None:
+        fcp = off._fcp
+        fcp.budget = lambda idx: fc_budget
+        fcp.on_inflight = lambda inflight, has_misses: True
+        fcp.allow_next = lambda capacity: True
     maps, residency = [], []
     for i, step in enumerate(steps):
         t0 = cache._tick
@@ -3573,6 +3585,12 @@ def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
                      dict(cache.evictions_by_bucket), off._pass_count, cache._tick,
                      dict(off.prefetch_budget_zero)),
         "last_used": dict(cache.last_used.items()),
+        "fc": ({k: off._fcp.stats[k] for k in _FC_STAT_KEYS} if off._fcp else None,
+               sorted(cache.fc_prefetch_unused), cache.fc_prefetch_wasted),
+        "native": off._native is not None,
+        "check": ({k: v for k, v in off._fcp.stats.items() if k.startswith("native_check")}
+                  if off._fcp else None),
+        "cache": cache,
     }
 
 
@@ -3628,6 +3646,109 @@ def test_phase6_fast_paths_match_original_forecast_policy(monkeypatch, policy):
     assert sum(base["counters"][3].values()) > 0  # evicts
     for key in ("maps", "residency", "counters", "last_used"):
         assert fast[key] == base[key], key
+
+
+def _tie_free_steps(L: int, E: int, n: int, seed: int):
+    """One expert per layer-step (a 2-token "prefill" step every 7th routes
+    both tokens to it), after a warm-up touching every key once: every key's
+    last use is a distinct tick, so no eviction score ties."""
+    g = np.random.default_rng(seed)
+    steps = [[torch.tensor([[(i + layer) % E]]) for layer in range(L)] for i in range(E)]
+    for i in range(n):
+        rows = 2 if i % 7 == 3 else 1
+        steps.append([torch.full((rows, 1), int(g.integers(E))) for _ in range(L)])
+    return steps
+
+
+def _tie_free_forecasts(steps, L: int, E: int, first: int, seed: int):
+    """A block at layer 0 (every 5th late, at layer 2) of each decode step
+    from `first`: one expert per (layer, depth), depths 0..3, so predicted
+    keys never share a tick."""
+    g = np.random.default_rng(seed)
+    out = {}
+    for i in range(first, len(steps)):
+        if steps[i][0].shape[0] > 1:
+            continue
+        mask = np.zeros(L * E, np.uint16)
+        for layer in range(L):
+            for d in range(4):
+                mask[layer * E + int(g.integers(E))] |= 1 << d
+        out[(i, 2 if i % 5 == 0 else 0)] = mask
+    return out
+
+
+@requires_cuda
+@pytest.mark.parametrize("policy", ["lru", "horizon_opt"])
+def test_native_core_matches_python_path(monkeypatch, policy):
+    """7H N1: decode layer-steps through the native core (prefill steps stay
+    on the Python path, sharing its state) give the same hits, victims,
+    prefetches, slots, maps, weights and counters as the Python path when no
+    eviction scores tie; check mode finds no q1/q2, candidate or key -> slot
+    difference."""
+    L, E = 4, 16
+    steps = _tie_free_steps(L, E, 60, seed=3)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1"}
+    kw: dict = {}
+    if policy == "horizon_opt":
+        knobs["VLLM_EC_FC_PREFETCH"] = "1"
+        kw = {"forecasts": _tie_free_forecasts(steps, L, E, E, seed=5), "fc_budget": 2}
+
+    def make():
+        return LRUEviction() if policy == "lru" else HorizonOPTEviction()
+
+    base = _phase6_run(monkeypatch, 1, knobs, steps, make(), **kw)
+    nat = _phase6_run(monkeypatch, 1, {**knobs, "VLLM_EC_NATIVE": "1",
+                                       "VLLM_EC_NATIVE_CHECK": "1"}, steps, make(), **kw)
+    assert nat["native"] and not base["native"]
+    assert sum(base["counters"][3].values()) > 0  # evicts
+    if policy == "horizon_opt":
+        assert base["fc"][0]["issued"] > 0 and base["fc"][0]["evict_unpredicted"] > 0
+        chk = nat["check"]
+        assert chk["native_check_calls"] > 0
+        assert not any(v for k, v in chk.items() if k != "native_check_calls"), chk
+    for key in ("maps", "residency", "counters", "last_used", "fc"):
+        assert nat[key] == base[key], key
+
+
+@requires_cuda
+@pytest.mark.parametrize("policy", ["lru", "horizon_opt"])
+def test_native_core_state_consistent_under_ties(monkeypatch, policy):
+    """7H N1 with top-4 routing (ties broken differently than numpy's): every
+    published expert holds its own weights (`_phase6_run` checks), and the
+    Python containers the core writes through stay mutually consistent."""
+    L, E = 4, 16
+    g = torch.Generator().manual_seed(9)
+    steps = [[torch.randint(0, E, (5 if i % 10 == 0 else 1, 4), generator=g)
+              for _ in range(L)] for i in range(40)]
+    rng = np.random.default_rng(9)
+    forecasts, kw = {}, {}
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+             "VLLM_EC_NATIVE": "1"}
+    if policy == "horizon_opt":
+        for i in range(40):
+            if i % 10:
+                mask = np.zeros(L * E, np.uint16)
+                for key in rng.choice(L * E, 24, replace=False):
+                    mask[key] = rng.integers(1, 1 << 7)
+                forecasts[(i, 2 if i % 3 == 0 else 0)] = mask
+        knobs["VLLM_EC_FC_PREFETCH"] = "1"
+        kw = {"forecasts": forecasts, "fc_budget": 3}
+    run = _phase6_run(monkeypatch, 1, knobs, steps,
+                      LRUEviction() if policy == "lru" else HorizonOPTEviction(), **kw)
+    c = run["cache"]
+    assert run["native"] and run["counters"][1] > 0
+    assert all(c.key_to_slot[k] == s for s, k in enumerate(c.slot_to_key) if k is not None)
+    assert len(c.key_to_slot) == sum(k is not None for k in c.slot_to_key)
+    c._assert_masks_consistent()
+    assert c._free_slots_set == set(range(c.pool_experts)) - c._occupied_slots
+    for s in c._occupied_slots:
+        layer, gid = c.slot_to_key[s]
+        assert c._slot_key_id[s] == c._layer_idx_of[layer] * E + gid
+        assert c._slot_last_used[s] == c.last_used.get((layer, gid), 0)
+    assert not c._pinned_mask.any()
+    if policy == "horizon_opt":
+        assert run["fc"][0]["issued"] > 0
+        assert set(run["fc"][1]) <= set(c.key_to_slot)
 
 
 # ---------------------------------------------------------------------------
@@ -3758,3 +3879,88 @@ def test_fc_prefetch_victim_queue_order_and_floor():
     assert got == [("1", 1), ("0", 2), ("1", 0), ("0", 1)]
     assert nxt(t0 + 4) == -1  # left: (0,0) at t0+3, below the floor
     assert k[nxt(t0 + 3)] == ("0", 0)
+
+
+def test_fc_prefetch_gate_economics_and_probe():
+    """7H gate: open when issued x used fraction x copy time x kappa covers
+    the planning time not hidden behind this layer's demand copies; a closed
+    gate still plans every `gate_probe`-th time; the used fraction follows
+    resolved prefetches every USE_PERIOD layer-steps."""
+    st = _FcPrefetchState(num_layers=2, ms_per_expert=0.25, gate=True, gate_kappa=1.0,
+                          gate_probe=4)
+    st.plan_ms, st.issued_per_call, st.use_rate = 0.2, 2.0, 0.5  # saves 0.25 ms
+    assert st.gate(0)
+    st.use_rate = 0.3  # saves 0.15 < 0.2
+    assert [st.gate(0) for _ in range(8)] == [False, False, False, True] * 2
+    assert st.gate(1)  # one demand copy (0.25 ms) hides the planning
+    assert st.stats["gate_closed"] == 6 and st.stats["gate_probe"] == 2
+    st.on_plan(1.2, 4)
+    assert st.plan_ms == pytest.approx(0.3) and st.issued_per_call == pytest.approx(2.2)
+    for i in range(1, 2 * _FcPrefetchState.USE_PERIOD + 1):
+        st.on_resolved(used=i // 2, wasted=i - i // 2)  # half used
+    assert st.use_rate == pytest.approx(0.3 + 0.2 * 0.2 + 0.2 * (0.5 - 0.34))
+    assert _FcPrefetchState(num_layers=2, ms_per_expert=0.25).gate(0)  # gate off
+
+
+def test_fc_preselect_matches_post_bump_selection():
+    """7H preselect (before the routing wait, tick not yet bumped) picks the
+    same candidates as the post-bump scan, including keys of the previous
+    layer whose tick just passed (on_step moves them to their next depth);
+    it is skipped at layer 0 (on_step recomputes the block there)."""
+    import types
+    from vllm.model_executor.offloader.expert_cache import ExpertCacheOffloader as Off
+
+    L, E, pool = 4, 8, 6
+    cache = _fc_cache(HorizonOPTEviction(), L, E, pool)
+    for g in range(3):
+        cache.bump("layer.3", [g])
+        cache.load([("layer.3", g)], set(), 3, "decode")
+    t0 = cache._tick
+    # (1, 2) runs at layer 1 now and is predicted again one iteration later
+    blk = _fc_block({(1, 2): [0, 1], (2, 5): [0], (3, 1): [0], (3, 6): [1],
+                     (0, 4): [1], (2, 3): [2]}, t0, L, E)
+    cache.eviction.on_forecast(blk, t0, t0)
+    fcp = _FcPrefetchState(num_layers=L, ms_per_expert=0.5, safety=1.0)
+    fcp.window[:], fcp.samples[:] = 100.0, _FcPrefetchState.WARM
+    off = types.SimpleNamespace(_cache=cache, _fcp=fcp, _fcp_pre=None,
+                                _layer_order=[f"layer.{i}" for i in range(L)],
+                                _FCP_PRESELECT_SLACK=Off._FCP_PRESELECT_SLACK)
+    off._fcp_resident_mask = lambda c: Off._fcp_resident_mask(off, c)
+    off._fcp_max_tick = lambda *a: Off._fcp_max_tick(off, *a)
+    # engine order per layer-step: preselect (before the routing wait), bump, demand load;
+    # (1, 2) is not routed at layer 1, so its next tick moves to depth 1
+    seen_swap = False
+    for layer, gids in ((0, [7]), (1, [0]), (2, [5]), (3, [1]), (0, [4])):
+        name = f"layer.{layer}"
+        Off._fc_preselect(off, layer)
+        pre = off._fcp_pre
+        cache.bump(name, gids)
+        if layer == 0:
+            assert pre is None
+        else:
+            now = cache._tick
+            kid, tk = fc_prefetch_candidates(cache.eviction._q1, now,
+                                             off._fcp_resident_mask(cache), 99)
+            assert pre[0] == now and pre[3] == cache.eviction._recomputed_at
+            assert pre[1].tolist() == kid.tolist() and pre[2].tolist() == tk.tolist()
+            seen_swap |= layer == 2 and 1 * E + 2 in kid.tolist()
+        cache.load([(name, g) for g in gids if not cache.is_resident(name, g)], set(), layer,
+                   "decode")
+    assert seen_swap
+
+
+def test_horizon_opt_cleared_forecast_scores_like_lru():
+    """7H: after on_forecast_cleared the policy has no block and orders by
+    last use only (the depth controller's "off" mode = LRU eviction)."""
+    L, E = 2, 4
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    ev.on_forecast(_fc_block({(0, 1): [0]}, 10, L, E), 10, 10)
+    assert ev.has_block
+    ev.on_forecast_cleared()
+    assert not ev.has_block and ev._q1 is None
+    import types
+    f = types.SimpleNamespace(last_used=np.array([5.0, 3.0, 9.0]),
+                              key_ids_or_derive=lambda keys, e: np.array([0, 1, 2]))
+    assert ev.score([], f, None).tolist() == [5.0, 3.0, 9.0]

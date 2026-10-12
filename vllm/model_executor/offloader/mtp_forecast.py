@@ -441,6 +441,7 @@ class _Block:
     masks: np.ndarray | None = None  # private copy once installed
     keep: np.ndarray | None = None
     mask_id: int = -1
+    drafts: int | None = None  # 7H: drafts behind the forecast (None = all)
 
 
 class MaskSidecar:
@@ -590,10 +591,12 @@ class ForecastManager:
         d2h_slot: int,
         host_masks: np.ndarray,
         done: EventLike,
+        drafts: int | None = None,
     ) -> None:
         self.stats["published"] += 1
         self.pending.append(
-            _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks)
+            _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks,
+                   drafts=drafts)
         )
         self._emit({
             "type": "fc_publish",
@@ -637,6 +640,9 @@ class ForecastManager:
         b = done[-1]
         assert b.host_masks is not None
         b.masks = np.array(b.host_masks[: len(b.contributors)], dtype=np.uint16)
+        if b.drafts is not None:
+            # 7H: depths past the drafted ones came from zero rows
+            b.masks &= np.uint16((1 << (b.drafts + 1)) - 1)
         if self.verify:
             b.masks = verify_step_masks(b.masks, self.verify_k)
         self._release_d2h(b)
@@ -666,6 +672,17 @@ class ForecastManager:
             "mask_id": b.mask_id,
         })
         return True
+
+    def retire(self) -> None:
+        """7H: forecasting paused (depth controller "off" mode): drop the
+        in-force block; the policy falls back to its unpredicted order (LRU).
+        Blocks still pending install later and are retired again."""
+        if self.in_force is not None:
+            self.in_force = None
+            clear = getattr(self.sink, "on_forecast_cleared", None)
+            if clear is not None:
+                clear()
+            self.stats["retired"] = self.stats.get("retired", 0) + 1
 
     # -- lifecycle -------------------------------------------------------------
     def invalidate(self, req_ids: Sequence[str], reason: str, now_tick: int) -> None:
@@ -981,6 +998,13 @@ class ForecastRuntime:
         self._set = 0
         self._n_rows = 0
         self._hbucket = 0
+        # 7H: drafts last written per buffer set (zero-init = all columns 0);
+        # VLLM_MTP_BG_DEPTH / _DEPTH_CTRL set -> blocks carry their draft count
+        self._buf_drafts = [0] * self.n_buf
+        self._dyn_drafts = bool(
+            int(os.environ.get("VLLM_MTP_BG_DEPTH", "0") or 0)
+            or os.environ.get("VLLM_MTP_DEPTH_CTRL", "")
+        )
         self._pending_resets: list[int] = []
         self._decode_idx: list[int] = []  # input-batch indices of decode reqs
         self._gate_src: tuple[int, list[int]] | None = None  # (iteration, dec)
@@ -1149,6 +1173,20 @@ class ForecastRuntime:
         self._rows_identity = False
 
     # -- step end (side stream) -----------------------------------------------------
+    def end_step_paused(self) -> None:
+        """7H depth controller "off": close the step without capture flush,
+        history/forecast work or publish (lifecycle resets stay pending until
+        the next real `end_step`; no side-stream work, so nothing for a later
+        step or slot reuse to wait for)."""
+        if self._step is None:
+            return
+        self._stage_lg = [None] * NUM_LAYERS
+        self._stage_tk = [None] * NUM_LAYERS
+        self._staged = False
+        self._gate_src = None
+        self._step = None
+
+    # -- step end (side stream) -----------------------------------------------------
     def end_step(
         self,
         draft_token_ids: torch.Tensor | None,
@@ -1174,11 +1212,17 @@ class ForecastRuntime:
                     "type": "fc_route", "iter": it, "req": req_id, "pos": pos, "tok": tok,
                     "top8": top[:, row].tolist(),
                 })
+        n_drafts = None
         if drafted and draft_token_ids is not None and len(plan.reqs):
             # verify mode may run K < H_model drafts: later columns stay 0
-            self.draft_ids[k][: draft_token_ids.shape[0], : draft_token_ids.shape[1]].copy_(
-                draft_token_ids
-            )
+            n_drafts = draft_token_ids.shape[1]
+            self.draft_ids[k][: draft_token_ids.shape[0], :n_drafts].copy_(draft_token_ids)
+            if n_drafts < self._buf_drafts[k]:
+                # 7H: fewer drafts than this buffer set last held (the drafter
+                # wrote hidden rows < n_drafts only): zero the rest
+                self.draft_ids[k][:, n_drafts:].zero_()
+                self.drafter_hidden[k][:, n_drafts:].zero_()
+            self._buf_drafts[k] = n_drafts
         resets = list(self._pending_resets)
         dec = list(self._decode_idx) if drafted else []
         seq = d2h = None
@@ -1240,6 +1284,7 @@ class ForecastRuntime:
             with nvtx_scope("fc: publish"):
                 mgr.publish(
                     seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
+                    drafts=n_drafts if self._dyn_drafts else None,
                 )
         self._step = None
 

@@ -790,3 +790,36 @@ def test_runtime_wait_l0_installs_previous_block_at_layer0(wait_l0):
         return
     assert [(e["layer_idx"], e["tick"] - e["t0"]) for e in inst] == [(0, 0)]
     assert s.mgr.stats["l0_waits"] == 1
+
+
+def test_manager_install_drops_depths_past_the_drafted_ones():
+    """7H (VLLM_MTP_BG_DEPTH): a block forecast from n drafts keeps depths
+    0..n only (deeper depths came from zero drafter rows); a block without
+    a draft count keeps every depth."""
+    mgr, pool, _ = _mgr()
+    pool.alloc("a")
+    m = np.zeros((8, L * E), np.uint16)
+    m[0, 5] = 0b1111  # depths 0-3
+    for drafts, want in ((2, 0b0111), (None, 0b1111)):
+        seq, d2h = mgr.next_seq(), mgr.acquire_d2h()
+        mgr.publish(seq, 0, 0, [pool.identity("a")], 1, d2h, m.copy(), _Flag(True), drafts=drafts)
+        assert mgr.poll(1, 1)
+        assert mgr.sink.calls[-1][0][5] == want
+
+
+def test_manager_retire_drops_the_in_force_block():
+    """7H depth controller "off": retire() drops the in-force block and tells
+    the sink (the policy falls back to its unpredicted order)."""
+    mgr, pool, _ = _mgr()
+    cleared = []
+    mgr.sink.on_forecast_cleared = lambda: cleared.append(1)
+    pool.alloc("a")
+    m = np.zeros((8, L * E), np.uint16)
+    m[0, 5] = 1
+    seq, d2h = mgr.next_seq(), mgr.acquire_d2h()
+    mgr.publish(seq, 0, 0, [pool.identity("a")], 1, d2h, m, _Flag(True))
+    assert mgr.poll(1, 1) and mgr.in_force is not None
+    mgr.retire()
+    assert mgr.in_force is None and cleared == [1] and mgr.stats["retired"] == 1
+    mgr.retire()  # nothing in force: no-op
+    assert cleared == [1]

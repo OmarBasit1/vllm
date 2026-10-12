@@ -97,6 +97,7 @@ from vllm.model_executor.models.interfaces_base import (
     is_text_generation_model,
 )
 from vllm.model_executor.offloader import s3_beacons
+from vllm.v1.spec_decode.depth_control import DepthController
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -978,6 +979,31 @@ class GPUModelRunner(
             int(os.environ.get("VLLM_MTP_VERIFY_BG_K", "0") or 0) if self._spec_verify else 0
         )
         self._bg_req_ids: list[str] | None = None
+        # 7H: drafts per step in background-verify mode (VLLM_MTP_BG_DEPTH,
+        # clamped to [verify K, --num-speculative-tokens]; 0 = all)
+        self._bg_depth = (
+            int(os.environ.get("VLLM_MTP_BG_DEPTH", "0") or 0) if self._verify_bg_k else 0
+        )
+        # 7H: or picked per step from measured step time (VLLM_MTP_DEPTH_CTRL =
+        # comma list of depths, e.g. "0,2,4,6"; 0 = verify K drafts and no
+        # forecast: LRU eviction, no prefetch; spec_decode/depth_control.py)
+        self._exec_step = 0
+        self._depth_ctrl: DepthController | None = None
+        self._fc_paused = False  # depth 0 = verify K drafts, no forecast, LRU
+        # 7H (VLLM_MTP_BG_MAIN=1): a step that drafts only the verified K runs
+        # the plain main-stream proposal (nothing to overlap, so the side
+        # path's input snapshots and early-draft wait are pure cost); deeper
+        # drafts keep the side stream (on the main stream their GPU time lands
+        # on the next step's critical path: 57.7 vs 55.4 ms/step at 6, PROGRESS)
+        self._bg_main = bool(self._verify_bg_k) and os.environ.get("VLLM_MTP_BG_MAIN", "0") == "1"
+        self._drafted_main = False  # this step's drafter ran on the main stream
+        ctrl = os.environ.get("VLLM_MTP_DEPTH_CTRL", "") if self._verify_bg_k else ""
+        if ctrl:
+            self._depth_ctrl = DepthController(
+                sorted({int(x) for x in ctrl.split(",")}, reverse=True),
+                epoch=int(os.environ.get("VLLM_MTP_DEPTH_CTRL_EPOCH", "32")),
+                probe_every=int(os.environ.get("VLLM_MTP_DEPTH_CTRL_PROBE", "8")),
+            )
         # count the next step's base-token experts (predicted) as available
         self._verify_gate_base = os.environ.get("VLLM_MTP_VERIFY_GATE_BASE", "0") == "1"
         if self._mtp_draft_only and self.use_async_scheduling:
@@ -4465,6 +4491,7 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        self._exec_step += 1
         if self._step_log is not None:
             self._step_log.t0, self._step_log.m0 = time.time(), time.monotonic()
 
@@ -5519,13 +5546,20 @@ class GPUModelRunner(
         # S3: the forecast reads the drafter's outputs, so it is ordered after
         # the side-stream drafter (end_step records its "main done" event on
         # the current stream).
-        ctx = (
-            torch.cuda.stream(self._draft_stream)
-            if self._mtp_side_draft and self._fc_drafted and self._draft_stream is not None
-            else contextlib.nullcontext()
-        )
-        with ctx, record_function_or_nullcontext("fc: end_step"):
-            rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
+        paused = self._fc_paused
+        if paused:
+            # 7H depth controller "off" (depth 0): no forecast work this step
+            rt.end_step_paused()
+            rt.manager.retire()
+        else:
+            ctx = (
+                torch.cuda.stream(self._draft_stream)
+                if self._mtp_side_draft and self._fc_drafted and self._draft_stream is not None
+                and not self._drafted_main
+                else contextlib.nullcontext()
+            )
+            with ctx, record_function_or_nullcontext("fc: end_step"):
+                rt.end_step(drafts, get_offloader().forecast_tick(), self._fc_drafted)
         if self._verify_gate and self._fc_drafted:
             with record_function_or_nullcontext("fc: gate"):
                 kept = rt.gate_drafts(
@@ -6134,12 +6168,30 @@ class GPUModelRunner(
                 mm_embed_inputs = None
 
             if self._verify_bg_k and spec_decode_metadata is not None:
-                return self._propose_verify_side_stream(
-                    num_spec_tokens_to_schedule, target_token_ids, target_positions,
-                    target_hidden_states, next_token_ids, token_indices_to_sample,
-                    sampling_metadata, common_attn_metadata, mm_embed_inputs,
-                    num_rejected_tokens_gpu, slot_mappings,
-                )
+                n_draft = num_spec_tokens_to_schedule
+                if self._depth_ctrl is not None:
+                    want = self._depth_ctrl.step(
+                        self._exec_step, self.input_batch.num_reqs, time.perf_counter()
+                    )
+                    n_draft = min(n_draft, max(self._verify_bg_k, want))
+                    self._fc_paused = want == 0
+                    if self._exec_step % 256 == 0 and self._fc_rt is not None:
+                        self._fc_rt.manager.stats["depth_ctrl"] = self._depth_ctrl.summary()
+                elif self._bg_depth:
+                    n_draft = min(n_draft, max(self._verify_bg_k, self._bg_depth))
+                self._drafted_main = self._fc_paused or (
+                    self._bg_main and n_draft <= self._verify_bg_k)
+                if not self._drafted_main:
+                    return self._propose_verify_side_stream(
+                        n_draft, target_token_ids, target_positions,
+                        target_hidden_states, next_token_ids, token_indices_to_sample,
+                        sampling_metadata, common_attn_metadata, mm_embed_inputs,
+                        num_rejected_tokens_gpu, slot_mappings,
+                    )
+                # 7H "off", or VLLM_MTP_BG_MAIN with only the verified drafts:
+                # the plain main-stream proposal (no input snapshots, no side
+                # stream); the first K still go out early (`_maybe_publish_early`)
+                num_spec_tokens_to_schedule = n_draft
             draft_token_ids = self.drafter.propose(
                 num_speculative_tokens=num_spec_tokens_to_schedule,
                 target_token_ids=target_token_ids,
