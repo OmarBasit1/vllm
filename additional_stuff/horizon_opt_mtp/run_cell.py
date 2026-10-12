@@ -86,7 +86,11 @@ PROFILES: dict[str, dict] = {
                "chat_kwargs": {"enable_thinking": False},
                "serve_args": ["--language-model-only", "--moe-backend", "triton",
                               "--generation-config", "vllm"],
-               "predictor_verify": os.environ.get("HOPT_PREDICTOR_VERIFY", str(GEMMA4_FORECASTER))},
+               "predictor_verify": os.environ.get("HOPT_PREDICTOR_VERIFY", str(GEMMA4_FORECASTER)),
+               # arm knobs that do not apply: the forecast-only sub-head slices the first N
+               # lm_head rows (BPE merge order); Gemma's drafter already scores only the
+               # tokens of its top centroids, and its vocabulary is not in that order
+               "arm_env_drop": ["VLLM_MTP_FC_SUBHEAD"]},
 }
 PROFILE = PROFILES["qwen35"]
 
@@ -202,6 +206,8 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     env["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     env["VLLM_EXPERT_CACHE_BASIC_STATS_JSON"] = str(out / "basic_stats.json")
     env.update(arm.get("env", {}))
+    for k in PROFILE.get("arm_env_drop", ()):
+        env.pop(k, None)
     if a.phase6 == "fast":
         env.update(PHASE6_FAST_ENV)
         a.target_graphs = True
