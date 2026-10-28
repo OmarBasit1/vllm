@@ -21,6 +21,11 @@
 // least recently used, then the lower slot), the same double operations in
 // the same order as `_scores`; prefetch = `_mil_prefetch_issue`'s candidates
 // through `load`'s free-slot order and victim rule, one batched copy.
+//
+// Horizon-OPT soft tier (`set_soft`, simulator `hopt_w_rank`): ranks 9..32 of
+// the forecast's top-32 form a tier between the unpredicted keys and the
+// top-8. A key's tier is that of its next usable predicted step; inside the
+// soft tier the deepest rank code goes first, then the least recently used.
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
@@ -44,6 +49,8 @@ namespace {
 constexpr double kOff = 4.0e15;  // HorizonOPTEviction._OFF
 constexpr int kMaxDepths = 16;   // _FC_MAX_DEPTHS
 constexpr size_t kVqLen = 128;   // ExpertCacheOffloader._FCP_VQ_LEN
+constexpr double kSoft = 2.0e15;           // HorizonOPTEviction._SOFT
+constexpr double kCodeStep = 17179869184.0;  // 2**34 > any tick
 const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 void ck(cudaError_t e, const char* what) {
@@ -121,6 +128,15 @@ class Core {
     q2p_ = static_cast<double*>(q2_.mutable_data());
     std::fill(q1p_, q1p_ + K_, kNaN);
     std::fill(q2p_, q2p_ + K_, kNaN);
+    s1_ = py::array_t<double>(K_);
+    s2_ = py::array_t<double>(K_);
+    c1_ = py::array_t<double>(K_);
+    c2_ = py::array_t<double>(K_);
+    s1p_ = static_cast<double*>(s1_.mutable_data());
+    s2p_ = static_cast<double*>(s2_.mutable_data());
+    c1p_ = static_cast<double*>(c1_.mutable_data());
+    c2p_ = static_cast<double*>(c2_.mutable_data());
+    drop_soft();
     resync();
   }
 
@@ -179,6 +195,7 @@ class Core {
     std::copy(m.data(), m.data() + K_, mask_.begin());
     t0_ = t0;
     has_block_ = true;
+    drop_soft();
     recompute(now_tick + 1);
     // entries by (tick, key id): bucket b = d * L + l has tick t0 + 1 + b
     const int nb = kMaxDepths * L_;
@@ -208,6 +225,27 @@ class Core {
     has_block_ = false;
     std::fill(q1p_, q1p_ + K_, kNaN);
     std::fill(q2p_, q2p_ + K_, kNaN);
+    drop_soft();
+  }
+
+  // Soft tier of the block `set_forecast` just installed: `codes` (K, 16)
+  // uint8, the best rank code (9..32) per key and step, 0 where none; a step
+  // in the key's top-8 mask must be 0. The next `set_forecast` drops it.
+  void set_soft(py::array codes) {
+    if (!has_block_) throw std::logic_error("ec_core: set_soft without a block");
+    if (codes.size() != K_ * kMaxDepths) throw std::invalid_argument("soft codes size");
+    auto c = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(codes);
+    scode_.assign(c.data(), c.data() + K_ * kMaxDepths);
+    smask_.assign(K_, 0);
+    for (int64_t k = 0; k < K_; ++k) {
+      uint32_t m = 0;
+      for (int d = 0; d < kMaxDepths; ++d)
+        if (scode_[k * kMaxDepths + d]) m |= 1u << d;
+      if (m & mask_[k]) throw std::invalid_argument("ec_core: soft step in the top-8 mask");
+      smask_[k] = uint16_t(m);
+    }
+    soft_ = true;
+    recompute_soft(recomputed_at_);
   }
 
   // HorizonOPTEviction._recompute
@@ -226,7 +264,30 @@ class Core {
         q2p_[o + e] = m2 ? off - double(__builtin_ctz(m2)) * L_ : kNaN;
       }
     }
+    if (soft_) recompute_soft(threshold);
     recomputed_at_ = threshold;
+  }
+
+  // `recompute` over the soft steps: s1/s2 = kOff - first/second usable soft
+  // tick (NaN if none), c1/c2 their codes.
+  void recompute_soft(int64_t threshold) {
+    for (int l = 0; l < L_; ++l) {
+      const int64_t base = t0_ + 1 + l;
+      int64_t dmin = -floordiv(base - threshold, L_);
+      dmin = std::min<int64_t>(std::max<int64_t>(dmin, 0), kMaxDepths);
+      const uint32_t keep = dmin >= kMaxDepths ? 0u : (0xFFFFu & ~((1u << dmin) - 1u));
+      const double off = kOff - double(base);
+      for (int e = 0; e < E_; ++e) {
+        const int64_t k = int64_t(l) * E_ + e;
+        const uint32_t m1 = smask_[k] & keep;
+        const uint32_t m2 = m1 & (m1 - 1);
+        const int d1 = m1 ? __builtin_ctz(m1) : 0, d2 = m2 ? __builtin_ctz(m2) : 0;
+        s1p_[k] = m1 ? off - double(d1) * L_ : kNaN;
+        c1p_[k] = m1 ? double(scode_[k * kMaxDepths + d1]) : 0.0;
+        s2p_[k] = m2 ? off - double(d2) * L_ : kNaN;
+        c2p_[k] = m2 ? double(scode_[k * kMaxDepths + d2]) : 0.0;
+      }
+    }
   }
 
   // HorizonOPTEviction.on_step
@@ -242,6 +303,18 @@ class Core {
       const double* q2 = q2p_ + int64_t(prev) * E_;
       for (int e = 0; e < E_; ++e) {
         if (q1[e] == done) q1[e] = q2[e];
+      }
+      if (soft_) {
+        double* s1 = s1p_ + int64_t(prev) * E_;
+        double* c1 = c1p_ + int64_t(prev) * E_;
+        const double* s2 = s2p_ + int64_t(prev) * E_;
+        const double* c2 = c2p_ + int64_t(prev) * E_;
+        for (int e = 0; e < E_; ++e) {
+          if (s1[e] == done) {
+            s1[e] = s2[e];
+            c1[e] = c2[e];
+          }
+        }
       }
     }
   }
@@ -328,10 +401,12 @@ class Core {
       } else {
       cand_.clear();
       const bool q = hopt && has_block_;
+      const bool sq = q && soft_;
       for (int s = 0; s < P_; ++s) {
         if (!occ_[s] || pin_[s]) continue;
         double sc = slu_[s];
-        if (q) sc = std::fmax(q1p_[skid_[s]], sc);
+        if (sq) sc = soft_score(skid_[s], sc);
+        else if (q) sc = std::fmax(q1p_[skid_[s]], sc);
         cand_.emplace_back(sc, s);
       }
       if (cand_.size() < need) throw std::runtime_error("ec_core: pool exhausted");
@@ -341,6 +416,7 @@ class Core {
       }
       std::sort(cand_.begin(), cand_.end());
       for (auto& c : cand_) {
+        if (q) ++tier_vict_[c.first < kSoft / 2 ? 0 : c.first < (kSoft + kOff) / 2 ? 1 : 2];
         wasted += evict(c.second);
         slots_.push_back(c.second);
         ++n_vict;
@@ -560,6 +636,13 @@ class Core {
   // -- views / introspection --------------------------------------------------
   py::array q1() { return q1_; }
   py::array q2() { return q2_; }
+  py::array s1() { return s1_; }
+  py::array c1() { return c1_; }
+  bool has_soft() const { return soft_; }
+  // horizon-OPT demand victims by tier: (unpredicted, soft, top-8)
+  py::tuple tier_victims() const {
+    return py::make_tuple(tier_vict_[0], tier_vict_[1], tier_vict_[2]);
+  }
   bool has_block() const { return has_block_; }
   int64_t recomputed_at() const { return recomputed_at_; }
   int prev_layer() const { return prev_layer_; }
@@ -646,6 +729,19 @@ class Core {
   // Up to `n` free slots (only while the pool is filling), lowest first
   // (`load`'s `list(free set)` order) or highest first (`fc_prefetch_load`
   // pops that list).
+  void drop_soft() {
+    soft_ = false;
+    std::fill(s1p_, s1p_ + K_, kNaN);
+    std::fill(s2p_, s2p_ + K_, kNaN);
+  }
+
+  // `HorizonOPTEviction.score` with a soft tier; `lu` = last_used
+  double soft_score(int64_t kid, double lu) const {
+    const double q1 = q1p_[kid], s1 = s1p_[kid];
+    if (!std::isnan(s1) && !(q1 >= s1)) return kSoft - c1p_[kid] * kCodeStep + lu;
+    return std::fmax(q1, lu);
+  }
+
   void free_slots(size_t n, std::vector<int32_t>& out, bool highest_first = false) {
     if (n_occ_ >= P_) return;
     if (highest_first) {
@@ -883,6 +979,13 @@ class Core {
   bool has_block_ = false;
   py::array_t<double> q1_, q2_;
   double *q1p_ = nullptr, *q2p_ = nullptr;
+  // soft tier
+  bool soft_ = false;
+  std::vector<uint16_t> smask_;
+  std::vector<uint8_t> scode_;
+  py::array_t<double> s1_, s2_, c1_, c2_;
+  double *s1p_ = nullptr, *s2p_ = nullptr, *c1p_ = nullptr, *c2p_ = nullptr;
+  int64_t tier_vict_[3] = {0, 0, 0};
   std::vector<int32_t> bstart_, ent_;
   // per-call scratch
   std::vector<int64_t> needed_, misses_, cands_, cand_ticks_;
@@ -916,6 +1019,11 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("resync", &Core::resync)
       .def("set_forecast", &Core::set_forecast)
       .def("clear_forecast", &Core::clear_forecast)
+      .def("set_soft", &Core::set_soft)
+      .def("s1", &Core::s1)
+      .def("c1", &Core::c1)
+      .def("has_soft", &Core::has_soft)
+      .def("tier_victims", &Core::tier_victims)
       .def("recompute", &Core::recompute)
       .def("on_step", &Core::on_step)
       .def("begin_layer", &Core::begin_layer)
