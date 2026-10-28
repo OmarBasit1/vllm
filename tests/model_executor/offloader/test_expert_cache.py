@@ -3175,6 +3175,7 @@ from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
     HorizonOPTEviction,
     HorizonOPTLFUEviction,
     ShadowEviction,
+    soft_merge,
 )
 
 
@@ -3204,9 +3205,7 @@ def _fc_drive(cache, schedule, installs=None, buckets=None):
     for i, (layer, gids) in enumerate(schedule):
         if installs and i in installs:
             mask, t0, *soft = installs[i]
-            cache.eviction.on_forecast(mask, t0, cache._tick)
-            if soft:
-                cache.eviction.on_forecast_soft(soft[0])
+            cache.eviction.on_forecast(mask, t0, cache._tick, **({"soft": soft[0]} if soft else {}))
         name = f"layer.{layer}"
         res = {g for g in gids if cache.is_resident(name, g)}
         hits.append(tuple(g in res for g in gids))
@@ -3469,8 +3468,7 @@ def test_horizon_opt_soft_tier_next_step_code_and_drop():
     ev.bind_num_experts(E)
     ev.bind_num_layers(L)
     mask, soft = _soft_install({(0, 1): {0: 20, 1: 3}, (1, 2): {0: 9}, (1, 3): {0: 30}}, L, E)
-    ev.on_forecast(mask, t0=10, now_tick=10)
-    ev.on_forecast_soft(soft)
+    ev.on_forecast(mask, t0=10, now_tick=10, soft=soft)
     ctx = EvictionContext(cur_layer_idx=0, num_layers=L, tick=11, max_freq=1)
     kid = np.array([1, E + 2, E + 3, 0])
     f = VictimFeatures(last_used=np.array([4.0, 2.0, 5.0, 7.0]), key_id=kid)
@@ -3480,12 +3478,25 @@ def test_horizon_opt_soft_tier_next_step_code_and_drop():
     ev.on_step(1, 12)  # layer 0's depth-0 step (tick 11) has run: (0, 1) is top-8 now
     s = ev.score([None] * 4, f, ctx)
     assert s[0] == ev._OFF - 13 and np.argsort(s).tolist() == [3, 2, 1, 0]
-    with pytest.raises(ValueError):
-        ev.on_forecast_soft(_soft_install({(0, 1): {1: 12}}, L, E)[1])  # top-8 step
+    # rebuild: a code at a top-8 step is ignored (the top-8 wins)
+    ev.on_forecast(mask, t0=10, now_tick=12, soft=_soft_install({(0, 1): {1: 12}}, L, E)[1])
+    assert ev.score([None] * 4, f, ctx).tolist() == [ev._OFF - 13, 2.0, 5.0, 7.0]
     ev.on_forecast(mask, t0=12, now_tick=12)
     assert ev._s1 is None
     s = ev.score([None] * 4, f, ctx)
     assert s.tolist()[1:] == [2.0, 5.0, 7.0]
+
+
+def test_soft_merge_best_code_per_request_top8_wins():
+    rows = np.zeros((3, 2, 4), np.uint8)
+    rows[0, 0, 0], rows[1, 0, 0] = 20, 12
+    rows[1, 1, 1] = 25
+    rows[2, 0, 2] = 9
+    rows[0, 0, 3], rows[2, 1, 3] = 10, 13  # step 0 of key 3 is top-8
+    top8 = np.array([0, 0, 0, 0b01], np.uint16)
+    out = soft_merge(rows, top8)
+    assert out.tolist() == [[12, 0, 9, 0], [0, 25, 0, 13]]
+    assert soft_merge(rows[:0], top8).tolist() == [[0] * 4, [0] * 4]
 
 
 def _ref_belady(sched, capacity):
@@ -3707,9 +3718,8 @@ def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
             if forecasts and (i, layer_idx) in forecasts:
                 fc = forecasts[(i, layer_idx)]
                 mask, soft = fc if isinstance(fc, tuple) else (fc, None)
-                cache.eviction.on_forecast(mask, t0, cache._tick)
-                if soft is not None:
-                    cache.eviction.on_forecast_soft(soft)
+                cache.eviction.on_forecast(mask, t0, cache._tick,
+                                           **({"soft": soft} if soft is not None else {}))
             if probs and (i, layer_idx) in probs:
                 cache.eviction.on_forecast_probs(*probs[(i, layer_idx)])
             for _ in off.iter_expert_waves(m, topk.to(DEVICE)):
@@ -3903,12 +3913,17 @@ def test_native_core_matches_python_path_soft_tier(monkeypatch):
     g = np.random.default_rng(6)
     forecasts = {}
     for key, mask in _tie_free_forecasts(steps, L, E, E, seed=5).items():
-        soft = np.zeros((4, L * E), np.uint8)
+        # two requests' rows: min code wins, codes at top-8 steps are ignored
+        soft = np.zeros((2, 4, L * E), np.uint8)
         for layer in range(L):
             for d in range(4):
                 free = [e for e in range(E) if not (mask[layer * E + e] >> d) & 1]
                 for e in g.choice(free, 6, replace=False):
-                    soft[d, layer * E + e] = g.integers(9, 33)
+                    soft[g.integers(2), d, layer * E + e] = g.integers(9, 33)
+                    if g.random() < 0.3:
+                        soft[g.integers(2), d, layer * E + e] = g.integers(9, 33)
+                top = [e for e in range(E) if (mask[layer * E + e] >> d) & 1]
+                soft[g.integers(2), d, layer * E + top[0]] = g.integers(9, 33)
         forecasts[key] = (mask, soft)
     knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1"}
     base = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(), forecasts)

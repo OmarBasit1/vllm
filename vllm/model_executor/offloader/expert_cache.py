@@ -1000,6 +1000,23 @@ _FC_SOFT = 2.0e15
 _FC_CODE_STEP = float(1 << 34)
 
 
+def soft_merge(rows: np.ndarray, top8: np.ndarray) -> np.ndarray:
+    """Per-request soft codes (n, steps, keys) uint8 -> the block's (steps,
+    keys): the best (lowest) code per step and key, 0 where none or where the
+    step is in the key's top-8 mask `top8` (the top-8 wins)."""
+    if rows.shape[0]:
+        # uint8 wrap: 0 -> 255 before the min, back to 0 after
+        out = rows[0] - np.uint8(1)
+        for r in rows[1:]:
+            np.minimum(out, r - np.uint8(1), out=out)
+        out += np.uint8(1)
+    else:
+        out = np.zeros(rows.shape[1:], np.uint8)
+    for j in range(out.shape[0]):
+        out[j][(top8 >> j) & 1 == 1] = 0
+    return out
+
+
 def _lowest_bit_table() -> np.ndarray:
     """uint16 -> index of its lowest set bit (16 for 0)."""
     v = np.arange(1 << _FC_MAX_DEPTHS, dtype=np.int64)
@@ -1049,16 +1066,19 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
     equals ordering by `-(tick - now)`, and since it exceeds any `last_used`,
     one `fmax(q[kid], last_used)` scores both tiers.
 
-    Soft tier (`on_forecast_soft`, simulator `score_hopt_w_rank`): per step
+    Soft tier (`on_forecast(..., soft=)`, simulator `score_hopt_w_rank`): per step
     and key the best rank code 9..32 of the forecast's top-32, for steps
     outside the top-8 mask. A key whose next usable predicted step is soft
     scores between the unpredicted keys and the top-8 (deepest code first,
-    then LRU); `_s1`/`_c1` hold that step as `_OFF - tick` and its code. The
-    top-8 tables (`_q1`/`_q2`, prefetch, `next_tick`) are unchanged.
+    then LRU); `_s1`/`_c1` hold that step as `_OFF - tick` and its code (with
+    the native core: its eviction tables `_qe`/`_sa`, score = fmax(last_used +
+    sa, qe)). The top-8 tables (`_q1`/`_q2`, prefetch, `next_tick`) are
+    unchanged.
     """
 
     features = frozenset({"key_id", "last_used"})
     _OFF = -_FC_NEG_BIG
+    accepts_soft = True
 
     def __init__(self, tiebreak_key_id: bool = False) -> None:
         # Offline only (Gate 2b): break score ties by lower key id first, the
@@ -1081,6 +1101,8 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         self._s2: np.ndarray | None = None
         self._c1: np.ndarray | None = None
         self._c2: np.ndarray | None = None
+        self._qe: np.ndarray | None = None  # native soft eviction tables
+        self._sa: np.ndarray | None = None
         self.soft_installs = 0
 
     def bind_num_experts(self, num_experts: int) -> None:
@@ -1096,24 +1118,30 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         (tick, key id) entries; `_recomputed_at`/`_prev_layer` go stale."""
         self._native = core
         self._nq = (core.q1(), core.q2())
-        self._ns = (core.s1(), core.c1())
+        self._ns = (core.qe(), core.sa())
         if self._mask is not None:
-            core.set_forecast(self._mask.reshape(-1), self._t0, self._recomputed_at - 1)
-            self._q1, self._q2 = self._nq
             if self._soft is not None:
-                rows = self._soft[:_FC_MAX_DEPTHS]
-                core.set_soft(rows.reshape(-1), rows.shape[0])
-                self._s1, self._c1 = self._ns
+                core.set_forecast_soft(self._mask.reshape(-1), self._soft[:_FC_MAX_DEPTHS],
+                                       1, _FC_MAX_DEPTHS, self._t0, self._recomputed_at - 1)
+                self._s1 = self._s2 = self._c1 = self._c2 = None
+                self._qe, self._sa = self._ns
+            else:
+                core.set_forecast(self._mask.reshape(-1), self._t0, self._recomputed_at - 1)
+            self._q1, self._q2 = self._nq
 
     @property
     def has_block(self) -> bool:
         return self._mask is not None
 
-    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int,
+                    soft: np.ndarray | None = None) -> None:
         """Install (or rebuild) the in-force block. `now_tick` is the tick of
         the last executed layer-step, so the earliest tick still usable is
         `now_tick + 1`: depth entries of already-executed layers are dropped,
-        which is how a late install is honoured."""
+        which is how a late install is honoured. `soft`: the block's soft
+        tier, (n, steps <= 16, L*E) uint8, per kept request the rank code
+        9..32 per step and key, 0 where none, merged by `soft_merge` (a
+        (steps, L*E) array is one request); without it, none."""
         E, L = self._num_experts, self._num_layers
         assert E is not None and L is not None
         if mask.shape != (L * E,):
@@ -1121,47 +1149,42 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         self._mask = mask.astype(np.uint16).reshape(L, E)
         self._t0 = int(t0)
         self._drop_soft()
+        rows = None
+        if soft is not None:
+            if type(self) is not HorizonOPTEviction or self.tiebreak_key_id:
+                raise NotImplementedError("soft tier: LRU unpredicted order only")
+            rows = np.ascontiguousarray(soft, dtype=np.uint8)
+            if rows.ndim == 2:
+                rows = rows[None]
+            if rows.ndim != 3 or rows.shape[2] != L * E or rows.shape[1] > _FC_MAX_DEPTHS:
+                raise ValueError(f"soft codes shape {rows.shape}")
+            self.soft_installs += 1
+            if not rows.shape[0]:
+                rows = None
         if self._native is not None:
-            self._native.set_forecast(self._mask.reshape(-1), self._t0, now_tick)
+            if rows is not None:
+                self._native.set_forecast_soft(self._mask.reshape(-1), rows, rows.shape[0],
+                                               rows.shape[1], self._t0, now_tick)
+                self._qe, self._sa = self._ns
+            else:
+                self._native.set_forecast(self._mask.reshape(-1), self._t0, now_tick)
             self._q1, self._q2 = self._nq
             if self._shadow is not None:
-                self._shadow.on_forecast(mask, t0, now_tick)
+                self._shadow.on_forecast(mask, t0, now_tick, soft=soft)
             return
+        if rows is not None:
+            codes = soft_merge(rows, self._mask.reshape(-1))
+            smask = np.zeros(L * E, np.uint16)
+            for j in range(codes.shape[0]):
+                smask |= (codes[j] != 0).astype(np.uint16) << np.uint16(j)
+            self._soft = np.zeros((_FC_MAX_DEPTHS + 1, L * E), np.uint8)
+            self._soft[: codes.shape[0]] = codes
+            self._smask = smask.reshape(L, E)
         self._recompute(now_tick + 1)
-
-    def on_forecast_soft(self, codes: np.ndarray) -> None:
-        """Soft tier of the block `on_forecast` just installed (dropped by the
-        next one): `codes` (steps <= 16, L*E) uint8, the best rank code 9..32
-        per step and key, 0 where none; steps in the key's top-8 mask must
-        be 0."""
-        if type(self) is not HorizonOPTEviction or self.tiebreak_key_id:
-            raise NotImplementedError("soft tier: LRU unpredicted order only")
-        E, L = self._num_experts, self._num_layers
-        assert E is not None and L is not None and self._mask is not None
-        codes = np.ascontiguousarray(codes, dtype=np.uint8)
-        S = codes.shape[0]
-        if codes.ndim != 2 or codes.shape[1] != L * E or S > _FC_MAX_DEPTHS:
-            raise ValueError(f"soft codes shape {codes.shape}")
-        self.soft_installs += 1
-        if self._native is not None:
-            self._native.set_soft(codes.reshape(-1), S)
-            self._soft = codes
-            self._s1, self._c1 = self._ns
-            if self._shadow is not None:
-                self._shadow.on_forecast_soft(codes)
-            return
-        smask = np.zeros(L * E, np.uint16)
-        for j in range(S):
-            smask |= (codes[j] != 0).astype(np.uint16) << np.uint16(j)
-        if (smask & self._mask.reshape(-1)).any():
-            raise ValueError("soft step in the top-8 mask")
-        self._soft = np.zeros((_FC_MAX_DEPTHS + 1, L * E), np.uint8)
-        self._soft[:S] = codes
-        self._smask = smask.reshape(L, E)
-        self._recompute_soft(self._recomputed_at)
 
     def _drop_soft(self) -> None:
         self._soft = self._smask = self._s1 = self._s2 = self._c1 = self._c2 = None
+        self._qe = self._sa = None
 
     def clear_forecast(self) -> None:
         self._mask = self._q1 = self._q2 = None
@@ -1270,6 +1293,9 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
             return np.where(np.isnan(q), base, (q - self._OFF) * 16384.0 + kid)
         if self._q1 is None:
             return unpred
+        if self._qe is not None:
+            assert self._sa is not None
+            return np.fmax(unpred + self._sa[kid], self._qe[kid])
         q = self._q1[kid]
         out = np.fmax(q, unpred)
         if self._s1 is not None:
@@ -1768,15 +1794,12 @@ class ShadowEviction(VectorizedEvictionPolicy):
             if hasattr(ev, "bind_capacity"):
                 ev.bind_capacity(capacity)
 
-    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int,
+                    soft: np.ndarray | None = None) -> None:
+        kw = {} if soft is None else {"soft": soft}
         for ev in self._both():
             if hasattr(ev, "on_forecast"):
-                ev.on_forecast(mask, t0, now_tick)
-
-    def on_forecast_soft(self, codes: np.ndarray) -> None:
-        for ev in self._both():
-            if hasattr(ev, "on_forecast_soft"):
-                ev.on_forecast_soft(codes)
+                ev.on_forecast(mask, t0, now_tick, **kw)
 
     @property
     def has_block(self) -> bool:

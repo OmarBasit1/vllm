@@ -5365,7 +5365,7 @@ class GPUModelRunner(
         # between the unpredicted keys and the top-8; eviction only
         soft_top = int(env.get("VLLM_EC_FC_SOFT_TOP", "0"))
         if soft_top:
-            if not callable(getattr(sink, "on_forecast_soft", None)):
+            if not getattr(sink, "accepts_soft", False):
                 raise ValueError(f"VLLM_EC_FC_SOFT_TOP needs a soft-tier sink, got {sink!r}")
             if env.get("VLLM_EC_FC_PREFETCH", "0") == "1":
                 raise ValueError("VLLM_EC_FC_SOFT_TOP is eviction only: set VLLM_EC_FC_PREFETCH=0")

@@ -22,10 +22,13 @@
 // the same order as `_scores`; prefetch = `_mil_prefetch_issue`'s candidates
 // through `load`'s free-slot order and victim rule, one batched copy.
 //
-// Horizon-OPT soft tier (`set_soft`, simulator `hopt_w_rank`): ranks 9..32 of
+// Horizon-OPT soft tier (`set_forecast_soft`, simulator `hopt_w_rank`): ranks 9..32 of
 // the forecast's top-32 form a tier between the unpredicted keys and the
 // top-8. A key's tier is that of its next usable predicted step; inside the
 // soft tier the deepest rank code goes first, then the least recently used.
+// Per key the core keeps the first usable soft step (`sd_`) and two eviction
+// tables, so a score is fmax(last_used + sa, qe): one add more than plain
+// horizon-OPT.
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
@@ -34,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <stdexcept>
@@ -128,15 +132,15 @@ class Core {
     q2p_ = static_cast<double*>(q2_.mutable_data());
     std::fill(q1p_, q1p_ + K_, kNaN);
     std::fill(q2p_, q2p_ + K_, kNaN);
-    s1_ = py::array_t<double>(K_);
-    s2_ = py::array_t<double>(K_);
-    c1_ = py::array_t<double>(K_);
-    c2_ = py::array_t<double>(K_);
-    s1p_ = static_cast<double*>(s1_.mutable_data());
-    s2p_ = static_cast<double*>(s2_.mutable_data());
-    c1p_ = static_cast<double*>(c1_.mutable_data());
-    c2p_ = static_cast<double*>(c2_.mutable_data());
-    drop_soft();
+    qe_ = py::array_t<double>(K_);
+    sa_ = py::array_t<double>(K_);
+    qep_ = static_cast<double*>(qe_.mutable_data());
+    sap_ = static_cast<double*>(sa_.mutable_data());
+    std::fill(qep_, qep_ + K_, kNaN);
+    std::fill(sap_, sap_ + K_, 0.0);
+    scode_.assign(int64_t(kMaxDepths + 1) * K_, 0);  // row kMaxDepths stays 0
+    smask_.assign(K_, 0);
+    sd_.assign(K_, uint8_t(kMaxDepths));
     resync();
   }
 
@@ -189,13 +193,32 @@ class Core {
 
   // -- horizon-OPT tables ---------------------------------------------------
   void set_forecast(py::array mask, int64_t t0, int64_t now_tick) {
+    install(mask, t0, now_tick, nullptr, 0, 0);
+  }
+
+  // `set_forecast` with the block's soft tier: `codes` (n_rows, n_steps, K)
+  // uint8, per kept request the rank code (9..32) per step and key, 0 where
+  // none. Rows merge by the best (lowest) code; a step in the key's top-8
+  // mask keeps the top-8 (its code is ignored). The next install drops it.
+  void set_forecast_soft(py::array mask, py::array codes, int n_rows, int n_steps,
+                         int64_t t0, int64_t now_tick) {
+    if (n_rows < 1 || n_steps < 0 || n_steps > kMaxDepths ||
+        codes.size() != int64_t(n_rows) * n_steps * K_)
+      throw std::invalid_argument("soft codes size");
+    auto c = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(codes);
+    install(mask, t0, now_tick, c.data(), n_rows, n_steps);
+  }
+
+  void install(py::array mask, int64_t t0, int64_t now_tick, const uint8_t* soft,
+               int n_rows, int n_steps) {
     if (mask.size() != K_) throw std::invalid_argument("forecast mask size");
     mask_.resize(K_);
     auto m = py::array_t<uint16_t, py::array::c_style | py::array::forcecast>::ensure(mask);
     std::copy(m.data(), m.data() + K_, mask_.begin());
     t0_ = t0;
     has_block_ = true;
-    drop_soft();
+    soft_ = soft != nullptr;
+    if (soft_) load_soft(soft, n_rows, n_steps);
     recompute(now_tick + 1);
     // entries by (tick, key id): bucket b = d * L + l has tick t0 + 1 + b
     const int nb = kMaxDepths * L_;
@@ -228,29 +251,30 @@ class Core {
     drop_soft();
   }
 
-  // Soft tier of the block `set_forecast` just installed: `codes` (n_steps,
-  // K) uint8, the best rank code (9..32) per step and key, 0 where none; a
-  // step in the key's top-8 mask must be 0. The next `set_forecast` drops it.
-  void set_soft(py::array codes, int n_steps) {
-    if (!has_block_) throw std::logic_error("ec_core: set_soft without a block");
-    if (n_steps < 0 || n_steps > kMaxDepths || codes.size() != n_steps * K_)
-      throw std::invalid_argument("soft codes size");
-    auto c = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(codes);
-    const uint8_t* src = c.data();
-    scode_.assign(K_ * kMaxDepths, 0);
-    smask_.assign(K_, 0);
-    for (int j = 0; j < n_steps; ++j) {
-      const uint8_t* row = src + int64_t(j) * K_;
-      for (int64_t k = 0; k < K_; ++k) {
-        if (!row[k]) continue;
-        scode_[k * kMaxDepths + j] = row[k];
-        smask_[k] |= uint16_t(1u << j);
+  // scode_ (step-major) = the rows' best code, smask_ = its steps outside
+  // the top-8 mask; one pass over the keys
+  void load_soft(const uint8_t* src, int n_rows, int n_steps) {
+    const int64_t rs = int64_t(n_steps) * K_;
+    if (n_rows == 1) {
+      std::memcpy(scode_.data(), src, size_t(rs));
+    } else {
+      // uint8 wrap: 0 -> 255 before the min, back to 0 after
+      std::memcpy(scode_.data(), src, size_t(rs));
+      uint8_t* d = scode_.data();
+      for (int r = 1; r < n_rows; ++r) {
+        const uint8_t* q = src + r * rs;
+        for (int64_t i = 0; i < rs; ++i)
+          d[i] = uint8_t(std::min<uint8_t>(uint8_t(d[i] - 1u), uint8_t(q[i] - 1u)) + 1u);
       }
     }
-    for (int64_t k = 0; k < K_; ++k)
-      if (smask_[k] & mask_[k]) throw std::invalid_argument("ec_core: soft step in the top-8 mask");
-    soft_ = true;
-    recompute_soft(recomputed_at_);
+    uint16_t* sm = smask_.data();
+    const uint16_t* mk = mask_.data();
+    for (int64_t k = 0; k < K_; ++k) sm[k] = 0;
+    for (int j = 0; j < n_steps; ++j) {
+      const uint8_t* row = scode_.data() + int64_t(j) * K_;
+      for (int64_t k = 0; k < K_; ++k) sm[k] |= uint16_t(uint16_t(row[k] != 0) << j);
+    }
+    for (int64_t k = 0; k < K_; ++k) sm[k] &= uint16_t(~mk[k]);
   }
 
   // HorizonOPTEviction._recompute
@@ -268,32 +292,43 @@ class Core {
         q1p_[o + e] = m1 ? off - double(__builtin_ctz(m1)) * L_ : kNaN;
         q2p_[o + e] = m2 ? off - double(__builtin_ctz(m2)) * L_ : kNaN;
       }
+      if (soft_) soft_layer(o, keep);
     }
-    if (soft_) recompute_soft(threshold);
     recomputed_at_ = threshold;
   }
 
-  // `recompute` over the soft steps: s1/s2 = kOff - first/second usable soft
-  // tick (NaN if none), c1/c2 their codes.
-  void recompute_soft(int64_t threshold) {
-    for (int l = 0; l < L_; ++l) {
-      const int64_t base = t0_ + 1 + l;
-      int64_t dmin = -floordiv(base - threshold, L_);
-      dmin = std::min<int64_t>(std::max<int64_t>(dmin, 0), kMaxDepths);
-      const uint32_t keep = dmin >= kMaxDepths ? 0u : (0xFFFFu & ~((1u << dmin) - 1u));
-      const double off = kOff - double(base);
-      for (int e = 0; e < E_; ++e) {
-        const int64_t k = int64_t(l) * E_ + e;
-        const uint32_t m1 = smask_[k] & keep;
-        const uint32_t m2 = m1 & (m1 - 1);
-        const int d1 = m1 ? __builtin_ctz(m1) : 0, d2 = m2 ? __builtin_ctz(m2) : 0;
-        s1p_[k] = m1 ? off - double(d1) * L_ : kNaN;
-        c1p_[k] = m1 ? double(scode_[k * kMaxDepths + d1]) : 0.0;
-        s2p_[k] = m2 ? off - double(d2) * L_ : kNaN;
-        c2p_[k] = m2 ? double(scode_[k * kMaxDepths + d2]) : 0.0;
-      }
+  // Soft tables of one layer's keys (after its q1): sd = first usable soft
+  // step (kMaxDepths if none); soft iff it comes before the first usable
+  // top-8 step (steps are disjoint), then qe = NaN, sa = kSoft - code *
+  // kCodeStep, else qe = q1, sa = 0. Branch-free.
+  void soft_layer(int64_t o, uint32_t keep) {
+    static const double nan_add[2] = {0.0, kNaN};
+    const uint16_t* sm = smask_.data() + o;
+    const uint16_t* mk = mask_.data() + o;
+    uint8_t* sd = sd_.data() + o;
+    const double* q1 = q1p_ + o;
+    double* qe = qep_ + o;
+    double* sa = sap_ + o;
+    const uint8_t* code = scode_.data() + o;
+    for (int e = 0; e < E_; ++e) {
+      const int d = __builtin_ctz((sm[e] & keep) | (1u << kMaxDepths));
+      const int d8 = __builtin_ctz((mk[e] & keep) | (1u << kMaxDepths));
+      const int soft = d < d8;
+      sd[e] = uint8_t(d);
+      qe[e] = q1[e] + nan_add[soft];
+      sa[e] = double(soft) * (kSoft - double(code[int64_t(d) * K_ + e]) * kCodeStep);
     }
   }
+
+  // one key's soft tables from sd and q1 (layer `l`), after a consumed step
+  void retier(int64_t k, int l) {
+    const int d = sd_[k];
+    const bool soft = d < kMaxDepths &&
+                      !(q1p_[k] >= kOff - double(t0_ + 1 + l) - double(d) * L_);
+    qep_[k] = soft ? kNaN : q1p_[k];
+    sap_[k] = soft ? kSoft - double(scode_[int64_t(d) * K_ + k]) * kCodeStep : 0.0;
+  }
+
 
   // HorizonOPTEviction.on_step
   void on_step(int layer, int64_t tick) {
@@ -306,19 +341,27 @@ class Core {
       const double done = kOff - double(tick - 1);
       double* q1 = q1p_ + int64_t(prev) * E_;
       const double* q2 = q2p_ + int64_t(prev) * E_;
-      for (int e = 0; e < E_; ++e) {
-        if (q1[e] == done) q1[e] = q2[e];
-      }
-      if (soft_) {
-        double* s1 = s1p_ + int64_t(prev) * E_;
-        double* c1 = c1p_ + int64_t(prev) * E_;
-        const double* s2 = s2p_ + int64_t(prev) * E_;
-        const double* c2 = c2p_ + int64_t(prev) * E_;
+      if (!soft_) {
         for (int e = 0; e < E_; ++e) {
-          if (s1[e] == done) {
-            s1[e] = s2[e];
-            c1[e] = c2[e];
+          if (q1[e] == done) q1[e] = q2[e];
+        }
+      } else {
+        // the soft step layer `prev` just ran (none if tick - 1 is not one)
+        const int64_t rel = tick - 1 - (t0_ + 1 + prev);
+        const int d0 = rel >= 0 && rel % L_ == 0 && rel / L_ < kMaxDepths ? int(rel / L_) : -1;
+        const uint32_t above = d0 < 0 ? 0u : 0xFFFFu & ~((2u << d0) - 1u);
+        const int64_t o = int64_t(prev) * E_;
+        for (int64_t k = o; k < o + E_; ++k) {
+          bool ch = false;
+          if (q1p_[k] == done) {
+            q1p_[k] = q2p_[k];
+            ch = true;
           }
+          if (sd_[k] == d0) {
+            sd_[k] = uint8_t(__builtin_ctz((smask_[k] & above) | (1u << kMaxDepths)));
+            ch = true;
+          }
+          if (ch) retier(k, prev);
         }
       }
     }
@@ -410,7 +453,7 @@ class Core {
       for (int s = 0; s < P_; ++s) {
         if (!occ_[s] || pin_[s]) continue;
         double sc = slu_[s];
-        if (sq) sc = soft_score(skid_[s], sc);
+        if (sq) sc = std::fmax(sc + sap_[skid_[s]], qep_[skid_[s]]);
         else if (q) sc = std::fmax(q1p_[skid_[s]], sc);
         cand_.emplace_back(sc, s);
       }
@@ -641,8 +684,8 @@ class Core {
   // -- views / introspection --------------------------------------------------
   py::array q1() { return q1_; }
   py::array q2() { return q2_; }
-  py::array s1() { return s1_; }
-  py::array c1() { return c1_; }
+  py::array qe() { return qe_; }
+  py::array sa() { return sa_; }
   bool has_soft() const { return soft_; }
   // horizon-OPT demand victims by tier: (unpredicted, soft, top-8)
   py::tuple tier_victims() const {
@@ -734,18 +777,7 @@ class Core {
   // Up to `n` free slots (only while the pool is filling), lowest first
   // (`load`'s `list(free set)` order) or highest first (`fc_prefetch_load`
   // pops that list).
-  void drop_soft() {
-    soft_ = false;
-    std::fill(s1p_, s1p_ + K_, kNaN);
-    std::fill(s2p_, s2p_ + K_, kNaN);
-  }
-
-  // `HorizonOPTEviction.score` with a soft tier; `lu` = last_used
-  double soft_score(int64_t kid, double lu) const {
-    const double q1 = q1p_[kid], s1 = s1p_[kid];
-    if (!std::isnan(s1) && !(q1 >= s1)) return kSoft - c1p_[kid] * kCodeStep + lu;
-    return std::fmax(q1, lu);
-  }
+  void drop_soft() { soft_ = false; }
 
   void free_slots(size_t n, std::vector<int32_t>& out, bool highest_first = false) {
     if (n_occ_ >= P_) return;
@@ -987,9 +1019,10 @@ class Core {
   // soft tier
   bool soft_ = false;
   std::vector<uint16_t> smask_;
-  std::vector<uint8_t> scode_;
-  py::array_t<double> s1_, s2_, c1_, c2_;
-  double *s1p_ = nullptr, *s2p_ = nullptr, *c1p_ = nullptr, *c2p_ = nullptr;
+  std::vector<uint8_t> scode_;  // (kMaxDepths + 1, K) step-major
+  std::vector<uint8_t> sd_;
+  py::array_t<double> qe_, sa_;
+  double *qep_ = nullptr, *sap_ = nullptr;
   int64_t tier_vict_[3] = {0, 0, 0};
   std::vector<int32_t> bstart_, ent_;
   // per-call scratch
@@ -1024,9 +1057,9 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("resync", &Core::resync)
       .def("set_forecast", &Core::set_forecast)
       .def("clear_forecast", &Core::clear_forecast)
-      .def("set_soft", &Core::set_soft)
-      .def("s1", &Core::s1)
-      .def("c1", &Core::c1)
+      .def("set_forecast_soft", &Core::set_forecast_soft)
+      .def("qe", &Core::qe)
+      .def("sa", &Core::sa)
       .def("has_soft", &Core::has_soft)
       .def("tier_victims", &Core::tier_victims)
       .def("recompute", &Core::recompute)

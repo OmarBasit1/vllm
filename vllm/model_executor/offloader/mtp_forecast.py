@@ -334,26 +334,6 @@ def depth_masks_and_codes(
     return (sel << shifts).sum(1, dtype=torch.int32), torch.where(out == 255, 0, out)
 
 
-def soft_step_codes(codes: np.ndarray, keep: np.ndarray, top8: np.ndarray) -> np.ndarray:
-    """Per-request step codes (n, steps, NUM_KEYS) -> the block's soft tier
-    (steps, NUM_KEYS) uint8: the kept requests' best (lowest) code; 0 where
-    none or where the step is in the block's top-8 mask `top8`."""
-    rows = np.flatnonzero(keep)
-    if len(rows) == 1:
-        out = codes[rows[0]].copy()
-    elif len(rows):
-        # uint8 wrap: 0 -> 255 before the min, back to 0 after
-        out = codes[rows[0]] - np.uint8(1)
-        for r in rows[1:]:
-            np.minimum(out, codes[r] - np.uint8(1), out=out)
-        out += np.uint8(1)
-    else:
-        out = np.zeros(codes.shape[1:], np.uint8)
-    for j in range(out.shape[0]):
-        out[j][(top8 >> j) & 1 == 1] = 0
-    return out
-
-
 def depth_probs(logits: torch.Tensor, h_use: int) -> torch.Tensor:
     """(B, T, 40, 256) logits -> (B, NUM_KEYS) float32: per request, the
     sigmoid probabilities of depths `0 .. h_use-1` summed, each layer row
@@ -727,11 +707,10 @@ class ForecastManager:
         if self.sidecar is not None:
             self.sidecar.add(f"r{b.seq}", b.masks.reshape(-1))
         b.mask_id = self._new_mask_id(mask)
-        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.sink.on_forecast(mask, b.t0, now_tick, **self._soft_kw(b))
         if b.probs is not None:
             self.sink.on_forecast_probs(  # type: ignore[attr-defined]
                 sum_probs(b.probs, b.keep), b.probs[b.keep])
-        self._install_soft(b, mask)
         self.in_force = b
         lag = now_tick - b.t0
         h = self.stats["install_lag_hist"]
@@ -750,12 +729,13 @@ class ForecastManager:
         })
         return True
 
-    def _install_soft(self, b: _Block, mask: np.ndarray) -> None:
+    def _soft_kw(self, b: _Block) -> dict[str, np.ndarray]:
+        """`on_forecast`'s soft tier: the kept requests' step codes (the sink
+        merges them)."""
         if b.soft is None or b.keep is None:
-            return
-        self.sink.on_forecast_soft(  # type: ignore[attr-defined]
-            soft_step_codes(b.soft, b.keep, mask))
+            return {}
         self.stats["soft_installs"] = self.stats.get("soft_installs", 0) + 1
+        return {"soft": b.soft if b.keep.all() else b.soft[b.keep]}
 
     def retire(self) -> None:
         """7H: forecasting paused (depth controller "off" mode): drop the
@@ -785,11 +765,10 @@ class ForecastManager:
         b.keep[removed] = False
         mask = or_masks(b.masks, b.keep)
         b.mask_id = self._new_mask_id(mask)
-        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.sink.on_forecast(mask, b.t0, now_tick, **self._soft_kw(b))
         if b.probs is not None:
             self.sink.on_forecast_probs(  # type: ignore[attr-defined]
                 sum_probs(b.probs, b.keep), b.probs[b.keep])
-        self._install_soft(b, mask)
         self.stats["rebuilds"] += 1
         self._emit({
             "type": "fc_rebuild",

@@ -173,26 +173,6 @@ def test_depth_masks_and_codes_ranks_9_to_32():
     assert one.shape == (2, 1, L * E)
 
 
-def test_soft_step_codes_best_code_per_request():
-    """The kept requests merge by the best (lowest) code; dropped requests
-    and the block's top-8 steps give none."""
-    K = 6
-    codes = np.zeros((3, 3, K), np.uint8)
-    codes[0, 0, 0], codes[1, 0, 0] = 20, 12
-    codes[1, 1, 1] = 25
-    codes[2, 0, 2] = 9  # request dropped
-    codes[0, 2, 3] = 11
-    codes[0, 0, 4], codes[0, 1, 4] = 10, 13  # step 0 is top-8 for key 4
-    top8 = np.zeros(K, np.uint16)
-    top8[4] = 0b001
-    out = mf.soft_step_codes(codes, np.array([True, True, False]), top8)
-    want = np.zeros((3, K), np.uint8)
-    want[0, 0], want[1, 1], want[2, 3], want[1, 4] = 12, 25, 11, 13
-    assert out.dtype == np.uint8 and np.array_equal(out, want)
-    one = mf.soft_step_codes(codes, np.array([False, False, True]), top8)
-    assert one[0, 2] == 9 and one.sum() == 9
-
-
 def test_or_masks_and_truth_mask():
     m = np.array([[1, 0, 2], [4, 8, 0], [16, 0, 0]], np.uint16)
     assert mf.or_masks(m, np.array([True, False, True])).tolist() == [17, 0, 2]
@@ -245,11 +225,10 @@ class _Sink:
         self.calls = []
         self.soft = []
 
-    def on_forecast(self, mask, t0, now):
+    def on_forecast(self, mask, t0, now, soft=None):
         self.calls.append((mask.copy(), t0, now))
-
-    def on_forecast_soft(self, codes):
-        self.soft.append((len(self.calls), codes.copy()))
+        if soft is not None:
+            self.soft.append((len(self.calls), soft.copy()))
 
 
 def _mgr(n_d2h=2):
@@ -848,25 +827,22 @@ class _RandPredictor:
 
 def test_runtime_soft_tier_installs_after_each_block():
     """VLLM_EC_FC_SOFT_TOP: every install is followed by the soft tier of the
-    same block, ranks 9..32 of each (depth, layer) of the kept requests, with
-    the block's top-8 steps removed; without it the sink gets none."""
+    same block, the kept requests' codes for ranks 9..32 of each (depth,
+    layer); without it the sink gets none."""
     card = _card(h_model=2, n_hist=3, top_m=8)
     s = _Sim(card, soft_top=32, predictor=_RandPredictor(card.T))
     s.step([_prefill("a", 6), _prefill("b", 4, 300)])
     s.step([_decode("a", 500), _decode("b", 501)])
     s.step([_decode("a", 502), _decode("b", 503)])
     assert len(s.sink.calls) == 1 and [n for n, _ in s.sink.soft] == [1]
-    mask = s.sink.calls[0][0]
     lg = s.pred.out[0][:2, : card.h_use]
     order = lg.argsort(-1, descending=True)
     codes = torch.zeros(2, card.h_use, L, E, dtype=torch.uint8)
     codes.scatter_(-1, order[..., 8:32], torch.arange(9, 33, dtype=torch.uint8).expand(
         2, card.h_use, L, 24))
-    want = mf.soft_step_codes(codes.reshape(2, card.h_use, L * E).numpy(), np.ones(2, bool), mask)
     got = s.sink.soft[0][1]
-    assert got.shape == (card.h_use, L * E)
-    assert np.array_equal(got, want) and (got > 8).sum() > 1000
-    assert not ((mask[None, :] >> np.arange(card.h_use)[:, None]) & 1)[got > 0].any()
+    assert got.shape == (2, card.h_use, L * E) and (got > 8).sum() > 1000
+    assert np.array_equal(got, codes.reshape(2, card.h_use, L * E).numpy())
     plain = _Sim(card, predictor=_RandPredictor(card.T))
     for reqs in ([_prefill("a", 6)], [_decode("a", 500)], [_decode("a", 501)]):
         plain.step(reqs)
