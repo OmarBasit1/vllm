@@ -1049,8 +1049,8 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
     equals ordering by `-(tick - now)`, and since it exceeds any `last_used`,
     one `fmax(q[kid], last_used)` scores both tiers.
 
-    Soft tier (`on_forecast_soft`, simulator `score_hopt_w_rank`): per key
-    and step the best rank code 9..32 of the forecast's top-32, for steps
+    Soft tier (`on_forecast_soft`, simulator `score_hopt_w_rank`): per step
+    and key the best rank code 9..32 of the forecast's top-32, for steps
     outside the top-8 mask. A key whose next usable predicted step is soft
     scores between the unpredicted keys and the top-8 (deepest code first,
     then LRU); `_s1`/`_c1` hold that step as `_OFF - tick` and its code. The
@@ -1075,7 +1075,7 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         self._prev_layer: int | None = None
         self._native = None  # 7H N1: q1/q2 kept by the native core
         self._shadow: HorizonOPTEviction | None = None  # VLLM_EC_NATIVE_CHECK reference
-        self._soft: np.ndarray | None = None  # (L*E, 16) uint8 codes of the block
+        self._soft: np.ndarray | None = None  # (17, L*E) uint8 step codes, row 16 = 0
         self._smask: np.ndarray | None = None  # (L, E) uint16 soft steps
         self._s1: np.ndarray | None = None
         self._s2: np.ndarray | None = None
@@ -1101,7 +1101,8 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
             core.set_forecast(self._mask.reshape(-1), self._t0, self._recomputed_at - 1)
             self._q1, self._q2 = self._nq
             if self._soft is not None:
-                core.set_soft(self._soft.reshape(-1))
+                rows = self._soft[:_FC_MAX_DEPTHS]
+                core.set_soft(rows.reshape(-1), rows.shape[0])
                 self._s1, self._c1 = self._ns
 
     @property
@@ -1130,25 +1131,33 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
 
     def on_forecast_soft(self, codes: np.ndarray) -> None:
         """Soft tier of the block `on_forecast` just installed (dropped by the
-        next one): `codes` (L*E, 16) uint8, the best rank code 9..32 per key
-        and step, 0 where none; steps in the key's top-8 mask must be 0."""
+        next one): `codes` (steps <= 16, L*E) uint8, the best rank code 9..32
+        per step and key, 0 where none; steps in the key's top-8 mask must
+        be 0."""
         if type(self) is not HorizonOPTEviction or self.tiebreak_key_id:
             raise NotImplementedError("soft tier: LRU unpredicted order only")
         E, L = self._num_experts, self._num_layers
         assert E is not None and L is not None and self._mask is not None
-        codes = np.ascontiguousarray(codes, dtype=np.uint8).reshape(L * E, _FC_MAX_DEPTHS)
-        bits = (codes != 0).astype(np.uint16) << np.arange(_FC_MAX_DEPTHS, dtype=np.uint16)
-        smask = np.bitwise_or.reduce(bits, axis=1).astype(np.uint16)
-        if (smask & self._mask.reshape(-1)).any():
-            raise ValueError("soft step in the top-8 mask")
-        self._soft, self._smask = codes, smask.reshape(L, E)
+        codes = np.ascontiguousarray(codes, dtype=np.uint8)
+        S = codes.shape[0]
+        if codes.ndim != 2 or codes.shape[1] != L * E or S > _FC_MAX_DEPTHS:
+            raise ValueError(f"soft codes shape {codes.shape}")
         self.soft_installs += 1
         if self._native is not None:
-            self._native.set_soft(codes.reshape(-1))
+            self._native.set_soft(codes.reshape(-1), S)
+            self._soft = codes
             self._s1, self._c1 = self._ns
             if self._shadow is not None:
                 self._shadow.on_forecast_soft(codes)
             return
+        smask = np.zeros(L * E, np.uint16)
+        for j in range(S):
+            smask |= (codes[j] != 0).astype(np.uint16) << np.uint16(j)
+        if (smask & self._mask.reshape(-1)).any():
+            raise ValueError("soft step in the top-8 mask")
+        self._soft = np.zeros((_FC_MAX_DEPTHS + 1, L * E), np.uint8)
+        self._soft[:S] = codes
+        self._smask = smask.reshape(L, E)
         self._recompute_soft(self._recomputed_at)
 
     def _drop_soft(self) -> None:
@@ -1193,11 +1202,9 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         off = self._OFF - base
         self._s1 = (off - lbt[m1]).reshape(-1)
         self._s2 = (off - lbt[m2]).reshape(-1)
-        codes = np.concatenate(
-            [self._soft, np.zeros((self._soft.shape[0], 1), np.uint8)], axis=1)
-        rows = np.arange(codes.shape[0])
-        self._c1 = codes[rows, _LOWEST_BIT[m1].reshape(-1)].astype(np.float64)
-        self._c2 = codes[rows, _LOWEST_BIT[m2].reshape(-1)].astype(np.float64)
+        cols = np.arange(self._soft.shape[1])
+        self._c1 = self._soft[_LOWEST_BIT[m1].reshape(-1), cols].astype(np.float64)
+        self._c2 = self._soft[_LOWEST_BIT[m2].reshape(-1), cols].astype(np.float64)
 
     def on_step(self, layer: int, tick: int) -> None:
         """Called by `_GlobalExpertCache.bump` once per layer-step, after the

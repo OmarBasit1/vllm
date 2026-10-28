@@ -299,12 +299,21 @@ def soft_rank_codes(top_m: int, soft_top: int) -> torch.Tensor:
                           rounding_mode="floor")).to(torch.uint8)
 
 
+def soft_steps(h_use: int, verify: bool, verify_k: int | None) -> int:
+    """Steps a block's depths map to (`verify_step_masks`)."""
+    if not verify:
+        return h_use
+    return 1 if verify_k is None else -(-h_use // (verify_k + 1))
+
+
 def depth_masks_and_codes(
-    logits: torch.Tensor, top_m: int, soft_top: int, h_use: int, codes: torch.Tensor
+    logits: torch.Tensor, top_m: int, soft_top: int, h_use: int, codes: torch.Tensor,
+    verify: bool = False, verify_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`depth_masks` plus the soft tier from one top-`soft_top`: (B, h_use,
-    NUM_KEYS) uint8, `codes[rank - top_m]` for experts at 0-based rank
-    `top_m .. soft_top-1` of token `d`, layer `l`, else 0."""
+    """`depth_masks` plus the soft tier from one top-`soft_top`: (B, steps,
+    NUM_KEYS) uint8, per step (`soft_steps`) the best (lowest) of its depths'
+    codes, `codes[rank - top_m]` for experts at 0-based rank
+    `top_m .. soft_top-1` of token `d`, layer `l`; 0 if none."""
     B = logits.shape[0]
     idx = logits[:, :h_use].topk(soft_top, dim=-1).indices
     idx = idx + (torch.arange(NUM_LAYERS, device=logits.device) * NUM_EXPERTS).view(
@@ -314,30 +323,35 @@ def depth_masks_and_codes(
     sel.scatter_(2, idx[..., :top_m].flatten(2), 1)
     shifts = torch.arange(h_use, device=logits.device, dtype=torch.int32).view(1, -1, 1)
     deep = idx[..., top_m:]
-    out = torch.zeros(B, h_use, NUM_KEYS, dtype=torch.uint8, device=logits.device)
+    out = torch.full((B, h_use, NUM_KEYS), 255, dtype=torch.uint8, device=logits.device)
     out.scatter_(2, deep.flatten(2), codes.view(1, 1, 1, -1).expand_as(deep).flatten(2))
-    return (sel << shifts).sum(1, dtype=torch.int32), out
+    S = soft_steps(h_use, verify, verify_k)
+    if verify:
+        g = -(-h_use // S)
+        if S * g > h_use:
+            out = torch.cat([out, out.new_full((B, S * g - h_use, NUM_KEYS), 255)], 1)
+        out = out.view(B, S, g, NUM_KEYS).amin(2)
+    return (sel << shifts).sum(1, dtype=torch.int32), torch.where(out == 255, 0, out)
 
 
-def soft_step_codes(
-    codes: np.ndarray, keep: np.ndarray, top8: np.ndarray, verify: bool,
-    verify_k: int | None,
-) -> np.ndarray:
-    """Per-request depth codes (n, h_use, NUM_KEYS) -> the block's soft tier
-    (NUM_KEYS, MAX_DEPTHS) uint8: kept requests and the depths of one step
-    (`verify_step_masks`' mapping) merged by the best (lowest) code; 0 where
-    no code or where the step is in the block's top-8 mask `top8`."""
-    out = np.full((MAX_DEPTHS, codes.shape[2]), 255, np.uint8)
-    c = codes[keep]
-    if c.shape[0]:
-        best = np.where(c == 0, np.uint8(255), c).min(axis=0)
-        for d in range(best.shape[0]):
-            j = (d // (verify_k + 1) if verify_k is not None else 0) if verify else d
-            np.minimum(out[j], best[d], out=out[j])
-    out[out == 255] = 0
-    in_top8 = ((top8[None, :] >> np.arange(MAX_DEPTHS, dtype=np.uint16)[:, None]) & 1) == 1
-    out[in_top8] = 0
-    return np.ascontiguousarray(out.T)
+def soft_step_codes(codes: np.ndarray, keep: np.ndarray, top8: np.ndarray) -> np.ndarray:
+    """Per-request step codes (n, steps, NUM_KEYS) -> the block's soft tier
+    (steps, NUM_KEYS) uint8: the kept requests' best (lowest) code; 0 where
+    none or where the step is in the block's top-8 mask `top8`."""
+    rows = np.flatnonzero(keep)
+    if len(rows) == 1:
+        out = codes[rows[0]].copy()
+    elif len(rows):
+        # uint8 wrap: 0 -> 255 before the min, back to 0 after
+        out = codes[rows[0]] - np.uint8(1)
+        for r in rows[1:]:
+            np.minimum(out, codes[r] - np.uint8(1), out=out)
+        out += np.uint8(1)
+    else:
+        out = np.zeros(codes.shape[1:], np.uint8)
+    for j in range(out.shape[0]):
+        out[j][(top8 >> j) & 1 == 1] = 0
+    return out
 
 
 def depth_probs(logits: torch.Tensor, h_use: int) -> torch.Tensor:
@@ -701,7 +715,7 @@ class ForecastManager:
             # 7H: depths past the drafted ones came from zero rows
             b.masks &= np.uint16((1 << (b.drafts + 1)) - 1)
             if b.soft is not None:
-                b.soft[:, b.drafts + 1 :] = 0
+                raise ValueError("soft tier: blocks with a draft count are not supported")
         if self.verify:
             b.masks = verify_step_masks(b.masks, self.verify_k)
         self._release_d2h(b)
@@ -740,7 +754,7 @@ class ForecastManager:
         if b.soft is None or b.keep is None:
             return
         self.sink.on_forecast_soft(  # type: ignore[attr-defined]
-            soft_step_codes(b.soft, b.keep, mask, self.verify, self.verify_k))
+            soft_step_codes(b.soft, b.keep, mask))
         self.stats["soft_installs"] = self.stats.get("soft_installs", 0) + 1
 
     def retire(self) -> None:
@@ -1066,7 +1080,8 @@ class ForecastRuntime:
             raise ValueError(f"soft_top={soft_top} needs top_m={card.top_m} == {TOPK} < it <= "
                              f"{NUM_EXPERTS}")
         self._soft_codes = soft_rank_codes(card.top_m, soft_top).to(dev) if soft_top else None
-        self._soft = {(k, b): z(b, card.h_use, NUM_KEYS, dtype=torch.uint8)
+        self._soft_steps = soft_steps(card.h_use, manager.verify, manager.verify_k)
+        self._soft = {(k, b): z(b, self._soft_steps, NUM_KEYS, dtype=torch.uint8)
                       for k in range(n_buf) for b in self.buckets} if soft_top else {}
         self._graphs: dict[tuple[str, int, int], Any] = {}
         n_d2h = len(manager._free_d2h)
@@ -1081,7 +1096,7 @@ class ForecastRuntime:
         ] if emit_probs else []
         self.d2h_probs_np = [t.numpy() for t in self.d2h_probs]
         self.d2h_soft = [
-            torch.zeros(max_num_seqs, card.h_use, NUM_KEYS, dtype=torch.uint8,
+            torch.zeros(max_num_seqs, self._soft_steps, NUM_KEYS, dtype=torch.uint8,
                         pin_memory=self.cuda)
             for _ in range(n_d2h)
         ] if soft_top else []
@@ -1105,6 +1120,8 @@ class ForecastRuntime:
             int(os.environ.get("VLLM_MTP_BG_DEPTH", "0") or 0)
             or os.environ.get("VLLM_MTP_DEPTH_CTRL", "")
         )
+        if soft_top and self._dyn_drafts:
+            raise ValueError("soft tier: VLLM_MTP_BG_DEPTH / VLLM_MTP_DEPTH_CTRL not supported")
         self._pending_resets: list[int] = []
         self._decode_idx: list[int] = []  # input-batch indices of decode reqs
         self._gate_src: tuple[int, list[int]] | None = None  # (iteration, dec)
@@ -1595,7 +1612,8 @@ class ForecastRuntime:
         if self.soft_top:
             assert self._soft_codes is not None
             bits, codes = depth_masks_and_codes(
-                logits.float(), card.top_m, self.soft_top, card.h_use, self._soft_codes)
+                logits.float(), card.top_m, self.soft_top, card.h_use, self._soft_codes,
+                self.manager.verify, self.manager.verify_k)
             self._bits[(k, b)].copy_(bits)
             self._soft[(k, b)].copy_(codes)
         else:

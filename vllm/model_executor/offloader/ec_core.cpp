@@ -228,22 +228,27 @@ class Core {
     drop_soft();
   }
 
-  // Soft tier of the block `set_forecast` just installed: `codes` (K, 16)
-  // uint8, the best rank code (9..32) per key and step, 0 where none; a step
-  // in the key's top-8 mask must be 0. The next `set_forecast` drops it.
-  void set_soft(py::array codes) {
+  // Soft tier of the block `set_forecast` just installed: `codes` (n_steps,
+  // K) uint8, the best rank code (9..32) per step and key, 0 where none; a
+  // step in the key's top-8 mask must be 0. The next `set_forecast` drops it.
+  void set_soft(py::array codes, int n_steps) {
     if (!has_block_) throw std::logic_error("ec_core: set_soft without a block");
-    if (codes.size() != K_ * kMaxDepths) throw std::invalid_argument("soft codes size");
+    if (n_steps < 0 || n_steps > kMaxDepths || codes.size() != n_steps * K_)
+      throw std::invalid_argument("soft codes size");
     auto c = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(codes);
-    scode_.assign(c.data(), c.data() + K_ * kMaxDepths);
+    const uint8_t* src = c.data();
+    scode_.assign(K_ * kMaxDepths, 0);
     smask_.assign(K_, 0);
-    for (int64_t k = 0; k < K_; ++k) {
-      uint32_t m = 0;
-      for (int d = 0; d < kMaxDepths; ++d)
-        if (scode_[k * kMaxDepths + d]) m |= 1u << d;
-      if (m & mask_[k]) throw std::invalid_argument("ec_core: soft step in the top-8 mask");
-      smask_[k] = uint16_t(m);
+    for (int j = 0; j < n_steps; ++j) {
+      const uint8_t* row = src + int64_t(j) * K_;
+      for (int64_t k = 0; k < K_; ++k) {
+        if (!row[k]) continue;
+        scode_[k * kMaxDepths + j] = row[k];
+        smask_[k] |= uint16_t(1u << j);
+      }
     }
+    for (int64_t k = 0; k < K_; ++k)
+      if (smask_[k] & mask_[k]) throw std::invalid_argument("ec_core: soft step in the top-8 mask");
     soft_ = true;
     recompute_soft(recomputed_at_);
   }

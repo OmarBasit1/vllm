@@ -158,30 +158,39 @@ def test_depth_masks_and_codes_ranks_9_to_32():
     order = logits[:, :4].argsort(-1, descending=True)
     want = torch.zeros(2, 4, L, E, dtype=torch.uint8)
     want.scatter_(-1, order[..., 8:32], torch.arange(9, 33, dtype=torch.uint8).expand(2, 4, L, 24))
-    assert torch.equal(codes, want.reshape(2, 4, L * E))
+    want = want.reshape(2, 4, L * E)
+    assert torch.equal(codes, want)
+    # verify_k = 2: depths 0-2 / 3-4 (of h_use 5) -> steps 0 / 1, best code per step
+    logits5 = torch.randn(2, 5, L, E, generator=g)
+    _, flat = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32))
+    _, steps = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32), True, 2)
+    assert steps.shape == (2, mf.soft_steps(5, True, 2), L * E) == (2, 2, L * E)
+    f = torch.where(flat == 0, 255, flat.int())
+    for j, (a, b) in enumerate(((0, 3), (3, 5))):
+        best = f[:, a:b].amin(1)
+        assert torch.equal(steps[:, j].int(), torch.where(best == 255, 0, best)), j
+    _, one = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32), True, None)
+    assert one.shape == (2, 1, L * E)
 
 
-def test_soft_step_codes_best_code_per_step_and_request():
-    """Depths of one verify step and the kept requests merge by the best
-    (lowest) code; dropped requests and the block's top-8 steps give none."""
+def test_soft_step_codes_best_code_per_request():
+    """The kept requests merge by the best (lowest) code; dropped requests
+    and the block's top-8 steps give none."""
     K = 6
-    codes = np.zeros((3, 7, K), np.uint8)
-    codes[0, 0, 0], codes[0, 2, 0] = 20, 12  # one step: 12
-    codes[1, 1, 0] = 15
-    codes[0, 3, 1], codes[1, 4, 1] = 30, 25  # step 1: 25
+    codes = np.zeros((3, 3, K), np.uint8)
+    codes[0, 0, 0], codes[1, 0, 0] = 20, 12
+    codes[1, 1, 1] = 25
     codes[2, 0, 2] = 9  # request dropped
-    codes[0, 6, 3] = 11  # step 2
-    codes[0, 0, 4] = 10  # step 0 is top-8 for key 4
+    codes[0, 2, 3] = 11
+    codes[0, 0, 4], codes[0, 1, 4] = 10, 13  # step 0 is top-8 for key 4
     top8 = np.zeros(K, np.uint16)
     top8[4] = 0b001
-    keep = np.array([True, True, False])
-    out = mf.soft_step_codes(codes, keep, top8, True, 2)
-    assert out.shape == (K, mf.MAX_DEPTHS) and out.dtype == np.uint8
-    want = np.zeros((K, mf.MAX_DEPTHS), np.uint8)
-    want[0, 0], want[1, 1], want[3, 2] = 12, 25, 11
-    assert np.array_equal(out, want)
-    flat = mf.soft_step_codes(codes, keep, np.zeros(K, np.uint16), False, None)
-    assert flat[0, :3].tolist() == [20, 15, 12] and flat[4, 0] == 10
+    out = mf.soft_step_codes(codes, np.array([True, True, False]), top8)
+    want = np.zeros((3, K), np.uint8)
+    want[0, 0], want[1, 1], want[2, 3], want[1, 4] = 12, 25, 11, 13
+    assert out.dtype == np.uint8 and np.array_equal(out, want)
+    one = mf.soft_step_codes(codes, np.array([False, False, True]), top8)
+    assert one[0, 2] == 9 and one.sum() == 9
 
 
 def test_or_masks_and_truth_mask():
@@ -853,11 +862,11 @@ def test_runtime_soft_tier_installs_after_each_block():
     codes = torch.zeros(2, card.h_use, L, E, dtype=torch.uint8)
     codes.scatter_(-1, order[..., 8:32], torch.arange(9, 33, dtype=torch.uint8).expand(
         2, card.h_use, L, 24))
-    want = mf.soft_step_codes(codes.reshape(2, card.h_use, L * E).numpy(),
-                              np.ones(2, bool), mask, False, None)
+    want = mf.soft_step_codes(codes.reshape(2, card.h_use, L * E).numpy(), np.ones(2, bool), mask)
     got = s.sink.soft[0][1]
+    assert got.shape == (card.h_use, L * E)
     assert np.array_equal(got, want) and (got > 8).sum() > 1000
-    assert not ((mask[:, None] >> np.arange(16)) & 1)[got > 0].any()
+    assert not ((mask[None, :] >> np.arange(card.h_use)[:, None]) & 1)[got > 0].any()
     plain = _Sim(card, predictor=_RandPredictor(card.T))
     for reqs in ([_prefill("a", 6)], [_decode("a", 500)], [_decode("a", 501)]):
         plain.step(reqs)

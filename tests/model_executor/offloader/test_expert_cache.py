@@ -3426,15 +3426,15 @@ def _soft_fixture(seed, L, E, n_iters, H=4):
 
 
 def _soft_install(blk, L, E):
-    """{(l, g): {depth: code}} -> (top-8 uint16 mask, (L*E, 16) soft codes)."""
+    """{(l, g): {depth: code}} -> (top-8 uint16 mask, (16, L*E) soft codes)."""
     mask = np.zeros(L * E, np.uint16)
-    soft = np.zeros((L * E, 16), np.uint8)
+    soft = np.zeros((16, L * E), np.uint8)
     for (layer, g), dc in blk.items():
         for d, c in dc.items():
             if c <= 8:
                 mask[layer * E + g] |= 1 << d
             else:
-                soft[layer * E + g, d] = c
+                soft[d, layer * E + g] = c
     return mask, soft
 
 
@@ -3903,12 +3903,12 @@ def test_native_core_matches_python_path_soft_tier(monkeypatch):
     g = np.random.default_rng(6)
     forecasts = {}
     for key, mask in _tie_free_forecasts(steps, L, E, E, seed=5).items():
-        soft = np.zeros((L * E, 16), np.uint8)
+        soft = np.zeros((4, L * E), np.uint8)
         for layer in range(L):
             for d in range(4):
                 free = [e for e in range(E) if not (mask[layer * E + e] >> d) & 1]
                 for e in g.choice(free, 6, replace=False):
-                    soft[layer * E + e, d] = g.integers(9, 33)
+                    soft[d, layer * E + e] = g.integers(9, 33)
         forecasts[key] = (mask, soft)
     knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1"}
     base = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(), forecasts)
