@@ -50,6 +50,34 @@ namespace py = pybind11;
 
 namespace {
 
+// Section timers for benchmarks only: compiled in with -DEC_PROFILE (never by
+// ec_native.load), read with prof().
+#ifdef EC_PROFILE
+}  // namespace
+#include <chrono>
+namespace {
+struct ProfSec {
+  int64_t ns = 0, n = 0;
+};
+struct ProfGuard {
+  ProfSec& s;
+  std::chrono::steady_clock::time_point t0;
+  explicit ProfGuard(ProfSec& sec) : s(sec), t0(std::chrono::steady_clock::now()) {}
+  ~ProfGuard() {
+    s.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+                .count();
+    ++s.n;
+  }
+};
+#define EC_PROF_CAT2(a, b) a##b
+#define EC_PROF_CAT(a, b) EC_PROF_CAT2(a, b)
+#define EC_PROF(i) ProfGuard EC_PROF_CAT(_pg_, __LINE__)(prof_[i])
+#else
+#define EC_PROF(i)
+#endif
+enum { kPInstall, kPOnStep, kPLoad, kPScan, kPFcPrefetch, kPVqBuild, kPVqNext, kPFcCand, kPEvict,
+       kPAdmit, kPSubmit, kPN };
+
 constexpr double kOff = 4.0e15;  // HorizonOPTEviction._OFF
 constexpr int kMaxDepths = 16;   // _FC_MAX_DEPTHS
 constexpr size_t kVqLen = 128;   // ExpertCacheOffloader._FCP_VQ_LEN
@@ -63,6 +91,10 @@ void ck(cudaError_t e, const char* what) {
                              cudaGetErrorString(e));
   }
 }
+
+// std::fmax(a, b) for a never NaN (b NaN -> a), without the libm call GCC
+// emits for fmax unless finite math is assumed
+inline double max_nan(double a, double b) { return b > a ? b : a; }
 
 int64_t floordiv(int64_t a, int64_t b) {
   int64_t q = a / b;
@@ -145,6 +177,8 @@ class Core {
     scode_.assign(int64_t(kMaxDepths + 1) * K_, 0);  // row kMaxDepths stays 0
     smask_.assign(K_, 0);
     sd_.assign(K_, uint8_t(kMaxDepths));
+    mqe_.assign(P_, kNaN);
+    msa_.assign(P_, 0.0);
     resync();
   }
 
@@ -193,6 +227,19 @@ class Core {
         ++n_occ_;
       }
     }
+    mirror_all();
+  }
+
+  // Per-slot copies of the resident key's eviction terms, so the demand scan
+  // reads contiguous slot arrays: score = fmax(last_used + msa, mqe) with
+  // mqe = qe (soft tier) or q1 (top-8 only), msa = sa or 0.
+  void mirror_key(int32_t s, int64_t k) {
+    mqe_[s] = soft_ ? qep_[k] : q1p_[k];
+    msa_[s] = soft_ ? sap_[k] : 0.0;
+  }
+  void mirror_all() {
+    for (int s = 0; s < P_; ++s)
+      if (occ_[s]) mirror_key(s, skid_[s]);
   }
 
   // -- horizon-OPT tables ---------------------------------------------------
@@ -215,6 +262,7 @@ class Core {
 
   void install(py::array mask, int64_t t0, int64_t now_tick, const uint8_t* soft,
                int n_rows, int n_steps) {
+    EC_PROF(kPInstall);
     if (mask.size() != K_) throw std::invalid_argument("forecast mask size");
     mask_.resize(K_);
     auto m = py::array_t<uint16_t, py::array::c_style | py::array::forcecast>::ensure(mask);
@@ -299,6 +347,7 @@ class Core {
       if (soft_) soft_layer(o, keep);
     }
     recomputed_at_ = threshold;
+    mirror_all();
   }
 
   // Soft tables of one layer's keys (after its q1): sd = first usable soft
@@ -336,6 +385,7 @@ class Core {
 
   // HorizonOPTEviction.on_step
   void on_step(int layer, int64_t tick) {
+    EC_PROF(kPOnStep);
     const int prev = prev_layer_;
     prev_layer_ = layer;
     if (!has_block_) return;
@@ -346,8 +396,13 @@ class Core {
       double* q1 = q1p_ + int64_t(prev) * E_;
       const double* q2 = q2p_ + int64_t(prev) * E_;
       if (!soft_) {
+        const int64_t o = int64_t(prev) * E_;
         for (int e = 0; e < E_; ++e) {
-          if (q1[e] == done) q1[e] = q2[e];
+          if (q1[e] == done) {
+            q1[e] = q2[e];
+            const int32_t s = key_slot_[o + e];
+            if (s >= 0) mqe_[s] = q1[e];
+          }
         }
       } else {
         // the soft step layer `prev` just ran (none if tick - 1 is not one)
@@ -365,7 +420,11 @@ class Core {
             sd_[k] = uint8_t(__builtin_ctz((smask_[k] & above) | (1u << kMaxDepths)));
             ch = true;
           }
-          if (ch) retier(k, prev);
+          if (ch) {
+            retier(k, prev);
+            const int32_t s = key_slot_[k];
+            if (s >= 0) mirror_key(s, k);
+          }
         }
       }
     }
@@ -434,6 +493,7 @@ class Core {
   // events recorded.
   py::tuple load_misses(int layer, int64_t tick, uint64_t cur_stream, uint64_t fork_ev,
                         uint64_t done_ev, uint64_t t0_ev, uint64_t t1_ev, bool hopt) {
+    EC_PROF(kPLoad);
     const size_t n = misses_.size();
     if (n == 0) return py::make_tuple(-1, 0, 0);
     const int free_total = P_ - n_occ_;
@@ -451,22 +511,25 @@ class Core {
           ++n_vict;
         }
       } else {
-      cand_.clear();
       const bool q = hopt && has_block_;
-      const bool sq = q && soft_;
-      for (int s = 0; s < P_; ++s) {
-        if (!occ_[s] || pin_[s]) continue;
-        double sc = slu_[s];
-        if (sq) sc = std::fmax(sc + sap_[skid_[s]], qep_[skid_[s]]);
-        else if (q) sc = std::fmax(q1p_[skid_[s]], sc);
-        cand_.emplace_back(sc, s);
+      {
+        EC_PROF(kPScan);
+        // scores of every slot (vectorizable), unoccupied / pinned ones +inf, then the
+        // `need` lowest (score, slot) pairs
+        sbuf_.resize(P_);
+        double* sb = sbuf_.data();
+        const double inf = std::numeric_limits<double>::infinity();
+        if (q) {
+          for (int s = 0; s < P_; ++s) {
+            const double a = slu_[s] + msa_[s], b = mqe_[s];
+            const double sc = b > a ? b : a;
+            sb[s] = (occ_[s] & !pin_[s]) ? sc : inf;
+          }
+        } else {
+          for (int s = 0; s < P_; ++s) sb[s] = (occ_[s] & !pin_[s]) ? slu_[s] : inf;
+        }
+        lowest_of(need, cand_, sb);
       }
-      if (cand_.size() < need) throw std::runtime_error("ec_core: pool exhausted");
-      if (cand_.size() > need) {
-        std::nth_element(cand_.begin(), cand_.begin() + need, cand_.end());
-        cand_.resize(need);
-      }
-      std::sort(cand_.begin(), cand_.end());
       for (auto& c : cand_) {
         if (q) ++tier_vict_[c.first < kSoft / 2 ? 0 : c.first < (kSoft + kOff) / 2 ? 1 : 2];
         wasted += evict(c.second);
@@ -495,9 +558,11 @@ class Core {
   // victims, stops, victim-queue builds).
   py::tuple fc_prefetch(int cur_layer, int64_t now, int64_t budget, int64_t max_tick,
                         uint64_t cur_stream, uint64_t fork_ev, uint64_t done_ev) {
+    EC_PROF(kPFcPrefetch);
     cands_.clear();
     cand_ticks_.clear();
     if (has_block_ && budget > 0) {
+      EC_PROF(kPFcCand);
       const int nb = kMaxDepths * L_;
       int64_t b = std::max<int64_t>(now - t0_, 0);  // first bucket with tick > now
       for (; b < nb && int64_t(cands_.size()) < budget; ++b) {
@@ -794,6 +859,58 @@ class Core {
   // pops that list).
   void drop_soft() { soft_ = false; }
 
+  // `lowest_victims` over precomputed slot scores (+inf = not a candidate)
+  void lowest_of(size_t need, std::vector<std::pair<double, int32_t>>& out, const double* sb) {
+    out.clear();
+    size_t n = 0;
+    const double inf = std::numeric_limits<double>::infinity();
+    double top = inf;  // the heap's largest score once it holds `need`
+    for (int s = 0; s < P_; ++s) {
+      const double x = sb[s];
+      if (x == inf) continue;
+      ++n;
+      if (out.size() < need) {
+        out.emplace_back(x, s);
+        std::push_heap(out.begin(), out.end());
+        if (out.size() == need) top = out.front().first;
+      } else if (x <= top) {
+        const std::pair<double, int32_t> c(x, s);
+        if (c < out.front()) {
+          std::pop_heap(out.begin(), out.end());
+          out.back() = c;
+          std::push_heap(out.begin(), out.end());
+          top = out.front().first;
+        }
+      }
+    }
+    if (n < need) throw std::runtime_error("ec_core: pool exhausted");
+    std::sort_heap(out.begin(), out.end());
+  }
+
+  // The `need` lowest (score, slot) pairs over the unpinned residents,
+  // ascending: what nth_element + sort over all of them gives, kept in a
+  // bounded max-heap while scanning (`need` is a layer-step's misses).
+  template <class Score>
+  void lowest_victims(size_t need, std::vector<std::pair<double, int32_t>>& out, Score score) {
+    out.clear();
+    size_t n = 0;
+    for (int s = 0; s < P_; ++s) {
+      if (!occ_[s] || pin_[s]) continue;
+      ++n;
+      const std::pair<double, int32_t> c(score(s), s);
+      if (out.size() < need) {
+        out.push_back(c);
+        std::push_heap(out.begin(), out.end());
+      } else if (c < out.front()) {
+        std::pop_heap(out.begin(), out.end());
+        out.back() = c;
+        std::push_heap(out.begin(), out.end());
+      }
+    }
+    if (n < need) throw std::runtime_error("ec_core: pool exhausted");
+    std::sort_heap(out.begin(), out.end());
+  }
+
   void free_slots(size_t n, std::vector<int32_t>& out, bool highest_first = false) {
     if (n_occ_ >= P_) return;
     if (highest_first) {
@@ -812,6 +929,7 @@ class Core {
   // it free meanwhile (a victim-queue rebuild must not offer it again).
   // Returns 1 if the key was a prefetched, still-unused one.
   int evict(int32_t s) {
+    EC_PROF(kPEvict);
     const int64_t vkid = skid_[s];
     PyObject* vkey = key_obj_[vkid].ptr();
     if (PyDict_DelItem(k2s_.ptr(), vkey) < 0) throw py::error_already_set();
@@ -831,6 +949,7 @@ class Core {
   // `_GlobalExpertCache._copy_into` bookkeeping (lean) for one key.
   // `was_free`: a free slot (not one `evict` emptied in this call).
   void admit(int64_t kid, int32_t s, int layer, int64_t tick, bool was_free) {
+    EC_PROF(kPAdmit);
     PyObject* key = key_obj_[kid].ptr();
     if (PyList_SetItem(s2k_.ptr(), s, py::reinterpret_borrow<py::object>(key).release().ptr()) < 0)
       throw py::error_already_set();
@@ -851,6 +970,7 @@ class Core {
     slayer_[s] = layer;
     sload_[s] = double(tick);
     skid_[s] = kid;
+    mirror_key(s, kid);
   }
 
   static double dict_float(PyObject* d, PyObject* key) {
@@ -865,6 +985,7 @@ class Core {
   }
 
   void submit(int64_t kbase, const int64_t* gids, size_t n) {
+    EC_PROF(kPSubmit);
     kids_tmp_.resize(n);
     for (size_t i = 0; i < n; ++i) kids_tmp_[i] = kbase + gids[i];
     submit_kids(kids_tmp_.data(), n);
@@ -872,6 +993,7 @@ class Core {
 
   // One cudaMemcpyBatchAsync for keys `kids` into `slots_` (same order).
   void submit_kids(const int64_t* kids, size_t n) {
+    EC_PROF(kPSubmit);
     const size_t m = n * np_;
     dsts_.resize(m);
     srcs_.resize(m);
@@ -936,10 +1058,7 @@ class Core {
 
   // `HorizonOPTEviction.score` of a resident slot (the demand order)
   double demand_score(int32_t s) const {
-    const int64_t kid = skid_[s];
-    if (!has_block_) return slu_[s];
-    if (soft_) return std::fmax(slu_[s] + sap_[kid], qep_[kid]);
-    return std::fmax(q1p_[kid], slu_[s]);
+    return has_block_ ? max_nan(slu_[s] + msa_[s], mqe_[s]) : slu_[s];
   }
 
   // tier of a demand score and the predicted step of a forecast key
@@ -954,6 +1073,7 @@ class Core {
   // lowest demand scores, lowest first (unforecast LRU, soft deepest code then
   // LRU, top-8 farthest first)
   void build_victims_policy(int64_t now) {
+    EC_PROF(kPVqBuild);
     cand_.clear();
     for (int s = 0; s < P_; ++s) {
       if (!occ_[s] || pin_[s]) continue;
@@ -982,6 +1102,7 @@ class Core {
   // soft one is skipped (soft entries are ordered by code, not step); -1 also
   // when the queue is spent after one rebuild at this layer-step
   int32_t next_victim_policy(int64_t floor, int64_t now) {
+    EC_PROF(kPVqNext);
     while (true) {
       size_t i = vq_i_;
       while (i < vq_.size()) {
@@ -1013,6 +1134,7 @@ class Core {
 
   // `_fcp_build_victims`
   void build_victims(int64_t now) {
+    EC_PROF(kPVqBuild);
     std::vector<std::pair<double, int32_t>> un, pr;
     for (int s = 0; s < P_; ++s) {
       if (!occ_[s] || pin_[s]) continue;
@@ -1046,6 +1168,7 @@ class Core {
 
   // `_fcp_next_victim`
   int32_t next_victim(int64_t floor, int64_t now) {
+    EC_PROF(kPVqNext);
     while (true) {
       size_t i = vq_i_;
       while (i < vq_.size()) {
@@ -1117,6 +1240,8 @@ class Core {
   std::vector<uint16_t> smask_;
   std::vector<uint8_t> scode_;  // (kMaxDepths + 1, K) step-major
   std::vector<uint8_t> sd_;
+  std::vector<double> mqe_, msa_;  // per slot (`mirror_key`)
+  std::vector<double> sbuf_;        // demand-scan scores per slot
   py::array_t<double> qe_, sa_;
   double *qep_ = nullptr, *sap_ = nullptr;
   int64_t tier_vict_[3] = {0, 0, 0};
@@ -1131,6 +1256,18 @@ class Core {
   int64_t vq_tick_ = std::numeric_limits<int64_t>::min() / 2;
   int stop_ = 0, evict_unpred_ = 0, evict_pred_ = 0, vq_builds_ = 0;
   bool pf_policy_ = false;
+#ifdef EC_PROFILE
+ public:
+  ProfSec prof_[kPN];
+  py::dict prof() const {
+    static const char* names[kPN] = {"install", "on_step", "load_misses", "scan", "fc_prefetch",
+                                     "vq_build", "vq_next", "fc_cand", "evict", "admit", "submit"};
+    py::dict d;
+    for (int i = 0; i < kPN; ++i) d[names[i]] = py::make_tuple(prof_[i].ns, prof_[i].n);
+    return d;
+  }
+ private:
+#endif
   int64_t pf_tier_vict_[3] = {0, 0, 0};
   std::deque<Pending> pending_;
   std::vector<int64_t> pend_seq_;
@@ -1162,6 +1299,9 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("tier_victims", &Core::tier_victims)
       .def("pf_tier_victims", &Core::pf_tier_victims)
       .def("set_pf_victim_policy", &Core::set_pf_victim_policy)
+#ifdef EC_PROFILE
+      .def("prof", &Core::prof)
+#endif
       .def("recompute", &Core::recompute)
       .def("on_step", &Core::on_step)
       .def("begin_layer", &Core::begin_layer)
