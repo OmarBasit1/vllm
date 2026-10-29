@@ -321,12 +321,20 @@ class Core {
     }
     uint16_t* sm = smask_.data();
     const uint16_t* mk = mask_.data();
-    for (int64_t k = 0; k < K_; ++k) sm[k] = 0;
-    for (int j = 0; j < n_steps; ++j) {
-      const uint8_t* row = scode_.data() + int64_t(j) * K_;
-      for (int64_t k = 0; k < K_; ++k) sm[k] |= uint16_t(uint16_t(row[k] != 0) << j);
+    const uint8_t* c = scode_.data();
+    if (n_steps == 3) {  // the deployed shape (7 rows, 2 verified -> 3 steps): one fused pass
+      const uint8_t *r0 = c, *r1 = c + K_, *r2 = c + 2 * K_;
+      for (int64_t k = 0; k < K_; ++k)
+        sm[k] = uint16_t((uint16_t(r0[k] != 0) | uint16_t(r1[k] != 0) << 1 | uint16_t(r2[k] != 0) << 2) &
+                         ~mk[k]);
+    } else {
+      for (int64_t k = 0; k < K_; ++k) sm[k] = 0;
+      for (int j = 0; j < n_steps; ++j) {
+        const uint8_t* row = c + int64_t(j) * K_;
+        for (int64_t k = 0; k < K_; ++k) sm[k] |= uint16_t(uint16_t(row[k] != 0) << j);
+      }
+      for (int64_t k = 0; k < K_; ++k) sm[k] &= uint16_t(~mk[k]);
     }
-    for (int64_t k = 0; k < K_; ++k) sm[k] &= uint16_t(~mk[k]);
   }
 
   // HorizonOPTEviction._recompute
