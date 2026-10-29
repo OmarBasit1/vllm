@@ -3940,6 +3940,46 @@ def test_native_core_matches_python_path_soft_tier(monkeypatch):
     assert soft > 0 and unpred > 0
 
 
+@requires_cuda
+@pytest.mark.parametrize("pf_victim", ["current", "policy"])
+def test_native_core_matches_python_path_soft_tier_prefetch(monkeypatch, pf_victim):
+    """Soft tier with 7G prefetch: native decode layer-steps (demand victims
+    by the soft tier, prefetch victims from either queue) give the Python
+    path's hits, victims, prefetches, maps and counters when no score ties;
+    the policy-order queue takes prefetch victims from the soft tier."""
+    L, E = 4, 16
+    steps = _tie_free_steps(L, E, 60, seed=3)
+    g = np.random.default_rng(6)
+    forecasts = {}
+    for key, mask in _tie_free_forecasts(steps, L, E, E, seed=5).items():
+        soft = np.zeros((4, L * E), np.uint8)
+        for layer in range(L):
+            for d in range(4):
+                free = [e for e in range(E) if not (mask[layer * E + e] >> d) & 1]
+                for e in g.choice(free, 6, replace=False):
+                    soft[d, layer * E + e] = g.integers(9, 33)
+        forecasts[key] = (mask, soft)
+    monkeypatch.setenv("VLLM_EC_FC_PF_VICTIM", pf_victim)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+             "VLLM_EC_FC_PREFETCH": "1"}
+    kw = {"forecasts": forecasts, "fc_budget": 3}
+    base = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(), **kw)
+    nat = _phase6_run(monkeypatch, 1, {**knobs, "VLLM_EC_NATIVE": "1", "VLLM_EC_NATIVE_CHECK": "1"},
+                      steps, HorizonOPTEviction(), **kw)
+    assert nat["native"] and not base["native"]
+    assert base["fc"][0]["issued"] > 0 and sum(base["counters"][3].values()) > 0
+    chk = nat["check"]
+    assert chk["native_check_calls"] > 0
+    assert not any(v for k, v in chk.items() if k != "native_check_calls"), chk
+    for key in ("maps", "residency", "counters", "last_used", "fc"):
+        assert nat[key] == base[key], key
+    pf = nat["cache"].eviction._native.pf_tier_victims()
+    if pf_victim == "policy":
+        assert pf[1] > 0, pf  # soft-tier prefetch victims
+    else:
+        assert pf == (0, 0, 0)
+
+
 def _tie_free_peams(steps, L: int, E: int, first: int, seed: int):
     """MoE-Infinity Phase 9: a pEAM install (2 requests, each row a random
     distribution per layer) at layer 0 (every 5th late, at layer 2) of each

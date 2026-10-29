@@ -86,6 +86,10 @@ struct VqEntry {
   int64_t kid;
   double lu;  // last_used when queued (unpredicted), -1 for predicted
   double q;   // q1 when queued (predicted), NaN for unpredicted
+  // policy-order queue (`set_pf_victim_policy`): q = the demand score when
+  // queued, tier 0 unforecast / 1 soft / 2 top-8, tick = its predicted step
+  int tier = 0;
+  int64_t tick = 0;
 };
 
 struct Pending {
@@ -515,14 +519,14 @@ class Core {
     stop_ = evict_unpred_ = evict_pred_ = vq_builds_ = 0;
     if (nc == 0) return py::make_tuple(0, 0, 0, 0, 0, 0, 0, 0);
     const int64_t base = now - cur_layer;
-    if (vq_i_ >= vq_.size() || now - vq_tick_ >= L_) build_victims(now);
+    if (vq_i_ >= vq_.size() || now - vq_tick_ >= L_) rebuild_victims(now);
     slots_.clear();
     free_slots(nc, slots_, /*highest_first=*/true);
     const size_t n_free = slots_.size();
     int wasted = 0;
     for (size_t i = slots_.size(); i < nc; ++i) {
       const int64_t floor = base + (floordiv(cand_ticks_[i] - base, L_) + 1) * L_;
-      const int32_t v = next_victim(floor, now);
+      const int32_t v = pf_policy_ ? next_victim_policy(floor, now) : next_victim(floor, now);
       if (v < 0) break;
       wasted += evict(v);
       slots_.push_back(v);
@@ -690,6 +694,17 @@ class Core {
   // horizon-OPT demand victims by tier: (unpredicted, soft, top-8)
   py::tuple tier_victims() const {
     return py::make_tuple(tier_vict_[0], tier_vict_[1], tier_vict_[2]);
+  }
+  // prefetch victims by tier, policy-order queue only: (unpredicted, soft, top-8)
+  py::tuple pf_tier_victims() const {
+    return py::make_tuple(pf_tier_vict_[0], pf_tier_vict_[1], pf_tier_vict_[2]);
+  }
+  // prefetch victims in the demand-eviction order (`_fcp_*_victims_policy`)
+  // instead of the 7G queue
+  void set_pf_victim_policy(bool on) {
+    pf_policy_ = on;
+    vq_.clear();
+    vq_i_ = 0;
   }
   bool has_block() const { return has_block_; }
   int64_t recomputed_at() const { return recomputed_at_; }
@@ -915,6 +930,87 @@ class Core {
     return late;
   }
 
+  void rebuild_victims(int64_t now) {
+    if (pf_policy_) build_victims_policy(now); else build_victims(now);
+  }
+
+  // `HorizonOPTEviction.score` of a resident slot (the demand order)
+  double demand_score(int32_t s) const {
+    const int64_t kid = skid_[s];
+    if (!has_block_) return slu_[s];
+    if (soft_) return std::fmax(slu_[s] + sap_[kid], qep_[kid]);
+    return std::fmax(q1p_[kid], slu_[s]);
+  }
+
+  // tier of a demand score and the predicted step of a forecast key
+  int tier_of(double sc) const { return sc < kSoft / 2 ? 0 : sc < (kSoft + kOff) / 2 ? 1 : 2; }
+  int64_t tick_of(int64_t kid, int tier, double sc) const {
+    if (tier == 2) return int64_t(kOff - sc);
+    if (tier == 1) return t0_ + 1 + kid / E_ + int64_t(sd_[kid]) * L_;
+    return 0;
+  }
+
+  // `_fcp_build_victims_policy`: the 2 * kVqLen unpinned residents with the
+  // lowest demand scores, lowest first (unforecast LRU, soft deepest code then
+  // LRU, top-8 farthest first)
+  void build_victims_policy(int64_t now) {
+    cand_.clear();
+    for (int s = 0; s < P_; ++s) {
+      if (!occ_[s] || pin_[s]) continue;
+      cand_.emplace_back(demand_score(s), s);
+    }
+    const size_t n = 2 * kVqLen;
+    if (cand_.size() > n) {
+      std::nth_element(cand_.begin(), cand_.begin() + n, cand_.end());
+      cand_.resize(n);
+    }
+    std::sort(cand_.begin(), cand_.end());
+    vq_.clear();
+    for (auto& c : cand_) {
+      const int32_t s = c.second;
+      const int t = tier_of(c.first);
+      vq_.push_back({s, skid_[s], slu_[s], c.first, t, tick_of(skid_[s], t, c.first)});
+    }
+    vq_i_ = 0;
+    vq_tick_ = now;
+    ++vq_builds_;
+  }
+
+  // `_fcp_next_victim_policy`: the next queued slot still holding the same
+  // unpinned key with the same score (and predicted step); a top-8 entry
+  // predicted before `floor` stops the queue (every later one is nearer), a
+  // soft one is skipped (soft entries are ordered by code, not step); -1 also
+  // when the queue is spent after one rebuild at this layer-step
+  int32_t next_victim_policy(int64_t floor, int64_t now) {
+    while (true) {
+      size_t i = vq_i_;
+      while (i < vq_.size()) {
+        const VqEntry& v = vq_[i];
+        if (v.tier == 2 && v.tick < floor) {
+          vq_i_ = i;
+          ++stop_;
+          return -1;
+        }
+        ++i;
+        if (v.tier == 1 && v.tick < floor) continue;
+        const int32_t s = v.slot;
+        if (!(occ_[s] && !pin_[s] && skid_[s] == v.kid)) continue;
+        const double sc = demand_score(s);
+        if (sc != v.q || tick_of(v.kid, v.tier, sc) != v.tick) continue;
+        vq_i_ = i;
+        if (v.tier == 0) ++evict_unpred_; else ++evict_pred_;
+        ++pf_tier_vict_[v.tier];
+        return s;
+      }
+      vq_i_ = i;
+      if (vq_tick_ == now) {
+        ++stop_;
+        return -1;
+      }
+      build_victims_policy(now);
+    }
+  }
+
   // `_fcp_build_victims`
   void build_victims(int64_t now) {
     std::vector<std::pair<double, int32_t>> un, pr;
@@ -1034,6 +1130,8 @@ class Core {
   size_t vq_i_ = 0;
   int64_t vq_tick_ = std::numeric_limits<int64_t>::min() / 2;
   int stop_ = 0, evict_unpred_ = 0, evict_pred_ = 0, vq_builds_ = 0;
+  bool pf_policy_ = false;
+  int64_t pf_tier_vict_[3] = {0, 0, 0};
   std::deque<Pending> pending_;
   std::vector<int64_t> pend_seq_;
   int64_t next_seq_ = 0;
@@ -1062,6 +1160,8 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("sa", &Core::sa)
       .def("has_soft", &Core::has_soft)
       .def("tier_victims", &Core::tier_victims)
+      .def("pf_tier_victims", &Core::pf_tier_victims)
+      .def("set_pf_victim_policy", &Core::set_pf_victim_policy)
       .def("recompute", &Core::recompute)
       .def("on_step", &Core::on_step)
       .def("begin_layer", &Core::begin_layer)

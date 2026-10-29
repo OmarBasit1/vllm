@@ -3760,6 +3760,8 @@ class ExpertCacheOffloader(BaseOffloader):
         # candidates and q1/q2 with the Python reference each layer-step
         self._native = None
         self._native_hopt = False
+        # prefetch victims in the demand-eviction order (VLLM_EC_FC_PF_VICTIM=policy)
+        self._fcp_pf_policy = False
         self._native_mil = False
         self._native_check = False
         self._native_dev = 0
@@ -4191,6 +4193,10 @@ class ExpertCacheOffloader(BaseOffloader):
                 gate_probe=int(env("VLLM_EC_FC_GATE_PROBE", "16")),
             )
             self._fcp_post = env("VLLM_EC_FC_PREFETCH_POST", "0") == "1"
+            pf_victim = env("VLLM_EC_FC_PF_VICTIM", "current")
+            if pf_victim not in ("current", "policy"):
+                raise ValueError(f"VLLM_EC_FC_PF_VICTIM={pf_victim!r}: current or policy")
+            self._fcp_pf_policy = pf_victim == "policy"
             self._fcp_preselect = env("VLLM_EC_FC_PRESELECT", "0") == "1"
             if env("VLLM_EC_FC_BATCH_COPY", "0") == "1":
                 cache.enable_batch_copy()
@@ -5238,6 +5244,8 @@ class ExpertCacheOffloader(BaseOffloader):
         cache.enable_native()
         self._native = cache._native
         self._native_hopt = type(cache.eviction) is HorizonOPTEviction
+        if self._fcp_pf_policy:
+            self._native.set_pf_victim_policy(True)
         self._native_mil = type(cache.eviction) is MoEInfinityPEAMEviction
         self._native_dev = torch.cuda.current_device()
         evs = [torch.cuda.Event() for _ in range(3)]  # demand fork, demand done, prefetch fork
@@ -5782,10 +5790,13 @@ class ExpertCacheOffloader(BaseOffloader):
             floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
             if (self._fcp_vq_i >= len(self._fcp_vq)
                     or cache._tick - self._fcp_vq_tick >= L):
-                self._fcp_build_victims(q1)
-            loaded = cache.fc_prefetch_load(
-                keys, floor, lambda f: self._fcp_next_victim(q1, f), fork, ev
-            )
+                if self._fcp_pf_policy:
+                    self._fcp_build_victims_policy()
+                else:
+                    self._fcp_build_victims(q1)
+            nxt = (self._fcp_next_victim_policy if self._fcp_pf_policy
+                   else lambda f: self._fcp_next_victim(q1, f))
+            loaded = cache.fc_prefetch_load(keys, floor, nxt, fork, ev)
         else:
             floor = fc_prefetch_victim_floor(tk, now, cur_idx, L).tolist()
             got = cache.load(
@@ -5918,6 +5929,88 @@ class ExpertCacheOffloader(BaseOffloader):
                 st["stop_no_victim"] += 1
                 return -1
             self._fcp_build_victims(q1)
+
+    def _fcp_demand_order(self, slots: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Per resident slot: `HorizonOPTEviction.score` (the demand order), the
+        tier (0 unforecast, 1 soft, 2 top-8) and the predicted step (0 for
+        unforecast); Python-path policy tables (the native core has its own)."""
+        c = self._cache
+        assert c is not None
+        pol = c.eviction
+        kid = c._slot_key_id[slots]
+        lu = c._slot_last_used[slots].astype(np.float64)
+        tier = np.zeros(len(slots), np.int64)
+        tick = np.zeros(len(slots), np.int64)
+        if getattr(pol, "_q1", None) is None:
+            return lu, tier, tick
+        off = HorizonOPTEviction._OFF
+        q = pol._q1[kid]
+        sc = np.fmax(q, lu)
+        top = ~np.isnan(q)
+        if getattr(pol, "_s1", None) is not None:
+            sv = pol._s1[kid]
+            with np.errstate(invalid="ignore"):
+                soft = ~np.isnan(sv) & ~(q >= sv)
+            sc = np.where(soft, _FC_SOFT - pol._c1[kid] * _FC_CODE_STEP + lu, sc)
+            top &= ~soft
+            tier[soft] = 1
+            tick[soft] = (off - sv[soft]).astype(np.int64)
+        tier[top] = 2
+        tick[top] = (off - q[top]).astype(np.int64)
+        return sc, tier, tick
+
+    def _fcp_build_victims_policy(self) -> None:
+        """Prefetch victim queue in the demand-eviction order (VLLM_EC_FC_PF_VICTIM
+        =policy, native `build_victims_policy`): the 2 * `_FCP_VQ_LEN` unpinned
+        residents with the lowest demand scores, lowest first, ties lower slot."""
+        c = self._cache
+        assert c is not None
+        slots = np.flatnonzero(c._occ_mask & ~c._pinned_mask)
+        sc, tier, tick = self._fcp_demand_order(slots)
+        o = np.lexsort((slots, sc))[: 2 * self._FCP_VQ_LEN]
+        kid = c._slot_key_id[slots]
+        self._fcp_vq = [(int(slots[i]), int(kid[i]), float(sc[i]), int(tier[i]), int(tick[i]))
+                        for i in o]
+        self._fcp_vq_i = 0
+        self._fcp_vq_tick = c._tick
+        if self._fcp is not None:
+            self._fcp.stats["victim_queue_builds"] += 1
+
+    def _fcp_next_victim_policy(self, floor: int) -> int:
+        """Next queued slot still holding the same unpinned key with the same
+        demand score and predicted step; a top-8 entry predicted before `floor`
+        stops the queue (every later one is nearer), a soft one is skipped
+        (soft entries are ordered by code, not step); -1 also when the queue is
+        spent after one rebuild at this layer-step."""
+        c = self._cache
+        assert c is not None
+        st = self._fcp.stats if self._fcp is not None else defaultdict(float)
+        while True:
+            vq, i = self._fcp_vq, self._fcp_vq_i
+            while i < len(vq):
+                slot, kid, sc, tier, tick = vq[i]
+                if tier == 2 and tick < floor:
+                    self._fcp_vq_i = i
+                    st["stop_no_victim"] += 1
+                    return -1
+                i += 1
+                if tier == 1 and tick < floor:
+                    continue
+                if not (c._occ_mask[slot] and not c._pinned_mask[slot]
+                        and c._slot_key_id[slot] == kid):
+                    continue
+                s2, _, t2 = self._fcp_demand_order(np.array([slot]))
+                if s2[0] != sc or t2[0] != tick:
+                    continue
+                self._fcp_vq_i = i
+                st["evict_unpredicted" if tier == 0 else "evict_predicted"] += 1
+                st[f"pf_victims_tier{tier}"] += 1
+                return slot
+            self._fcp_vq_i = i
+            if self._fcp_vq_tick == c._tick:
+                st["stop_no_victim"] += 1
+                return -1
+            self._fcp_build_victims_policy()
 
     def _fcp_build_victims_alg1(self) -> None:
         """MI-fc prefetch victim queue: the `_FCP_VQ_LEN` unpinned residents
@@ -6366,6 +6459,9 @@ class ExpertCacheOffloader(BaseOffloader):
             if self._native is not None:
                 pool, soft, top8 = self._native.tier_victims()
                 out["soft_tier"]["demand_victims"] = {
+                    "unpredicted": pool, "soft": soft, "top8": top8}
+                pool, soft, top8 = self._native.pf_tier_victims()
+                out["soft_tier"]["prefetch_victims_policy_queue"] = {
                     "unpredicted": pool, "soft": soft, "top8": top8}
         if hasattr(ev, "shadow_calls"):
             out["shadow_calls"] = ev.shadow_calls
