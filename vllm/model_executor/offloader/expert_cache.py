@@ -983,6 +983,29 @@ _FC_NEVER = np.iinfo(np.int64).max
 # tier is exact for any realistic tick count.
 _FC_NEG_BIG = -4.0e15
 _FC_MAX_DEPTHS = 16
+# Soft tier (simulator `hopt_w_rank`): `_FC_SOFT - code * _FC_CODE_STEP +
+# last_used` lies between the unpredicted tier (last_used) and the top-8 tier
+# (`_OFF - tick`); the code step exceeds any tick, so the deepest code goes
+# first and LRU breaks ties, all exact in float64.
+_FC_SOFT = 2.0e15
+_FC_CODE_STEP = float(1 << 34)
+
+
+def soft_merge(rows: np.ndarray, top8: np.ndarray) -> np.ndarray:
+    """Per-request soft codes (n, steps, keys) uint8 -> the block's (steps,
+    keys): the best (lowest) code per step and key, 0 where none or where the
+    step is in the key's top-8 mask `top8` (the top-8 wins)."""
+    if rows.shape[0]:
+        # uint8 wrap: 0 -> 255 before the min, back to 0 after
+        out = rows[0] - np.uint8(1)
+        for r in rows[1:]:
+            np.minimum(out, r - np.uint8(1), out=out)
+        out += np.uint8(1)
+    else:
+        out = np.zeros(rows.shape[1:], np.uint8)
+    for j in range(out.shape[0]):
+        out[j][(top8 >> j) & 1 == 1] = 0
+    return out
 
 
 def _lowest_bit_table() -> np.ndarray:
@@ -1033,10 +1056,20 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
     Ticks are stored as `_OFF - tick` (NaN = unpredicted): ordering by that
     equals ordering by `-(tick - now)`, and since it exceeds any `last_used`,
     one `fmax(q[kid], last_used)` scores both tiers.
+
+    Soft tier (`on_forecast(..., soft=)`, simulator `score_hopt_w_rank`): per step
+    and key the best rank code 9..32 of the forecast's top-32, for steps
+    outside the top-8 mask. A key whose next usable predicted step is soft
+    scores between the unpredicted keys and the top-8 (deepest code first,
+    then LRU); `_s1`/`_c1` hold that step as `_OFF - tick` and its code (with
+    the native core: its eviction tables `_qe`/`_sa`, score = fmax(last_used +
+    sa, qe)). The top-8 tables (`_q1`/`_q2`, prefetch, `next_tick`) are
+    unchanged.
     """
 
     features = frozenset({"key_id", "last_used"})
     _OFF = -_FC_NEG_BIG
+    accepts_soft = True
 
     def __init__(self, tiebreak_key_id: bool = False) -> None:
         # Offline only (Gate 2b): break score ties by lower key id first, the
@@ -1053,6 +1086,15 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         self._prev_layer: int | None = None
         self._native = None  # 7H N1: q1/q2 kept by the native core
         self._shadow: HorizonOPTEviction | None = None  # VLLM_EC_NATIVE_CHECK reference
+        self._soft: np.ndarray | None = None  # (17, L*E) uint8 step codes, row 16 = 0
+        self._smask: np.ndarray | None = None  # (L, E) uint16 soft steps
+        self._s1: np.ndarray | None = None
+        self._s2: np.ndarray | None = None
+        self._c1: np.ndarray | None = None
+        self._c2: np.ndarray | None = None
+        self._qe: np.ndarray | None = None  # native soft eviction tables
+        self._sa: np.ndarray | None = None
+        self.soft_installs = 0
 
     def bind_num_experts(self, num_experts: int) -> None:
         self._num_experts = num_experts
@@ -1067,35 +1109,77 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         (tick, key id) entries; `_recomputed_at`/`_prev_layer` go stale."""
         self._native = core
         self._nq = (core.q1(), core.q2())
+        self._ns = (core.qe(), core.sa())
         if self._mask is not None:
-            core.set_forecast(self._mask.reshape(-1), self._t0, self._recomputed_at - 1)
+            if self._soft is not None:
+                core.set_forecast_soft(self._mask.reshape(-1), self._soft[:_FC_MAX_DEPTHS],
+                                       1, _FC_MAX_DEPTHS, self._t0, self._recomputed_at - 1)
+                self._s1 = self._s2 = self._c1 = self._c2 = None
+                self._qe, self._sa = self._ns
+            else:
+                core.set_forecast(self._mask.reshape(-1), self._t0, self._recomputed_at - 1)
             self._q1, self._q2 = self._nq
 
     @property
     def has_block(self) -> bool:
         return self._mask is not None
 
-    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int,
+                    soft: np.ndarray | None = None) -> None:
         """Install (or rebuild) the in-force block. `now_tick` is the tick of
         the last executed layer-step, so the earliest tick still usable is
         `now_tick + 1`: depth entries of already-executed layers are dropped,
-        which is how a late install is honoured."""
+        which is how a late install is honoured. `soft`: the block's soft
+        tier, (n, steps <= 16, L*E) uint8, per kept request the rank code
+        9..32 per step and key, 0 where none, merged by `soft_merge` (a
+        (steps, L*E) array is one request); without it, none."""
         E, L = self._num_experts, self._num_layers
         assert E is not None and L is not None
         if mask.shape != (L * E,):
             raise ValueError(f"forecast mask shape {mask.shape} != ({L * E},)")
         self._mask = mask.astype(np.uint16).reshape(L, E)
         self._t0 = int(t0)
+        self._drop_soft()
+        rows = None
+        if soft is not None:
+            if type(self) is not HorizonOPTEviction or self.tiebreak_key_id:
+                raise NotImplementedError("soft tier: LRU unpredicted order only")
+            rows = np.ascontiguousarray(soft, dtype=np.uint8)
+            if rows.ndim == 2:
+                rows = rows[None]
+            if rows.ndim != 3 or rows.shape[2] != L * E or rows.shape[1] > _FC_MAX_DEPTHS:
+                raise ValueError(f"soft codes shape {rows.shape}")
+            self.soft_installs += 1
+            if not rows.shape[0]:
+                rows = None
         if self._native is not None:
-            self._native.set_forecast(self._mask.reshape(-1), self._t0, now_tick)
+            if rows is not None:
+                self._native.set_forecast_soft(self._mask.reshape(-1), rows, rows.shape[0],
+                                               rows.shape[1], self._t0, now_tick)
+                self._qe, self._sa = self._ns
+            else:
+                self._native.set_forecast(self._mask.reshape(-1), self._t0, now_tick)
             self._q1, self._q2 = self._nq
             if self._shadow is not None:
-                self._shadow.on_forecast(mask, t0, now_tick)
+                self._shadow.on_forecast(mask, t0, now_tick, soft=soft)
             return
+        if rows is not None:
+            codes = soft_merge(rows, self._mask.reshape(-1))
+            smask = np.zeros(L * E, np.uint16)
+            for j in range(codes.shape[0]):
+                smask |= (codes[j] != 0).astype(np.uint16) << np.uint16(j)
+            self._soft = np.zeros((_FC_MAX_DEPTHS + 1, L * E), np.uint8)
+            self._soft[: codes.shape[0]] = codes
+            self._smask = smask.reshape(L, E)
         self._recompute(now_tick + 1)
+
+    def _drop_soft(self) -> None:
+        self._soft = self._smask = self._s1 = self._s2 = self._c1 = self._c2 = None
+        self._qe = self._sa = None
 
     def clear_forecast(self) -> None:
         self._mask = self._q1 = self._q2 = None
+        self._drop_soft()
         if self._native is not None:
             self._native.clear_forecast()
             if self._shadow is not None:
@@ -1116,7 +1200,25 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
         off = self._OFF - base
         self._q1 = (off - lbt[m1]).reshape(-1)
         self._q2 = (off - lbt[m2]).reshape(-1)
+        if self._soft is not None:
+            self._recompute_soft(threshold)
         self._recomputed_at = threshold
+
+    def _recompute_soft(self, threshold: int) -> None:
+        """`_recompute` over the soft steps: s1/s2 and their codes c1/c2."""
+        L, lbt = self._num_layers, self._lb_ticks
+        assert self._smask is not None and self._soft is not None
+        assert L is not None and lbt is not None
+        base = (self._t0 + 1 + np.arange(L, dtype=np.int64))[:, None]
+        dmin = np.clip(-((base - threshold) // L), 0, _FC_MAX_DEPTHS)
+        m1 = self._smask & _FC_KEEP_BITS16[dmin]
+        m2 = m1 & (m1 - 1)
+        off = self._OFF - base
+        self._s1 = (off - lbt[m1]).reshape(-1)
+        self._s2 = (off - lbt[m2]).reshape(-1)
+        cols = np.arange(self._soft.shape[1])
+        self._c1 = self._soft[_LOWEST_BIT[m1].reshape(-1), cols].astype(np.float64)
+        self._c2 = self._soft[_LOWEST_BIT[m2].reshape(-1), cols].astype(np.float64)
 
     def on_step(self, layer: int, tick: int) -> None:
         """Called by `_GlobalExpertCache.bump` once per layer-step, after the
@@ -1139,6 +1241,13 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
             assert E is not None and self._q1 is not None and self._q2 is not None
             q1 = self._q1[prev * E : (prev + 1) * E]
             np.copyto(q1, self._q2[prev * E : (prev + 1) * E], where=q1 == self._OFF - (tick - 1))
+            if self._s1 is not None:
+                assert self._s2 is not None and self._c1 is not None and self._c2 is not None
+                sl = slice(prev * E, (prev + 1) * E)
+                s1, c1 = self._s1[sl], self._c1[sl]
+                done = s1 == self._OFF - (tick - 1)
+                np.copyto(c1, self._c2[sl], where=done)
+                np.copyto(s1, self._s2[sl], where=done)
 
     def next_tick(self, key_ids: np.ndarray, now: int | None = None) -> np.ndarray:
         """Next predicted tick per key id (`_FC_NEVER` if none)."""
@@ -1175,7 +1284,18 @@ class HorizonOPTEviction(VectorizedEvictionPolicy):
             return np.where(np.isnan(q), base, (q - self._OFF) * 16384.0 + kid)
         if self._q1 is None:
             return unpred
-        return np.fmax(self._q1[kid], unpred)
+        if self._qe is not None:
+            assert self._sa is not None
+            return np.fmax(unpred + self._sa[kid], self._qe[kid])
+        q = self._q1[kid]
+        out = np.fmax(q, unpred)
+        if self._s1 is not None:
+            assert self._c1 is not None
+            s = self._s1[kid]
+            with np.errstate(invalid="ignore"):
+                soft = ~np.isnan(s) & ~(q >= s)
+            out = np.where(soft, _FC_SOFT - self._c1[kid] * _FC_CODE_STEP + unpred, out)
+        return out
 
 
 def fc_prefetch_candidates(
@@ -1451,10 +1571,12 @@ class ShadowEviction(VectorizedEvictionPolicy):
             if hasattr(ev, "bind_capacity"):
                 ev.bind_capacity(capacity)
 
-    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int) -> None:
+    def on_forecast(self, mask: np.ndarray, t0: int, now_tick: int,
+                    soft: np.ndarray | None = None) -> None:
+        kw = {} if soft is None else {"soft": soft}
         for ev in self._both():
             if hasattr(ev, "on_forecast"):
-                ev.on_forecast(mask, t0, now_tick)
+                ev.on_forecast(mask, t0, now_tick, **kw)
 
     @property
     def has_block(self) -> bool:
@@ -3307,6 +3429,8 @@ class ExpertCacheOffloader(BaseOffloader):
         # candidates and q1/q2 with the Python reference each layer-step
         self._native = None
         self._native_hopt = False
+        # prefetch victims in the demand-eviction order (VLLM_EC_FC_PF_VICTIM=policy)
+        self._fcp_pf_policy = False
         self._native_check = False
         self._native_dev = 0
         self._nat_ev: tuple = ()
@@ -3737,6 +3861,10 @@ class ExpertCacheOffloader(BaseOffloader):
                 gate_probe=int(env("VLLM_EC_FC_GATE_PROBE", "16")),
             )
             self._fcp_post = env("VLLM_EC_FC_PREFETCH_POST", "0") == "1"
+            pf_victim = env("VLLM_EC_FC_PF_VICTIM", "current")
+            if pf_victim not in ("current", "policy"):
+                raise ValueError(f"VLLM_EC_FC_PF_VICTIM={pf_victim!r}: current or policy")
+            self._fcp_pf_policy = pf_victim == "policy"
             self._fcp_preselect = env("VLLM_EC_FC_PRESELECT", "0") == "1"
             if env("VLLM_EC_FC_BATCH_COPY", "0") == "1":
                 cache.enable_batch_copy()
@@ -4764,6 +4892,8 @@ class ExpertCacheOffloader(BaseOffloader):
         cache.enable_native()
         self._native = cache._native
         self._native_hopt = isinstance(cache.eviction, HorizonOPTEviction)
+        if self._fcp_pf_policy:
+            self._native.set_pf_victim_policy(True)
         self._native_dev = torch.cuda.current_device()
         evs = [torch.cuda.Event() for _ in range(3)]  # demand fork, demand done, prefetch fork
         for ev in evs:
@@ -5184,10 +5314,13 @@ class ExpertCacheOffloader(BaseOffloader):
         if cache._lean_stats and not cache._stateful_policies:
             if (self._fcp_vq_i >= len(self._fcp_vq)
                     or cache._tick - self._fcp_vq_tick >= L):
-                self._fcp_build_victims(q1)
-            loaded = cache.fc_prefetch_load(
-                keys, floor, lambda f: self._fcp_next_victim(q1, f), fork, ev
-            )
+                if self._fcp_pf_policy:
+                    self._fcp_build_victims_policy()
+                else:
+                    self._fcp_build_victims(q1)
+            nxt = (self._fcp_next_victim_policy if self._fcp_pf_policy
+                   else lambda f: self._fcp_next_victim(q1, f))
+            loaded = cache.fc_prefetch_load(keys, floor, nxt, fork, ev)
         else:
             got = cache.load(
                 keys, _NO_HORIZON, cur_idx, "decode", source="prefetch",
@@ -5280,6 +5413,88 @@ class ExpertCacheOffloader(BaseOffloader):
                 st["stop_no_victim"] += 1
                 return -1
             self._fcp_build_victims(q1)
+
+    def _fcp_demand_order(self, slots: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Per resident slot: `HorizonOPTEviction.score` (the demand order), the
+        tier (0 unforecast, 1 soft, 2 top-8) and the predicted step (0 for
+        unforecast); Python-path policy tables (the native core has its own)."""
+        c = self._cache
+        assert c is not None
+        pol = c.eviction
+        kid = c._slot_key_id[slots]
+        lu = c._slot_last_used[slots].astype(np.float64)
+        tier = np.zeros(len(slots), np.int64)
+        tick = np.zeros(len(slots), np.int64)
+        if getattr(pol, "_q1", None) is None:
+            return lu, tier, tick
+        off = HorizonOPTEviction._OFF
+        q = pol._q1[kid]
+        sc = np.fmax(q, lu)
+        top = ~np.isnan(q)
+        if getattr(pol, "_s1", None) is not None:
+            sv = pol._s1[kid]
+            with np.errstate(invalid="ignore"):
+                soft = ~np.isnan(sv) & ~(q >= sv)
+            sc = np.where(soft, _FC_SOFT - pol._c1[kid] * _FC_CODE_STEP + lu, sc)
+            top &= ~soft
+            tier[soft] = 1
+            tick[soft] = (off - sv[soft]).astype(np.int64)
+        tier[top] = 2
+        tick[top] = (off - q[top]).astype(np.int64)
+        return sc, tier, tick
+
+    def _fcp_build_victims_policy(self) -> None:
+        """Prefetch victim queue in the demand-eviction order (VLLM_EC_FC_PF_VICTIM
+        =policy, native `build_victims_policy`): the 2 * `_FCP_VQ_LEN` unpinned
+        residents with the lowest demand scores, lowest first, ties lower slot."""
+        c = self._cache
+        assert c is not None
+        slots = np.flatnonzero(c._occ_mask & ~c._pinned_mask)
+        sc, tier, tick = self._fcp_demand_order(slots)
+        o = np.lexsort((slots, sc))[: 2 * self._FCP_VQ_LEN]
+        kid = c._slot_key_id[slots]
+        self._fcp_vq = [(int(slots[i]), int(kid[i]), float(sc[i]), int(tier[i]), int(tick[i]))
+                        for i in o]
+        self._fcp_vq_i = 0
+        self._fcp_vq_tick = c._tick
+        if self._fcp is not None:
+            self._fcp.stats["victim_queue_builds"] += 1
+
+    def _fcp_next_victim_policy(self, floor: int) -> int:
+        """Next queued slot still holding the same unpinned key with the same
+        demand score and predicted step; a top-8 entry predicted before `floor`
+        stops the queue (every later one is nearer), a soft one is skipped
+        (soft entries are ordered by code, not step); -1 also when the queue is
+        spent after one rebuild at this layer-step."""
+        c = self._cache
+        assert c is not None
+        st = self._fcp.stats if self._fcp is not None else defaultdict(float)
+        while True:
+            vq, i = self._fcp_vq, self._fcp_vq_i
+            while i < len(vq):
+                slot, kid, sc, tier, tick = vq[i]
+                if tier == 2 and tick < floor:
+                    self._fcp_vq_i = i
+                    st["stop_no_victim"] += 1
+                    return -1
+                i += 1
+                if tier == 1 and tick < floor:
+                    continue
+                if not (c._occ_mask[slot] and not c._pinned_mask[slot]
+                        and c._slot_key_id[slot] == kid):
+                    continue
+                s2, _, t2 = self._fcp_demand_order(np.array([slot]))
+                if s2[0] != sc or t2[0] != tick:
+                    continue
+                self._fcp_vq_i = i
+                st["evict_unpredicted" if tier == 0 else "evict_predicted"] += 1
+                st[f"pf_victims_tier{tier}"] += 1
+                return slot
+            self._fcp_vq_i = i
+            if self._fcp_vq_tick == c._tick:
+                st["stop_no_victim"] += 1
+                return -1
+            self._fcp_build_victims_policy()
 
     def _fcp_next_done_event(self) -> "torch.cuda.Event":
         """Ring of completion events for prefetch batches (one per layer-step
@@ -5591,6 +5806,15 @@ class ExpertCacheOffloader(BaseOffloader):
                 "unused_resident": len(cache.fc_prefetch_unused),
             }
         ev = cache.eviction if cache is not None else None
+        if getattr(ev, "soft_installs", 0):
+            out["soft_tier"] = {"installs": ev.soft_installs}
+            if self._native is not None:
+                pool, soft, top8 = self._native.tier_victims()
+                out["soft_tier"]["demand_victims"] = {
+                    "unpredicted": pool, "soft": soft, "top8": top8}
+                pool, soft, top8 = self._native.pf_tier_victims()
+                out["soft_tier"]["prefetch_victims_policy_queue"] = {
+                    "unpredicted": pool, "soft": soft, "top8": top8}
         if hasattr(ev, "shadow_calls"):
             out["shadow_calls"] = ev.shadow_calls
         rt = self._forecast_rt

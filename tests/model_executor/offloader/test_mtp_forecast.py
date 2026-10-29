@@ -170,6 +170,37 @@ def test_depth_masks_bits_and_truncation():
     assert np.array_equal(as_u16.astype(np.int64), want)
 
 
+def test_soft_rank_codes_match_simulator():
+    """simulator_for_caching sim_verify_k_hopt_weighted.rank_codes."""
+    assert mf.soft_rank_codes(8, 32).tolist() == list(range(9, 33))
+    want = [8 + -(-24 * (i + 1 - 8) // 8) for i in range(8, 16)]
+    assert mf.soft_rank_codes(8, 16).tolist() == want
+
+
+def test_depth_masks_and_codes_ranks_9_to_32():
+    g = torch.Generator().manual_seed(4)
+    logits = torch.randn(2, 5, L, E, generator=g)
+    bits, codes = mf.depth_masks_and_codes(logits, 8, 32, 4, mf.soft_rank_codes(8, 32))
+    assert torch.equal(bits, mf.depth_masks(logits, 8, 4))
+    assert codes.shape == (2, 4, L * E) and codes.dtype == torch.uint8
+    order = logits[:, :4].argsort(-1, descending=True)
+    want = torch.zeros(2, 4, L, E, dtype=torch.uint8)
+    want.scatter_(-1, order[..., 8:32], torch.arange(9, 33, dtype=torch.uint8).expand(2, 4, L, 24))
+    want = want.reshape(2, 4, L * E)
+    assert torch.equal(codes, want)
+    # verify_k = 2: depths 0-2 / 3-4 (of h_use 5) -> steps 0 / 1, best code per step
+    logits5 = torch.randn(2, 5, L, E, generator=g)
+    _, flat = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32))
+    _, steps = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32), True, 2)
+    assert steps.shape == (2, mf.soft_steps(5, True, 2), L * E) == (2, 2, L * E)
+    f = torch.where(flat == 0, 255, flat.int())
+    for j, (a, b) in enumerate(((0, 3), (3, 5))):
+        best = f[:, a:b].amin(1)
+        assert torch.equal(steps[:, j].int(), torch.where(best == 255, 0, best)), j
+    _, one = mf.depth_masks_and_codes(logits5, 8, 32, 5, mf.soft_rank_codes(8, 32), True, None)
+    assert one.shape == (2, 1, L * E)
+
+
 def test_or_masks_and_truth_mask():
     m = np.array([[1, 0, 2], [4, 8, 0], [16, 0, 0]], np.uint16)
     assert mf.or_masks(m, np.array([True, False, True])).tolist() == [17, 0, 2]
@@ -220,9 +251,12 @@ def test_slot_pool_quarantine_and_generations():
 class _Sink:
     def __init__(self):
         self.calls = []
+        self.soft = []
 
-    def on_forecast(self, mask, t0, now):
+    def on_forecast(self, mask, t0, now, soft=None):
         self.calls.append((mask.copy(), t0, now))
+        if soft is not None:
+            self.soft.append((len(self.calls), soft.copy()))
 
 
 def _mgr(n_d2h=2):
@@ -339,21 +373,21 @@ class _Sim:
 
     def __init__(self, card=None, n_d2h=2, auto=True, quarantine=2, max_seqs=4, n_buf=2,
                  hist_active_rows=False, capture_staged=False, topk_dtype=torch.int64,
-                 stage_max_tokens=None):
+                 stage_max_tokens=None, soft_top=0, predictor=None):
         self.card = card or _card(h_model=2, n_hist=3, top_m=8)
         self.pool = mf.SlotPool(max_seqs + quarantine)
         self.sink = _Sink()
         self.events = []
         self.mgr = mf.ForecastManager(self.card, self.sink, self.pool, n_d2h=n_d2h, write_event=self.events.append)
         self.fake = mf.FakeSideStream(auto_complete=auto)
-        self.pred = _FakePredictor(self.card.T)
+        self.pred = predictor or _FakePredictor(self.card.T)
         self.emb = torch.randn(1000, 4)
         self.rt = mf.ForecastRuntime(
             self.card, self.mgr, self.pred, self.emb, max_num_seqs=max_seqs,
             quarantine=quarantine, device="cpu", n_buf=n_buf, drafter_dim=4,
             hidden_dtype=torch.float32, logits_dtype=torch.float32, fake=self.fake,
             hist_active_rows=hist_active_rows, capture_staged=capture_staged,
-            stage_max_tokens=stage_max_tokens,
+            stage_max_tokens=stage_max_tokens, soft_top=soft_top,
         )
         self.topk_dtype = topk_dtype
         self.tick = 0
@@ -805,6 +839,42 @@ def test_manager_install_drops_depths_past_the_drafted_ones():
         mgr.publish(seq, 0, 0, [pool.identity("a")], 1, d2h, m.copy(), _Flag(True), drafts=drafts)
         assert mgr.poll(1, 1)
         assert mgr.sink.calls[-1][0][5] == want
+
+
+class _RandPredictor:
+    """Tie-free logits, kept for checks."""
+
+    def __init__(self, T):
+        self.T, self.out = T, []
+        self.g = torch.Generator().manual_seed(12)
+
+    def __call__(self, hid, ctx_ids, ctx_probs, dids, **hist):
+        self.out.append(torch.randn(ctx_ids.shape[0], self.T, L, E, generator=self.g))
+        return self.out[-1]
+
+
+def test_runtime_soft_tier_installs_after_each_block():
+    """VLLM_EC_FC_SOFT_TOP: every install is followed by the soft tier of the
+    same block, the kept requests' codes for ranks 9..32 of each (depth,
+    layer); without it the sink gets none."""
+    card = _card(h_model=2, n_hist=3, top_m=8)
+    s = _Sim(card, soft_top=32, predictor=_RandPredictor(card.T))
+    s.step([_prefill("a", 6), _prefill("b", 4, 300)])
+    s.step([_decode("a", 500), _decode("b", 501)])
+    s.step([_decode("a", 502), _decode("b", 503)])
+    assert len(s.sink.calls) == 1 and [n for n, _ in s.sink.soft] == [1]
+    lg = s.pred.out[0][:2, : card.h_use]
+    order = lg.argsort(-1, descending=True)
+    codes = torch.zeros(2, card.h_use, L, E, dtype=torch.uint8)
+    codes.scatter_(-1, order[..., 8:32], torch.arange(9, 33, dtype=torch.uint8).expand(
+        2, card.h_use, L, 24))
+    got = s.sink.soft[0][1]
+    assert got.shape == (2, card.h_use, L * E) and (got > 8).sum() > 1000
+    assert np.array_equal(got, codes.reshape(2, card.h_use, L * E).numpy())
+    plain = _Sim(card, predictor=_RandPredictor(card.T))
+    for reqs in ([_prefill("a", 6)], [_decode("a", 500)], [_decode("a", 501)]):
+        plain.step(reqs)
+    assert len(plain.sink.calls) == 1 and plain.sink.soft == []
 
 
 def test_manager_retire_drops_the_in_force_block():

@@ -315,6 +315,49 @@ def depth_masks(logits: torch.Tensor, top_m: int, h_use: int) -> torch.Tensor:
     return (sel << shifts).sum(1, dtype=torch.int32)
 
 
+def soft_rank_codes(top_m: int, soft_top: int) -> torch.Tensor:
+    """Simulator `rank_codes` for 0-based ranks `top_m .. soft_top-1`:
+    `8 + ceil(24 (rank + 1 - 8) / (soft_top - 8))`, the rank itself at 32."""
+    r = torch.arange(top_m + 1, soft_top + 1)
+    return (8 + torch.div(24 * (r - 8) + soft_top - 9, soft_top - 8,
+                          rounding_mode="floor")).to(torch.uint8)
+
+
+def soft_steps(h_use: int, verify: bool, verify_k: int | None) -> int:
+    """Steps a block's depths map to (`verify_step_masks`)."""
+    if not verify:
+        return h_use
+    return 1 if verify_k is None else -(-h_use // (verify_k + 1))
+
+
+def depth_masks_and_codes(
+    logits: torch.Tensor, top_m: int, soft_top: int, h_use: int, codes: torch.Tensor,
+    verify: bool = False, verify_k: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`depth_masks` plus the soft tier from one top-`soft_top`: (B, steps,
+    NUM_KEYS) uint8, per step (`soft_steps`) the best (lowest) of its depths'
+    codes, `codes[rank - top_m]` for experts at 0-based rank
+    `top_m .. soft_top-1` of token `d`, layer `l`; 0 if none."""
+    B = logits.shape[0]
+    idx = logits[:, :h_use].topk(soft_top, dim=-1).indices
+    idx = idx + (torch.arange(NUM_LAYERS, device=logits.device) * NUM_EXPERTS).view(
+        1, 1, NUM_LAYERS, 1
+    )
+    sel = torch.zeros(B, h_use, NUM_KEYS, dtype=torch.int32, device=logits.device)
+    sel.scatter_(2, idx[..., :top_m].flatten(2), 1)
+    shifts = torch.arange(h_use, device=logits.device, dtype=torch.int32).view(1, -1, 1)
+    deep = idx[..., top_m:]
+    out = torch.full((B, h_use, NUM_KEYS), 255, dtype=torch.uint8, device=logits.device)
+    out.scatter_(2, deep.flatten(2), codes.view(1, 1, 1, -1).expand_as(deep).flatten(2))
+    S = soft_steps(h_use, verify, verify_k)
+    if verify:
+        g = -(-h_use // S)
+        if S * g > h_use:
+            out = torch.cat([out, out.new_full((B, S * g - h_use, NUM_KEYS), 255)], 1)
+        out = out.view(B, S, g, NUM_KEYS).amin(2)
+    return (sel << shifts).sum(1, dtype=torch.int32), torch.where(out == 255, 0, out)
+
+
 def verify_step_masks(masks: np.ndarray, verify_k: int | None) -> np.ndarray:
     """Verified drafts: depth bits (one per forecast token) -> step bits (one
     per upcoming verify step). With `verify_k` = k, step j runs depths
@@ -441,6 +484,8 @@ class _Block:
     masks: np.ndarray | None = None  # private copy once installed
     keep: np.ndarray | None = None
     mask_id: int = -1
+    host_soft: np.ndarray | None = None  # soft tier: pinned view, uint8 codes
+    soft: np.ndarray | None = None  # private copy once installed
     drafts: int | None = None  # 7H: drafts behind the forecast (None = all)
 
 
@@ -592,11 +637,12 @@ class ForecastManager:
         host_masks: np.ndarray,
         done: EventLike,
         drafts: int | None = None,
+        host_soft: np.ndarray | None = None,
     ) -> None:
         self.stats["published"] += 1
         self.pending.append(
             _Block(seq, src_iter, t0, list(contributors), bucket, done, d2h_slot, host_masks,
-                   drafts=drafts)
+                   drafts=drafts, host_soft=host_soft)
         )
         self._emit({
             "type": "fc_publish",
@@ -640,9 +686,13 @@ class ForecastManager:
         b = done[-1]
         assert b.host_masks is not None
         b.masks = np.array(b.host_masks[: len(b.contributors)], dtype=np.uint16)
+        if b.host_soft is not None:
+            b.soft = np.array(b.host_soft[: len(b.contributors)], dtype=np.uint8)
         if b.drafts is not None:
             # 7H: depths past the drafted ones came from zero rows
             b.masks &= np.uint16((1 << (b.drafts + 1)) - 1)
+            if b.soft is not None:
+                raise ValueError("soft tier: blocks with a draft count are not supported")
         if self.verify:
             b.masks = verify_step_masks(b.masks, self.verify_k)
         self._release_d2h(b)
@@ -654,7 +704,7 @@ class ForecastManager:
         if self.sidecar is not None:
             self.sidecar.add(f"r{b.seq}", b.masks.reshape(-1))
         b.mask_id = self._new_mask_id(mask)
-        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.sink.on_forecast(mask, b.t0, now_tick, **self._soft_kw(b))
         self.in_force = b
         lag = now_tick - b.t0
         h = self.stats["install_lag_hist"]
@@ -672,6 +722,14 @@ class ForecastManager:
             "mask_id": b.mask_id,
         })
         return True
+
+    def _soft_kw(self, b: _Block) -> dict[str, np.ndarray]:
+        """`on_forecast`'s soft tier: the kept requests' step codes (the sink
+        merges them)."""
+        if b.soft is None or b.keep is None:
+            return {}
+        self.stats["soft_installs"] = self.stats.get("soft_installs", 0) + 1
+        return {"soft": b.soft if b.keep.all() else b.soft[b.keep]}
 
     def retire(self) -> None:
         """7H: forecasting paused (depth controller "off" mode): drop the
@@ -701,7 +759,7 @@ class ForecastManager:
         b.keep[removed] = False
         mask = or_masks(b.masks, b.keep)
         b.mask_id = self._new_mask_id(mask)
-        self.sink.on_forecast(mask, b.t0, now_tick)
+        self.sink.on_forecast(mask, b.t0, now_tick, **self._soft_kw(b))
         self.stats["rebuilds"] += 1
         self._emit({
             "type": "fc_rebuild",
@@ -906,6 +964,7 @@ class ForecastRuntime:
         capture_staged: bool = False,
         side_stream: torch.cuda.Stream | None = None,
         stage_max_tokens: int | None = None,
+        soft_top: int = 0,
     ):
         self.card = card
         self.manager = manager
@@ -979,6 +1038,15 @@ class ForecastRuntime:
                        for k in range(n_buf) for b in self.buckets}
         self._bits = {(k, b): z(b, NUM_KEYS, dtype=torch.int16)
                       for k in range(n_buf) for b in self.buckets}
+        # Soft tier (simulator hopt_w_rank): ranks top_m+1..soft_top as codes
+        self.soft_top = soft_top
+        if soft_top and not (card.top_m == TOPK and TOPK < soft_top <= NUM_EXPERTS):
+            raise ValueError(f"soft_top={soft_top} needs top_m={card.top_m} == {TOPK} < it <= "
+                             f"{NUM_EXPERTS}")
+        self._soft_codes = soft_rank_codes(card.top_m, soft_top).to(dev) if soft_top else None
+        self._soft_steps = soft_steps(card.h_use, manager.verify, manager.verify_k)
+        self._soft = {(k, b): z(b, self._soft_steps, NUM_KEYS, dtype=torch.uint8)
+                      for k in range(n_buf) for b in self.buckets} if soft_top else {}
         self._graphs: dict[tuple[str, int, int], Any] = {}
         n_d2h = len(manager._free_d2h)
         self.d2h = [
@@ -986,6 +1054,12 @@ class ForecastRuntime:
             for _ in range(n_d2h)
         ]
         self.d2h_np = [t.numpy().view(np.uint16) for t in self.d2h]
+        self.d2h_soft = [
+            torch.zeros(max_num_seqs, self._soft_steps, NUM_KEYS, dtype=torch.uint8,
+                        pin_memory=self.cuda)
+            for _ in range(n_d2h)
+        ] if soft_top else []
+        self.d2h_soft_np = [t.numpy() for t in self.d2h_soft]
         # S3 passes a unique stream: the side programs' graphs (captured on it)
         # then run concurrently with the target without sharing its cuBLAS
         # workspace, which a pooled stream could.
@@ -1005,6 +1079,8 @@ class ForecastRuntime:
             int(os.environ.get("VLLM_MTP_BG_DEPTH", "0") or 0)
             or os.environ.get("VLLM_MTP_DEPTH_CTRL", "")
         )
+        if soft_top and self._dyn_drafts:
+            raise ValueError("soft tier: VLLM_MTP_BG_DEPTH / VLLM_MTP_DEPTH_CTRL not supported")
         self._pending_resets: list[int] = []
         self._decode_idx: list[int] = []  # input-batch indices of decode reqs
         self._gate_src: tuple[int, list[int]] | None = None  # (iteration, dec)
@@ -1264,6 +1340,10 @@ class ForecastRuntime:
                 self.d2h[d2h][: len(dec)].copy_(
                     self._bits[(k, fb)][: len(dec)], non_blocking=self.cuda
                 )
+                if self.soft_top:
+                    self.d2h_soft[d2h][: len(dec)].copy_(
+                        self._soft[(k, fb)][: len(dec)], non_blocking=self.cuda
+                    )
                 if self.checksum_path and self.cuda:
                     self._accumulate_checksum(k, fb, len(dec), len(plan.reqs), it)
                 if self.race_path and self.cuda:
@@ -1285,6 +1365,7 @@ class ForecastRuntime:
                 mgr.publish(
                     seq, it, now_tick, contributors, fb, d2h, self.d2h_np[d2h], done,
                     drafts=n_drafts if self._dyn_drafts else None,
+                    host_soft=self.d2h_soft_np[d2h] if self.soft_top else None,
                 )
         self._step = None
 
@@ -1480,7 +1561,15 @@ class ForecastRuntime:
                 logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
         else:
             logits = self.predictor(hid, inp["ctx_prob_ids"], inp["ctx_probs"], dids, **kw)
-        self._bits[(k, b)].copy_(depth_masks(logits.float(), card.top_m, card.h_use))
+        if self.soft_top:
+            assert self._soft_codes is not None
+            bits, codes = depth_masks_and_codes(
+                logits.float(), card.top_m, self.soft_top, card.h_use, self._soft_codes,
+                self.manager.verify, self.manager.verify_k)
+            self._bits[(k, b)].copy_(bits)
+            self._soft[(k, b)].copy_(codes)
+        else:
+            self._bits[(k, b)].copy_(depth_masks(logits.float(), card.top_m, card.h_use))
         out = self._logits_out.get((k, b))
         if out is not None:
             out.copy_(logits.float())

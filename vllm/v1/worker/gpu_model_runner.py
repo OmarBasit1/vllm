@@ -5400,6 +5400,12 @@ class GPUModelRunner(
                 break
         if card.n_hist and embed is None:
             raise ValueError("forecast history needs the target embed_tokens")
+        # Soft tier (simulator hopt_w_rank): ranks top_m+1..N of the forecast
+        # between the unpredicted keys and the top-8 (prefetch victims: see
+        # VLLM_EC_FC_PF_VICTIM)
+        soft_top = int(env.get("VLLM_EC_FC_SOFT_TOP", "0"))
+        if soft_top and not getattr(sink, "accepts_soft", False):
+            raise ValueError(f"VLLM_EC_FC_SOFT_TOP needs a soft-tier sink, got {sink!r}")
         self._fc_rt = mf.ForecastRuntime(
             card,
             manager,
@@ -5430,13 +5436,14 @@ class GPUModelRunner(
             capture_staged=env.get("VLLM_MTP_CAPTURE_STAGED", "0") == "1",
             side_stream=new_unique_stream(self.device) if self._mtp_side_draft else None,
             stage_max_tokens=max_seqs * (1 + self.num_spec_tokens) if verify else None,
+            soft_top=soft_top,
         )
         self._fc_rt.capture_graphs()
         self._fc_rt.log_routes = bool(trace)
         offloader.attach_forecast(self._fc_rt)
         logger.info(
-            "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d",
-            model_dir, card.h_model, card.n_hist, card.h_use, card.top_m,
+            "MTP forecast: %s H_model=%d n_hist=%d H_use=%d top_m=%d soft_top=%d",
+            model_dir, card.h_model, card.n_hist, card.h_use, card.top_m, soft_top,
         )
         if verify:
             logger.info("MTP forecast in verify mode (7B V1): K=%d", self.num_spec_tokens)

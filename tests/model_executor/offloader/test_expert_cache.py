@@ -3174,6 +3174,7 @@ from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
     HorizonOPTEviction,
     HorizonOPTLFUEviction,
     ShadowEviction,
+    soft_merge,
 )
 
 
@@ -3202,8 +3203,8 @@ def _fc_drive(cache, schedule, installs=None, buckets=None):
     hits, victims = [], []
     for i, (layer, gids) in enumerate(schedule):
         if installs and i in installs:
-            mask, t0 = installs[i]
-            cache.eviction.on_forecast(mask, t0, cache._tick)
+            mask, t0, *soft = installs[i]
+            cache.eviction.on_forecast(mask, t0, cache._tick, **({"soft": soft[0]} if soft else {}))
         name = f"layer.{layer}"
         res = {g for g in gids if cache.is_resident(name, g)}
         hits.append(tuple(g in res for g in gids))
@@ -3353,6 +3354,148 @@ def test_horizon_opt_matches_simulator_block_kernel(seed):
     installs = {t * L: (_fc_block(b, t * L, L, E), t * L) for t, b in blocks.items()}
     got, _ = _fc_drive(_fc_cache(HorizonOPTEviction(), L, E, pool), sched, installs)
     assert got == _ref_block_sim(routing, L, E, pool, blocks)
+
+
+def _ref_block_sim_codes(routing, L, E, capacity, blocks):
+    """`_ref_block_sim` with rank codes (simulator `score_hopt_w_rank`):
+    `blocks[t]` = {(l, g): {depth: code}}, code 1..8 top-8, 9..32 soft. A
+    key carries the code of its next predicted step; tiers unpredicted (LRU)
+    < soft (deepest code first, then LRU) < top-8 (farthest first)."""
+    INF = float("inf")
+    resident, last_used, pnext, code, ents = set(), {}, {}, {}, {}
+    hits = []
+    for t, it in enumerate(routing):
+        if t in blocks:
+            pnext, code, ents = {}, {}, {}
+            for (layer, g), dc in blocks[t].items():
+                steps = sorted(((t + d) * L + layer, c) for d, c in dc.items())
+                ents[(layer, g)] = steps
+                pnext[(layer, g)], code[(layer, g)] = steps[0]
+        for layer in range(L):
+            s = t * L + layer
+            keys = [(layer, g) for g in it[layer]]
+            hits.append(tuple(k in resident for k in keys))
+            for k in keys:
+                last_used[k] = s
+            miss = [k for k in keys if k not in resident]
+            need = len(resident) + len(miss) - capacity
+            if need > 0:
+                cand = [k for k in resident if k not in keys]
+
+                def score(k):
+                    p = pnext.get(k, INF)
+                    if p == INF:
+                        return (-(2**62) + last_used[k], k)
+                    if code[k] > 8:
+                        return (-(2**61) - (code[k] << 25) + last_used[k], k)
+                    return (-p, k)
+
+                for k in sorted(cand, key=score)[:need]:
+                    resident.discard(k)
+            resident.update(miss)
+            for k, steps in ents.items():
+                if pnext.get(k) == s:
+                    later = [x for x in steps if x[0] > s]
+                    pnext[k], code[k] = later[0] if later else (INF, 0)
+    return hits
+
+
+def _soft_fixture(seed, L, E, n_iters, H=4):
+    """Top-1 routing; per (iteration, depth, layer) at most one top-8 key
+    (the true expert or a random one) and one other soft key (random code
+    9..32): no two keys tie on any tier's order."""
+    rng = np.random.default_rng(seed)
+    routing = [[[int(rng.integers(E))] for _ in range(L)] for _ in range(n_iters)]
+    blocks = {}
+    for t in range(1, n_iters):
+        blk: dict = {}
+        for d in range(min(H, n_iters - t)):
+            for layer in range(L):
+                u = rng.random()
+                g8 = routing[t + d][layer][0] if u < 0.4 else (
+                    int(rng.integers(E)) if u < 0.7 else None)
+                if g8 is not None:
+                    blk.setdefault((layer, g8), {})[d] = int(rng.integers(1, 9))
+                gs = routing[t + d][layer][0] if rng.random() < 0.4 else int(rng.integers(E))
+                if gs != g8 and rng.random() < 0.8:
+                    blk.setdefault((layer, gs), {})[d] = int(rng.integers(9, 33))
+        blocks[t] = blk
+    return routing, blocks
+
+
+def _soft_install(blk, L, E):
+    """{(l, g): {depth: code}} -> (top-8 uint16 mask, (16, L*E) soft codes)."""
+    mask = np.zeros(L * E, np.uint16)
+    soft = np.zeros((16, L * E), np.uint8)
+    for (layer, g), dc in blk.items():
+        for d, c in dc.items():
+            if c <= 8:
+                mask[layer * E + g] |= 1 << d
+            else:
+                soft[d, layer * E + g] = c
+    return mask, soft
+
+
+def test_horizon_opt_soft_tier_matches_simulator_block_kernel():
+    """Soft tier (simulator hopt_w_rank) on tie-free fixtures: the same
+    hit/miss sequence as the simulator's semantics, and it changes the
+    result against top-8 H-OPT on most seeds (the tiers decide victims)."""
+    L, E, pool = 3, 5, 6
+    differs = 0
+    for seed in range(8):
+        routing, blocks = _soft_fixture(seed, L, E, n_iters=120)
+        sched = [(layer, it[layer]) for it in routing for layer in range(L)]
+        installs = {}
+        for t, b in blocks.items():
+            mask, soft = _soft_install(b, L, E)
+            installs[t * L] = (mask, t * L, soft)
+        got, _ = _fc_drive(_fc_cache(HorizonOPTEviction(), L, E, pool), sched, installs)
+        assert got == _ref_block_sim_codes(routing, L, E, pool, blocks), seed
+        top8 = {t: {k: {d: c for d, c in dc.items() if c <= 8} for k, dc in b.items()}
+                for t, b in blocks.items()}
+        top8 = {t: {k: dc for k, dc in b.items() if dc} for t, b in top8.items()}
+        differs += got != _ref_block_sim_codes(routing, L, E, pool, top8)
+    assert differs >= 4
+
+
+def test_horizon_opt_soft_tier_next_step_code_and_drop():
+    """A key's tier is its next usable step's: soft at depth 0 then top-8 at
+    depth 1 scores soft until depth 0's step has run; the next install
+    without a soft tier drops it."""
+    L, E = 2, 4
+    ev = HorizonOPTEviction()
+    ev.bind_num_experts(E)
+    ev.bind_num_layers(L)
+    mask, soft = _soft_install({(0, 1): {0: 20, 1: 3}, (1, 2): {0: 9}, (1, 3): {0: 30}}, L, E)
+    ev.on_forecast(mask, t0=10, now_tick=10, soft=soft)
+    ctx = EvictionContext(cur_layer_idx=0, num_layers=L, tick=11, max_freq=1)
+    kid = np.array([1, E + 2, E + 3, 0])
+    f = VictimFeatures(last_used=np.array([4.0, 2.0, 5.0, 7.0]), key_id=kid)
+    # unpredicted < soft code 30 < soft code 20 (LRU irrelevant) < soft code 9
+    assert np.argsort(ev.score([None] * 4, f, ctx)).tolist() == [3, 2, 0, 1]
+    ev.on_step(0, 11)
+    ev.on_step(1, 12)  # layer 0's depth-0 step (tick 11) has run: (0, 1) is top-8 now
+    s = ev.score([None] * 4, f, ctx)
+    assert s[0] == ev._OFF - 13 and np.argsort(s).tolist() == [3, 2, 1, 0]
+    # rebuild: a code at a top-8 step is ignored (the top-8 wins)
+    ev.on_forecast(mask, t0=10, now_tick=12, soft=_soft_install({(0, 1): {1: 12}}, L, E)[1])
+    assert ev.score([None] * 4, f, ctx).tolist() == [ev._OFF - 13, 2.0, 5.0, 7.0]
+    ev.on_forecast(mask, t0=12, now_tick=12)
+    assert ev._s1 is None
+    s = ev.score([None] * 4, f, ctx)
+    assert s.tolist()[1:] == [2.0, 5.0, 7.0]
+
+
+def test_soft_merge_best_code_per_request_top8_wins():
+    rows = np.zeros((3, 2, 4), np.uint8)
+    rows[0, 0, 0], rows[1, 0, 0] = 20, 12
+    rows[1, 1, 1] = 25
+    rows[2, 0, 2] = 9
+    rows[0, 0, 3], rows[2, 1, 3] = 10, 13  # step 0 of key 3 is top-8
+    top8 = np.array([0, 0, 0, 0b01], np.uint16)
+    out = soft_merge(rows, top8)
+    assert out.tolist() == [[12, 0, 9, 0], [0, 25, 0, 13]]
+    assert soft_merge(rows[:0], top8).tolist() == [[0] * 4, [0] * 4]
 
 
 def _ref_belady(sched, capacity):
@@ -3570,7 +3713,10 @@ def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
         t0 = cache._tick
         for layer_idx, (m, topk) in enumerate(zip(mods, step)):
             if forecasts and (i, layer_idx) in forecasts:
-                cache.eviction.on_forecast(forecasts[(i, layer_idx)], t0, cache._tick)
+                fc = forecasts[(i, layer_idx)]
+                mask, soft = fc if isinstance(fc, tuple) else (fc, None)
+                cache.eviction.on_forecast(mask, t0, cache._tick,
+                                           **({"soft": soft} if soft is not None else {}))
             for _ in off.iter_expert_waves(m, topk.to(DEVICE)):
                 emap = m._expert_map.cpu()
                 maps.append(emap.tolist())
@@ -3749,6 +3895,84 @@ def test_native_core_state_consistent_under_ties(monkeypatch, policy):
     if policy == "horizon_opt":
         assert run["fc"][0]["issued"] > 0
         assert set(run["fc"][1]) <= set(c.key_to_slot)
+
+
+@requires_cuda
+def test_native_core_matches_python_path_soft_tier(monkeypatch):
+    """Soft tier: native decode layer-steps give the Python path's hits,
+    victims, maps and counters when no eviction scores tie (one top-8 and
+    six soft keys per (layer, depth), distinct last uses), with victims
+    taken from the unpredicted and the soft tier."""
+    L, E = 4, 16
+    steps = _tie_free_steps(L, E, 60, seed=3)
+    g = np.random.default_rng(6)
+    forecasts = {}
+    for key, mask in _tie_free_forecasts(steps, L, E, E, seed=5).items():
+        # two requests' rows: min code wins, codes at top-8 steps are ignored
+        soft = np.zeros((2, 4, L * E), np.uint8)
+        for layer in range(L):
+            for d in range(4):
+                free = [e for e in range(E) if not (mask[layer * E + e] >> d) & 1]
+                for e in g.choice(free, 6, replace=False):
+                    soft[g.integers(2), d, layer * E + e] = g.integers(9, 33)
+                    if g.random() < 0.3:
+                        soft[g.integers(2), d, layer * E + e] = g.integers(9, 33)
+                top = [e for e in range(E) if (mask[layer * E + e] >> d) & 1]
+                soft[g.integers(2), d, layer * E + top[0]] = g.integers(9, 33)
+        forecasts[key] = (mask, soft)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1"}
+    base = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(), forecasts)
+    nat = _phase6_run(monkeypatch, 1, {**knobs, "VLLM_EC_NATIVE": "1", "VLLM_EC_NATIVE_CHECK": "1"},
+                      steps, HorizonOPTEviction(), forecasts)
+    plain = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(),
+                        {k: m for k, (m, _) in forecasts.items()})
+    assert nat["native"] and not base["native"]
+    assert sum(base["counters"][3].values()) > 0  # evicts
+    for key in ("maps", "residency", "counters", "last_used"):
+        assert nat[key] == base[key], key
+    assert plain["residency"] != base["residency"]  # the soft tier decided victims
+    unpred, soft, top8 = nat["cache"].eviction._native.tier_victims()
+    assert soft > 0 and unpred > 0
+
+
+@requires_cuda
+@pytest.mark.parametrize("pf_victim", ["current", "policy"])
+def test_native_core_matches_python_path_soft_tier_prefetch(monkeypatch, pf_victim):
+    """Soft tier with 7G prefetch: native decode layer-steps (demand victims
+    by the soft tier, prefetch victims from either queue) give the Python
+    path's hits, victims, prefetches, maps and counters when no score ties;
+    the policy-order queue takes prefetch victims from the soft tier."""
+    L, E = 4, 16
+    steps = _tie_free_steps(L, E, 60, seed=3)
+    g = np.random.default_rng(6)
+    forecasts = {}
+    for key, mask in _tie_free_forecasts(steps, L, E, E, seed=5).items():
+        soft = np.zeros((4, L * E), np.uint8)
+        for layer in range(L):
+            for d in range(4):
+                free = [e for e in range(E) if not (mask[layer * E + e] >> d) & 1]
+                for e in g.choice(free, 6, replace=False):
+                    soft[d, layer * E + e] = g.integers(9, 33)
+        forecasts[key] = (mask, soft)
+    monkeypatch.setenv("VLLM_EC_FC_PF_VICTIM", pf_victim)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+             "VLLM_EC_FC_PREFETCH": "1"}
+    kw = {"forecasts": forecasts, "fc_budget": 3}
+    base = _phase6_run(monkeypatch, 1, knobs, steps, HorizonOPTEviction(), **kw)
+    nat = _phase6_run(monkeypatch, 1, {**knobs, "VLLM_EC_NATIVE": "1", "VLLM_EC_NATIVE_CHECK": "1"},
+                      steps, HorizonOPTEviction(), **kw)
+    assert nat["native"] and not base["native"]
+    assert base["fc"][0]["issued"] > 0 and sum(base["counters"][3].values()) > 0
+    chk = nat["check"]
+    assert chk["native_check_calls"] > 0
+    assert not any(v for k, v in chk.items() if k != "native_check_calls"), chk
+    for key in ("maps", "residency", "counters", "last_used", "fc"):
+        assert nat[key] == base[key], key
+    pf = nat["cache"].eviction._native.pf_tier_victims()
+    if pf_victim == "policy":
+        assert pf[1] > 0, pf  # soft-tier prefetch victims
+    else:
+        assert pf == (0, 0, 0)
 
 
 # ---------------------------------------------------------------------------
