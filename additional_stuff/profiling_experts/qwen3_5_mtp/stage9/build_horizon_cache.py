@@ -45,6 +45,14 @@ INPUT features (from t-1 unless noted)
                                            Enables the "stickiness" scalar (top-8 overlap
                                            between the last two real tokens) without
                                            re-reading the traces.                 [TODO 4c]
+  prev2_real_topk       uint8   [2, 40, 8] routing of the 2nd- and 3rd-most-recent real
+                                           tokens (row 0 == prev_real_topk). Padded by
+                                           repeating the oldest one available.  [R5 #2e]
+  prev2_real_weights    float16 [2, 40, 8] their router weights -- the joint model's
+                                           per-token context slots need weights, and
+                                           prev_real_topk alone has only ids
+  n_prev_real           int8               real tokens this request has so far,
+                                           including the last one, capped at 3
   decay_ids             uint8   [40, 32]   the 32 most-used experts per layer over a
                                            DECAYED window of this request's recent real
                                            tokens (half-life 64 tokens)         [TODO 4b.3]
@@ -62,6 +70,10 @@ LABELS (from t)
   bonus_weights         float16 [40, 8]
   draft_weights         float16 [K, 40, 8]
   label_num_accepted    int8               acc_t: draft_i is a real token iff i <= this
+  bonus_prob_ids        uint8   [40, 32]   the label tokens' top-32 router probs with their
+  bonus_probs           float16 [40, 32]   expert ids (ranks 0..7 == *_topk). Teacher for
+  draft_prob_ids        uint8   [K, 40, 32] truncated distillation, TODO 6.2 -- the
+  draft_probs           float16 [K, 40, 32] near-miss experts ranked 9..32
 
 ID / bookkeeping
   request_id            str
@@ -78,6 +90,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -128,12 +141,15 @@ def _process(args):
         # only needs the tail: at half-life 64 a prefill's early rows contribute
         # ~0, so 256 rows is far past the point of mattering.
         real_topk = topk[real_slice][-DECAY_TAIL:].astype(np.uint8)
+        real_tw = tw[real_slice][-3:].astype(np.float16)       # weights of the last 3 only
 
         complete = None
         if not pre and nd == K and n == K + 1:
             complete = {
                 "bonus_topk": topk[0].astype(np.uint8), "draft_topk": topk[1:].astype(np.uint8),
                 "bonus_weights": tw[0].astype(np.float16), "draft_weights": tw[1:].astype(np.float16),
+                "bonus_prob_ids": pid[0].astype(np.uint8), "bonus_probs": pv[0].astype(np.float16),
+                "draft_prob_ids": pid[1:].astype(np.uint8), "draft_probs": pv[1:].astype(np.float16),
                 "label_num_accepted": acc,
                 "draft_token_ids": np.asarray(it["req_draft_token_ids"][0], np.int32),
                 "position": int(unpack(it["token_positions"])[0]),
@@ -181,7 +197,7 @@ def _process(args):
                 skipped["register_bad_step_shapes"] = skipped.get("register_bad_step_shapes", 0) + 1
         elif steps:
             skipped["register_num_steps_ne_K"] = skipped.get("register_num_steps_ne_K", 0) + 1
-        out.append((rid, ino, register, complete, real_ids, real_topk))
+        out.append((rid, ino, register, complete, real_ids, real_topk, real_tw))
     return out, skipped
 
 
@@ -191,42 +207,87 @@ FIELDS = {
     "current_topk": np.uint8, "num_accepted_prev": np.int8, "from_prefill": np.uint8,
     "prev_token_ids": np.int32, "n_prev_token_ids": np.int8,
     "prev_real_topk": np.uint8, "decay_ids": np.uint8, "decay_vals": np.float16,
+    "prev2_real_topk": np.uint8, "prev2_real_weights": np.float16, "n_prev_real": np.int8,
     "bonus_topk": np.uint8, "draft_topk": np.uint8, "bonus_weights": np.float16, "draft_weights": np.float16,
+    "bonus_prob_ids": np.uint8, "bonus_probs": np.float16, "draft_prob_ids": np.uint8, "draft_probs": np.float16,
     "label_num_accepted": np.int8, "draft_token_ids": np.int32, "position": np.int32,
 }
 
 
-def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None) -> Path:
-    trace_dir = TRACE_ROOT / "verify" / workload
+def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None,
+          trace_mode: str = "verify", label_mode: str = "verified_chunk") -> Path:
+    trace_dir = TRACE_ROOT / trace_mode / workload
     jobs = [(d, c, K) for d, c in chunk_jobs(trace_dir, limit)]
     if not jobs:
         raise SystemExit(f"no indexed chunks under {trace_dir}")
     t0 = time.time()
     cols: dict[str, list] = {k: [] for k in FIELDS}
     rids, inos = [], []
+    original_accs = []
     skipped: dict[str, int] = {}
     pending = None  # (rid, iter_no, register) of the previous iteration
     cur_rid, hist = None, []  # rolling real-token ids within the current request
     gamma = 0.5 ** (1.0 / DECAY_HALFLIFE)
     decay = np.zeros((NUM_LAYERS, NUM_EXPERTS), np.float32)   # rolling decayed counts
     prev_routing = None   # routing of the most recent real token, for stickiness
+    rhist: list = []      # (topk, weights) of this request's last 3 real tokens, newest last
+    actual_candidates, actual_labels = deque(), deque()
+    actual_tail_dropped = 0
     n_iters = n_unjoined = 0
     with ProcessPoolExecutor(procs) as ex:
         for ci, (recs, sk) in enumerate(ex.map(_process, jobs, chunksize=2), 1):
             for k, v in sk.items():
                 skipped[k] = skipped.get(k, 0) + v
-            for rid, ino, register, complete, real_ids, real_topk in recs:
+            for rid, ino, register, complete, real_ids, real_topk, real_tw in recs:
                 n_iters += 1
+                if label_mode == "actual_continuation" and cur_rid is not None and rid != cur_rid:
+                    actual_tail_dropped += len(actual_candidates)
+                    actual_candidates.clear()
+                    actual_labels.clear()
                 if complete is not None:
                     if pending is not None and pending[0] == rid and pending[1] == ino - 1 and pending[2] is not None:
-                        for k, v in pending[2].items():
-                            cols[k].append(v)
-                        for k, v in complete.items():
-                            cols[k].append(v)
-                        rids.append(rid)
-                        inos.append(ino)
+                        if label_mode == "verified_chunk":
+                            for k, v in pending[2].items():
+                                cols[k].append(v)
+                            for k, v in complete.items():
+                                cols[k].append(v)
+                            rids.append(rid)
+                            inos.append(ino)
+                        else:
+                            actual_candidates.append((rid, ino, pending[2], complete["draft_token_ids"],
+                                                      complete["position"], complete["label_num_accepted"]))
+                            actual_labels.append({k: complete[k] for k in
+                                                  ("bonus_topk", "bonus_weights", "bonus_prob_ids", "bonus_probs")})
+                            if len(actual_labels) == K + 1:
+                                crid, cino, creg, cdids, cpos, corig_acc = actual_candidates.popleft()
+                                window = list(actual_labels)
+                                ccomplete = {
+                                    "bonus_topk": window[0]["bonus_topk"],
+                                    "draft_topk": np.stack([x["bonus_topk"] for x in window[1:]]),
+                                    "bonus_weights": window[0]["bonus_weights"],
+                                    "draft_weights": np.stack([x["bonus_weights"] for x in window[1:]]),
+                                    "bonus_prob_ids": window[0]["bonus_prob_ids"],
+                                    "draft_prob_ids": np.stack([x["bonus_prob_ids"] for x in window[1:]]),
+                                    "bonus_probs": window[0]["bonus_probs"],
+                                    "draft_probs": np.stack([x["bonus_probs"] for x in window[1:]]),
+                                    "label_num_accepted": np.int8(K),
+                                    "draft_token_ids": cdids,
+                                    "position": cpos,
+                                }
+                                for k, v in creg.items():
+                                    cols[k].append(v)
+                                for k, v in ccomplete.items():
+                                    cols[k].append(v)
+                                rids.append(crid)
+                                inos.append(cino)
+                                original_accs.append(corig_acc)
+                                actual_labels.popleft()
                     else:
                         n_unjoined += 1
+                        if label_mode == "actual_continuation":
+                            actual_tail_dropped += len(actual_candidates)
+                            actual_candidates.clear()
+                            actual_labels.clear()
                 # register of t is "state after iteration t", so its token-id
                 # history includes t's own real tokens -- same convention as
                 # last_accepted_topk, which is t's LAST real token's routing.
@@ -234,6 +295,9 @@ def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None) 
                     cur_rid, hist = rid, []
                     decay[:] = 0.0
                     prev_routing = None
+                    rhist = []
+                rhist.extend(zip(real_topk[-len(real_tw):], real_tw))
+                del rhist[:-3]
                 hist.extend(int(x) for x in real_ids)
                 del hist[:-8]
                 # decay the window by one step per real token, then add that
@@ -256,6 +320,12 @@ def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None) 
                     register["prev_real_topk"] = (real_topk[-2] if m >= 2 else
                                                   (prev_routing if prev_routing is not None
                                                    else real_topk[-1])).astype(np.uint8)
+                    # same fallback as prev_real_topk: with fewer real tokens
+                    # than asked for, repeat the oldest one available
+                    older = [rhist[max(len(rhist) - 1 - j, 0)] for j in (1, 2)]
+                    register["prev2_real_topk"] = np.stack([t for t, _ in older]).astype(np.uint8)
+                    register["prev2_real_weights"] = np.stack([w for _, w in older]).astype(np.float16)
+                    register["n_prev_real"] = np.int8(len(rhist))
                     top = np.argpartition(-decay, DECAY_TOPM, axis=1)[:, :DECAY_TOPM]
                     val = np.take_along_axis(decay, top, axis=1)
                     o2 = np.argsort(-val, axis=1)
@@ -269,6 +339,9 @@ def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None) 
             if ci % 500 == 0 or ci == len(jobs):
                 print(f"[{workload}] {ci}/{len(jobs)} chunks, {len(rids)} samples, {time.time()-t0:.0f}s", flush=True)
 
+    if label_mode == "actual_continuation":
+        actual_tail_dropped += len(actual_candidates)
+
     d = out_root / workload
     d.mkdir(parents=True, exist_ok=True)
     for k, dt in FIELDS.items():
@@ -276,8 +349,12 @@ def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None) 
         cols[k] = None
     np.save(d / "request_id.npy", np.array(rids))
     np.save(d / "iter_no.npy", np.array(inos, np.int64))
+    if label_mode == "actual_continuation":
+        np.save(d / "original_label_num_accepted.npy", np.asarray(original_accs, np.int8))
     meta = {"workload": workload, "K": K, "source": str(trace_dir), "n_chunks": len(jobs), "n_iterations": n_iters,
             "n_samples": len(rids), "unjoined_completions": n_unjoined, "skipped": skipped,
+            "trace_mode": trace_mode, "label_mode": label_mode,
+            "actual_tail_samples_dropped": actual_tail_dropped,
             "partial": bool(limit), "built": time.strftime("%Y-%m-%dT%H:%M:%S")}
     (d / "meta.json").write_text(json.dumps(meta, indent=2))
     print(f"[{workload}] wrote {len(rids)} samples -> {d} ({time.time()-t0:.0f}s); unjoined={n_unjoined} "
@@ -289,19 +366,27 @@ def check_cache(d: Path) -> dict:
     """Cross-sample invariants that the join must satisfy. Independent of the
     raw traces: a wrong join (e.g. pairing t's labels with t-2's features, or
     reading acc from the wrong iteration) breaks these."""
+    meta = json.loads((d / "meta.json").read_text())
+    actual = meta.get("label_mode") == "actual_continuation"
     L = lambda k: np.load(d / f"{k}.npy", mmap_mode="r")  # noqa: E731
     rid, ino = L("request_id"), L("iter_no")
     lab, prev = L("label_num_accepted").astype(np.int64), L("num_accepted_prev").astype(np.int64)
     pos, frm = L("position").astype(np.int64), L("from_prefill").astype(bool)
     same = (rid[1:] == rid[:-1]) & (ino[1:] == ino[:-1] + 1)
+    if actual:
+        acc_handoff = None
+        position_advance = float((pos[1:][same] == pos[:-1][same] + 1).mean()) if same.any() else None
+    else:
+        acc_handoff = float((lab[:-1][same] == prev[1:][same]).mean()) if same.any() else None
+        position_advance = float((pos[1:][same] == pos[:-1][same] + 1 + lab[:-1][same]).mean()) \
+            if same.any() else None
     res = {
         "samples": len(rid), "requests": len(np.unique(rid)),
         "from_prefill_samples": int(frm.sum()),
         # t's label acc must be what t+1 sees as its previous acc
-        "acc_handoff_ok_frac": float((lab[:-1][same] == prev[1:][same]).mean()) if same.any() else None,
+        "acc_handoff_ok_frac": acc_handoff,
         # bonus position advances by 1 + accepted drafts
-        "position_advance_ok_frac": float((pos[1:][same] == pos[:-1][same] + 1 + lab[:-1][same]).mean())
-        if same.any() else None,
+        "position_advance_ok_frac": position_advance,
         "prefill_samples_have_prev_minus1": bool(np.all(prev[frm] == -1)),
         "one_prefill_sample_per_request_max": bool(np.bincount(np.unique(rid[frm], return_inverse=True)[1]).max() <= 1)
         if frm.any() else True,
@@ -313,28 +398,69 @@ def check_cache(d: Path) -> dict:
     # draft_token_ids rather than just restating the join.
     pti, npti = L("prev_token_ids"), L("n_prev_token_ids").astype(np.int64)
     dti = L("draft_token_ids")
-    pair = np.nonzero(same & (lab[:-1] >= 1))[0]
+    pair = np.array([], dtype=np.int64) if actual else np.nonzero(same & (lab[:-1] >= 1))[0]
     if len(pair):
         expect = np.asarray(dti)[pair, lab[pair] - 1]
         res["prev_token_id_matches_accepted_draft_frac"] = float((np.asarray(pti)[pair + 1, 0] == expect).mean())
         res["prev_token_id_pairs_checked"] = int(len(pair))
     res["n_prev_token_ids_min"] = int(npti.min())
     res["n_prev_token_ids_eq3_frac"] = float((npti == 3).mean())
+    if actual:
+        original_acc = L("original_label_num_accepted")
+        res["source_acceptance_all_zero"] = bool(np.all(original_acc == 0))
+        res["all_nine_actual_labels_valid"] = bool(np.all(lab == meta["K"]))
+        pair = np.nonzero(same)[0]
+        good = total = 0
+        bt, dt = L("bonus_topk"), L("draft_topk")
+        for s in range(0, len(pair), 32768):
+            p = pair[s:s + 32768]
+            if not len(p):
+                continue
+            first = np.all(np.asarray(dt[p, 0]) == np.asarray(bt[p + 1]), axis=(1, 2))
+            rest = np.all(np.asarray(dt[p, 1:]) == np.asarray(dt[p + 1, :-1]), axis=(1, 2, 3))
+            good += int((first & rest).sum())
+            total += len(p)
+        res["actual_label_window_overlap_ok_frac"] = float(good / total) if total else None
+        res["actual_label_overlap_pairs_checked"] = int(total)
     la, pid = L("last_accepted_topk"), L("last_accepted_prob_ids")
     n = min(len(rid), 100_000)
     idx = np.linspace(0, len(rid) - 1, n).astype(np.int64)
     res["prob_ids8_eq_last_accepted_topk_frac"] = float((np.asarray(pid[idx, :, :8]) == np.asarray(la[idx])).mean())
     w = np.asarray(L("last_accepted_weights")[idx]).astype(np.float64)
     res["last_accepted_weights_sum_maxdev"] = float(np.abs(w.sum(-1) - 1).max())
+    if (d / "bonus_prob_ids.npy").exists():
+        # label-side teacher: its ranks 0..7 must BE the label set, or the
+        # distillation target would disagree with the hard target
+        res["bonus_prob_ids8_eq_bonus_topk_frac"] = float(
+            (np.asarray(L("bonus_prob_ids")[idx, :, :8]) == np.asarray(L("bonus_topk")[idx])).mean())
+        res["draft_prob_ids8_eq_draft_topk_frac"] = float(
+            (np.asarray(L("draft_prob_ids")[idx, :, :, :8]) == np.asarray(L("draft_topk")[idx])).mean())
+        dp = np.asarray(L("draft_probs")[idx]).astype(np.float32)
+        res["draft_probs_sorted_desc_frac"] = float((np.diff(dp, axis=-1) <= 1e-3).mean())
+    if (d / "prev2_real_topk.npy").exists():
+        # row 0 is built from a different rolling buffer than prev_real_topk,
+        # so equality is a real cross-check of the new field, not a restatement
+        p2 = L("prev2_real_topk")
+        res["prev2_row0_eq_prev_real_topk_frac"] = float((np.asarray(p2[:, 0]) == np.asarray(L("prev_real_topk"))).mean())
+        w2 = np.asarray(L("prev2_real_weights")[idx]).astype(np.float64)
+        res["prev2_real_weights_sum_maxdev"] = float(np.abs(w2.sum(-1) - 1).max())
+        res["n_prev_real_eq3_frac"] = float((np.asarray(L("n_prev_real")) == 3).mean())
     dh = np.asarray(L("drafter_hidden")[idx]).astype(np.float32)
     res["drafter_hidden_finite"] = bool(np.isfinite(dh).all())
     res["drafter_hidden_rows_nonzero_frac"] = float((np.abs(dh).sum(-1) > 0).mean())
-    res["ok"] = (res["acc_handoff_ok_frac"] in (None, 1.0) and res["position_advance_ok_frac"] in (None, 1.0)
+    mode_ok = ((res["source_acceptance_all_zero"] and res["all_nine_actual_labels_valid"]
+                and res["actual_label_window_overlap_ok_frac"] in (None, 1.0)) if actual
+               else res["acc_handoff_ok_frac"] in (None, 1.0))
+    res["ok"] = (mode_ok and res["position_advance_ok_frac"] in (None, 1.0)
                  and res["prefill_samples_have_prev_minus1"] and res["one_prefill_sample_per_request_max"]
                  and res["prob_ids8_eq_last_accepted_topk_frac"] == 1.0 and res["drafter_hidden_finite"]
                  and res["drafter_hidden_rows_nonzero_frac"] == 1.0 and res["last_accepted_weights_sum_maxdev"] < 5e-3
                  and res.get("prev_token_id_matches_accepted_draft_frac", 1.0) == 1.0
-                 and res["n_prev_token_ids_min"] >= 1)
+                 and res["n_prev_token_ids_min"] >= 1
+                 and res.get("prev2_row0_eq_prev_real_topk_frac", 1.0) == 1.0
+                 and res.get("bonus_prob_ids8_eq_bonus_topk_frac", 1.0) == 1.0
+                 and res.get("draft_prob_ids8_eq_draft_topk_frac", 1.0) == 1.0
+                 and res.get("prev2_real_weights_sum_maxdev", 0.0) < 5e-3)
     return res
 
 
@@ -344,11 +470,19 @@ def main() -> None:
     ap.add_argument("--procs", type=int, default=12)
     ap.add_argument("--k", type=int, default=8)
     ap.add_argument("--out-root", type=Path, default=OUT_ROOT)
+    ap.add_argument("--trace-mode", choices=["verify", "draft_only"], default="verify")
+    ap.add_argument("--label-mode", choices=["verified_chunk", "actual_continuation"],
+                    default="verified_chunk")
     ap.add_argument("--limit-chunks", type=int, default=None)
     ap.add_argument("--check-only", action="store_true", help="validate existing output, do not rebuild")
     a = ap.parse_args()
+    if a.label_mode == "actual_continuation" and a.trace_mode != "draft_only":
+        raise SystemExit("--label-mode actual_continuation requires --trace-mode draft_only")
+    if not a.check_only and a.label_mode == "actual_continuation" and a.out_root == OUT_ROOT:
+        raise SystemExit("actual-continuation labels require explicit --out-root to protect horizon_cache_s9")
     for w in a.workload:
-        d = a.out_root / w if a.check_only else build(w, a.procs, a.k, a.out_root, a.limit_chunks)
+        d = (a.out_root / w if a.check_only else
+             build(w, a.procs, a.k, a.out_root, a.limit_chunks, a.trace_mode, a.label_mode))
         r = check_cache(d)
         print(json.dumps({"workload": w, **r}, indent=2), flush=True)
         if not r["ok"]:
