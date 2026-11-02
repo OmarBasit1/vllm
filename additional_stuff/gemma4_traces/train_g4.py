@@ -239,8 +239,16 @@ def train(a, data: Data, tr: torch.Tensor, va: torch.Tensor, init_kwargs: dict, 
             b = perm[i:i + a.batch_size]
             m = torch.ones(len(b), data.T, device=data.device) if a.full_labels else data.acc_mask[b].float()
             y = data.y_soft(b, a.soft_T, a.soft_lambda, a.soft_tau) if a.soft_labels else data.y(b)
-            per_tok = F.binary_cross_entropy_with_logits(model(*data.x(b)), y,
-                                                         reduction="none").mean((2, 3))
+            logits = model(*data.x(b))
+            per_tok = F.binary_cross_entropy_with_logits(logits, y, reduction="none").mean((2, 3))
+            if a.trunc_kd:
+                # light forecaster tier option 2 (2026-10-29, Qwen winner): truncated distillation
+                # -sum_{i in router top-32} q_i log softmax(z)_i, q renormalised over the 32, divided by
+                # NUM_EXPERTS so trunc_lambda=1 matches BCE's per-logit gradient scale (= Qwen bce_trunc_kd)
+                q = data.t_p[b].float()
+                q = q / q.sum(-1, keepdim=True).clamp(min=1e-8)
+                lsm = F.log_softmax(logits, -1).gather(-1, data.t_ids[b].long())
+                per_tok = per_tok + a.trunc_lambda * (-(q * lsm).sum(-1).div(NUM_EXPERTS).mean(-1))
             loss = (per_tok * m).sum() / m.sum()
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -271,6 +279,7 @@ def model_name(a) -> str:
             + f"__joint-transformer-d{a.d_model}x{a.n_layers}-h{a.n_heads}-{a.mask}mask-ctxbonus"
             + ("-fulllabels" if a.full_labels else "")
             + (f"-softT{a.soft_T}l{a.soft_lambda}" if a.soft_labels else "")
+            + (f"-trunckd{a.trunc_lambda:g}" if a.trunc_kd else "")
             + (f"-dec-grouped{a.dec_groups}x{a.dec_hidden}" if a.decoder == "grouped" else ""))
 
 
@@ -329,6 +338,8 @@ def main() -> None:
     ap.add_argument("--soft-T", type=int, default=16)
     ap.add_argument("--soft-lambda", type=float, default=0.25)
     ap.add_argument("--soft-tau", type=float, default=4.0)
+    ap.add_argument("--trunc-kd", action="store_true", help="BCE + trunc_lambda * truncated top-32 CE (Qwen tier option 2)")
+    ap.add_argument("--trunc-lambda", type=float, default=1.0)
     ap.add_argument("--max-per-set", type=int, default=None, help="smoke runs: first N samples per set")
     ap.add_argument("--smoke", action="store_true", help="2 epochs")
     a = ap.parse_args()
@@ -339,7 +350,7 @@ def main() -> None:
     t_start = time.time()
     names = token_names(a.H)
     print(f"loading {a.cache_root} sets={a.sets} H={a.H} target_hidden={a.target_hidden}", flush=True)
-    data = Data(a.cache_root, a.sets, a.H, a.device, a.target_hidden, a.max_per_set, a.soft_labels)
+    data = Data(a.cache_root, a.sets, a.H, a.device, a.target_hidden, a.max_per_set, a.soft_labels or a.trunc_kd)
     prior_split = check_prior_split(a.prior, data, a.max_per_set is not None or a.sets != list(SETS))
     print(f"prior split: {prior_split}", flush=True)
     prior = prior_buffers(a.prior)
@@ -390,7 +401,7 @@ def main() -> None:
                 "inputs": JointTokenExpertPredictor.__doc__, "init_kwargs": init_kwargs,
                 "train_config": {k: getattr(a, k) for k in ("batch_size", "lr", "dropout", "max_epochs", "patience",
                                                              "full_labels", "seed", "soft_labels", "soft_T",
-                                                             "soft_lambda", "soft_tau")},
+                                                             "soft_lambda", "soft_tau", "trunc_kd", "trunc_lambda")},
                 "best_epoch": hist["best_epoch"], "val_ap_mean_over_tokens": hist["best_val_ap"],
                 "test": per_set, "headline": res["headline"],
                 "data": {"cache": str(a.cache_root), "sets": a.sets, "prior": str(a.prior),
