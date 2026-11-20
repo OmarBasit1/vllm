@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from collections.abc import Callable
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -89,6 +91,18 @@ def determine_expert_counts(
     )
 
     return global_num_experts, logical_num_experts, num_fused_shared_experts
+
+
+def _routed_experts_override() -> type[RoutedExperts] | None:
+    """The `RoutedExperts` subclass named by `VLLM_ROUTED_EXPERTS_CLS`."""
+    spec = envs.VLLM_ROUTED_EXPERTS_CLS
+    if not spec:
+        return None
+    module, _, name = spec.partition(":")
+    cls = getattr(importlib.import_module(module), name)
+    if not (isinstance(cls, type) and issubclass(cls, RoutedExperts)):
+        raise TypeError(f"VLLM_ROUTED_EXPERTS_CLS={spec} is not a RoutedExperts")
+    return cls
 
 
 def FusedMoEFactory(
@@ -417,7 +431,7 @@ def FusedMoEFactory(
             "expert_substitution": expert_substitution,
         }
     elif routed_experts_cls is None:
-        routed_experts_cls = RoutedExperts
+        routed_experts_cls = _routed_experts_override() or RoutedExperts
 
     assert params_dtype is not None
     routed_experts = routed_experts_cls(
