@@ -334,6 +334,7 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_ROUTED_EXPERTS_CLS: str | None = None
+    VLLM_ATTN_LAYER_CONFIG_FN: str | None = None
     VLLM_RELOAD_MODE: Literal["layerwise", "direct"] = "layerwise"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
@@ -2349,6 +2350,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "module:Class" of a RoutedExperts subclass that MoE layers use when the
     # model does not pass its own routed_experts_cls.
     "VLLM_ROUTED_EXPERTS_CLS": lambda: os.getenv("VLLM_ROUTED_EXPERTS_CLS"),
+    # "module:function" called as fn(layer, vllm_config) for decoder attention
+    # layers; a non-None KVCacheLayerConfig it returns replaces the default one
+    # (e.g. a windowed KV manager for an out-of-tree split-attention backend).
+    "VLLM_ATTN_LAYER_CONFIG_FN": lambda: os.getenv("VLLM_ATTN_LAYER_CONFIG_FN"),
     # How weight updates reload the model: "layerwise" rebuilds each layer
     # from the checkpoint tensors; "direct" writes them into the live
     # tensors and reruns post-load processing in place.

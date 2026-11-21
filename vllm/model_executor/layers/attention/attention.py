@@ -657,6 +657,11 @@ class Attention(nn.Module, AttentionLayerBase):
             return None
         # Should not be called for enc-dec attention.
         assert self.attn_type == AttentionType.DECODER
+        override = _attn_layer_config_override()
+        if override is not None:
+            config = override(self, vllm_config)
+            if config is not None:
+                return config
         quant_mode = get_kv_quant_mode(self.kv_cache_dtype)
         if self.sliding_window is not None:
             assert not self.attn_backend.is_mla(), (
@@ -724,6 +729,17 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_quant_mode=quant_mode,
             )
             return FullAttentionManager.layer_config(spec)
+
+
+def _attn_layer_config_override():
+    """The function named by VLLM_ATTN_LAYER_CONFIG_FN ("module:function"), or None."""
+    name = envs.VLLM_ATTN_LAYER_CONFIG_FN
+    if not name:
+        return None
+    import importlib
+
+    module, _, fn = name.partition(":")
+    return getattr(importlib.import_module(module), fn)
 
 
 def get_attention_context(
