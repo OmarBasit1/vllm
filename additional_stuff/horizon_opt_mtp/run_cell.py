@@ -73,6 +73,9 @@ EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 # MoE-Infinity baseline (agents/paper_mlsys/moe-infinty, Phase 1 output)
 MI_EAMC = os.environ.get(
     "HOPT_MI_EAMC", "/export3/obasit/ClusterMoE/moe_infinity/eamc_train_c1000/eamc_counts.npy")
+# FineMoE baseline (agents/paper_mlsys/finemoe, build_store.py output)
+FM_STORE = os.environ.get(
+    "HOPT_FM_STORE", "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz")
 
 # MoE-Infinity Phase 6 (moe-infinty PLAN L3): V4p's verify forecaster + a pEAM head
 PREDICTOR_PEAM = os.environ.get(
@@ -194,6 +197,15 @@ ARMS: dict[str, dict] = {
     "FineMoE": {"policy": "finemoe",
                 "env": {"VLLM_FINEMOE_STORE":
                         "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz"}},
+    # agents/paper_sigmetrics/agents_fair_finemoe_moe-infinty: the two baselines as
+    # their papers describe them, on H-OPT's tree. One token per step, the paper's
+    # own predictor / eviction / prefetch, their own policy on prompt steps
+    # (`prefill_policy` overrides --prefill-policy), native cache bookkeeping.
+    "mi-orig": {"policy": "moe_infinity", "prefill_policy": "same",
+                "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC, "VLLM_MOE_INFINITY_PREFILL": "1",
+                        "VLLM_EC_NATIVE": "1"}},
+    "fm-orig": {"policy": "finemoe", "prefill_policy": "same",
+                "env": {"VLLM_FINEMOE_STORE": FM_STORE}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
@@ -202,6 +214,10 @@ ARMS: dict[str, dict] = {
 
 def server_config(a) -> tuple[list[str], dict[str, str]]:
     arm = ARMS[a.arm]
+    if arm.get("prefill_policy", a.prefill_policy) != a.prefill_policy:
+        print(f"note: arm {a.arm} uses --prefill-policy {arm['prefill_policy']} "
+              f"({a.prefill_policy} ignored)")
+        a.prefill_policy = arm["prefill_policy"]
     if "k_draft" in arm and a.k_draft != arm["k_draft"]:
         print(f"note: arm {a.arm} drafts {arm['k_draft']} per step (--k-draft {a.k_draft} ignored)")
         a.k_draft = arm["k_draft"]

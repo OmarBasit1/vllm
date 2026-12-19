@@ -281,6 +281,9 @@ class MoEInfinityPredictor:
         self.reqs: dict[str, _ReqTrace] = {}
         self.layout: list[tuple[str, int, bool]] = []
         self.decode_only = False
+        # predict on steps that include a prompt too (fair-baselines PLAN 4.3)
+        self.predict_prefill = False
+        self._predict = False
         self.cur_layer = -1
         self.row_sum: np.ndarray = np.zeros(self.L, np.float64)
         self._g: np.ndarray = 1.0 - np.arange(self.L) / self.L  # Algorithm 1 layer weight (O5)
@@ -321,7 +324,8 @@ class MoEInfinityPredictor:
                 tr = self.reqs[rid] = _ReqTrace(self.L, self.E)
             tr.cos = tr.match = tr.peam_rows = tr.peam_tot = None
         self._n = self.eamc.size
-        r = len(self.layout) if self.decode_only else 0
+        self._predict = bool(self.layout) and (self.decode_only or self.predict_prefill)
+        r = len(self.layout) if self._predict else 0
         self._dot = np.zeros((r, self._n), np.float64)
         self._qsq = np.zeros(r, np.float64)
         self._cos = np.empty((r, self._n), np.float64)
@@ -362,7 +366,7 @@ class MoEInfinityPredictor:
             counts = np.bincount(rows.reshape(-1), minlength=self.E)
             tr = self.reqs[rid]
             (tr.decode if is_decode else tr.prefill)[layer] += counts
-            if self.decode_only and n_ent:
+            if self._predict and n_ent:
                 nz = np.flatnonzero(counts)
                 q = counts[nz] / counts.sum()
                 self._dot[i] += q @ norm_t[layer, nz, :n_ent].astype(np.float64)
@@ -421,15 +425,24 @@ class MoEInfinityPredictor:
             return np.zeros(self.L * self.E, np.float64)
         return (self._sum.reshape(self.L, self.E) * self._f[:, None]).reshape(-1)
 
-    def keep_score(self, key_id: np.ndarray) -> np.ndarray:
-        """`alg1_keep_score(self.peam, self.row_sum, key_id)`, as a gather from
-        a table `(f_l * x + eps) * (1 - l/L) / row_sum_l` built once per layer."""
+    def ptable(self) -> np.ndarray | None:
+        """The Algorithm 1 keep-score of every key, flat [L * E]:
+        `(f_l * x + eps) * (1 - l/L) / row_sum_l`, built once per layer.
+        None without a prediction (every score 0)."""
         if not self.has_prediction or self._sum is None:
-            return np.zeros(key_id.shape, np.float64)
+            return None
         if self._p is None:
             self._p = np.empty(self.L * self.E, np.float64)
             _nb_ptable(self._sum.reshape(self.L, self.E), self._f, self._coef, self.eps, self._p)
-        return self._p[key_id]
+        return self._p
+
+    def keep_score(self, key_id: np.ndarray) -> np.ndarray:
+        """`alg1_keep_score(self.peam, self.row_sum, key_id)`, as a gather from
+        `ptable`."""
+        p = self.ptable()
+        if p is None:
+            return np.zeros(key_id.shape, np.float64)
+        return p[key_id]
 
     def prefetch_candidates(self) -> np.ndarray:
         """Expert ids of layer l + 1: per decode request its top-`prefetch_top`

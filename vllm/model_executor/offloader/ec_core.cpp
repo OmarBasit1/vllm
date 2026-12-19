@@ -688,6 +688,27 @@ class Core {
     mil_rs_ = py::array_t<double>();
   }
 
+  // Paper MoE-Infinity (`MoEInfinityEviction`): victims by a keep-score table
+  // the predictor rebuilds per layer (`MoEInfinityPredictor.ptable`, K
+  // doubles); no table = every score 0 = least recently used. Reuses the MI-L
+  // victim order and `mil_prefetch`.
+  void enable_ptab() {
+    mil_ = true;
+    ptab_mode_ = true;
+  }
+
+  void set_ptab(py::array table) {
+    ptab_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(table);
+    if (!ptab_ || ptab_.size() != K_) throw std::invalid_argument("ptab");
+    ptab_p_ = ptab_.data();
+    has_ptab_ = true;
+  }
+
+  void clear_ptab() {
+    has_ptab_ = false;
+    ptab_ = py::array_t<double>();
+  }
+
   // MI-L prefetch (`_mil_prefetch_issue` -> `load`, lean): layer `nxt`'s
   // candidate expert ids `gids` in order, resident ones skipped, the first
   // `budget`; free slots lowest first, then `mil_victims` at `cur_layer`.
@@ -812,6 +833,7 @@ class Core {
  private:
   // `MoEInfinityPEAMEviction._scores` for one key: same operations, same order.
   double mil_score(int64_t kid, int cur_layer) const {
+    if (ptab_mode_) return has_ptab_ ? ptab_p_[kid] : 0.0;
     if (!has_mil_table_) return 0.0;
     const int c = std::min(std::max(cur_layer, 0), L_ - 1);
     const int l = int(kid / E_);
@@ -1281,7 +1303,9 @@ class Core {
   std::vector<int64_t> pend_seq_;
   int64_t next_seq_ = 0;
   // MoE-Infinity MI-L
-  bool mil_ = false, has_mil_table_ = false;
+  bool mil_ = false, has_mil_table_ = false, ptab_mode_ = false, has_ptab_ = false;
+  py::array_t<double> ptab_;
+  const double* ptab_p_ = nullptr;
   double mil_eps_ = 0.0;
   py::array_t<double> mil_px_, mil_t_, mil_rs_;
   const double *mil_px_p_ = nullptr, *mil_t_p_ = nullptr, *mil_rs_p_ = nullptr;
@@ -1323,6 +1347,9 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("key_slot", &Core::key_slot)
       .def("peek_candidates", &Core::peek_candidates)
       .def("enable_mil", &Core::enable_mil)
+      .def("enable_ptab", &Core::enable_ptab)
+      .def("set_ptab", &Core::set_ptab)
+      .def("clear_ptab", &Core::clear_ptab)
       .def("set_mil_table", &Core::set_mil_table)
       .def("clear_mil_table", &Core::clear_mil_table)
       .def("mil_prefetch", &Core::mil_prefetch)
