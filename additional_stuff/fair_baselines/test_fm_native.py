@@ -236,3 +236,35 @@ def test_native_queue_matches_python_queue(monkeypatch, seed):
     for key in ("maps", "residency", "counters", "last_used", "freq", "fm", "cstats"):
         assert nat[key] == base[key], key
         assert natq[key] == base[key], key
+
+
+def test_fast_apply_matches_numpy_apply():
+    """Phase 4e (`VLLM_FINEMOE_FAST=1`): `FineMoERuntime._apply` through
+    `_nb_apply` writes the same policy p, queue p / pending and mask, and the
+    same stats, as the numpy version."""
+    from vllm.model_executor.offloader.finemoe_runtime import FineMoERuntime
+
+    Lr, J = 6, 32
+    outs = []
+    for fast in (False, True):
+        rt = FineMoERuntime.__new__(FineMoERuntime)
+        rt.J, rt._fast, rt._nop = J, fast, np.zeros(0)
+        rt._mask = np.zeros(J, bool)
+        rt.queue = fm.PrefetchQueue(Lr, J)
+        rt.policy = FineMoEEviction()
+        rt.policy.bind_num_experts(J)
+        rt.policy.bind_num_layers(Lr)
+        rt.stats = defaultdict(float)
+        g = np.random.default_rng(4)
+        rt._hp = np.zeros((Lr, 2 * J + 1), np.float32)
+        for it in range(60):
+            t = it % Lr
+            rt._hp[t, :J] = g.random(J)
+            rt._hp[t, J:2 * J] = g.random(J) < 0.2
+            rt._hp[t, 2 * J] = g.random()
+            if t == 0:
+                rt.queue.reset()
+            rt._apply(t)
+        outs.append((rt.policy.p.tobytes(), rt.queue._p.tobytes(),
+                     rt.queue._pending.tobytes(), rt._mask.tobytes(), dict(rt.stats)))
+    assert outs[0] == outs[1]
