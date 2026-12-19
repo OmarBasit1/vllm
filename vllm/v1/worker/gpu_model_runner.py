@@ -5343,6 +5343,9 @@ class GPUModelRunner(
             get_offloader().attach_finemoe_capture(self._fm_capture)
         fm_store = os.environ.get("VLLM_FINEMOE_STORE", "")
         if fm_store:
+            from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+                _get_num_experts_per_tok,
+            )
             from vllm.model_executor.offloader.finemoe_runtime import FineMoERuntime
 
             hf = self.model_config.hf_text_config
@@ -5351,7 +5354,7 @@ class GPUModelRunner(
                 self.device,
                 self.max_num_reqs,
                 self.model.embed_input_ids,
-                top_k=int(hf.num_experts_per_tok),
+                top_k=int(_get_num_experts_per_tok(hf)),
                 logits_dtype=self.model_config.dtype,
             )
             get_offloader().attach_finemoe(self._fm_rt)
