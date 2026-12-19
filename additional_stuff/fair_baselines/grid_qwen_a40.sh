@@ -29,6 +29,9 @@ args() {
     hopt-t32) echo "--arm V4pB --k-draft 6 --verify-k 2 --prefill-policy mru $NAT --env VLLM_MTP_DEPTH_CTRL= --env VLLM_EC_FC_SOFT_TOP=32 --env VLLM_EC_FC_PF_VICTIM=policy" ;;
     mi-orig) echo "--arm mi-orig" ;;
     fm-orig) echo "--arm fm-orig" ;;
+    # Gate 4c: the paper policies with no predictor (MI: LRU order; FineMoE: p uniform)
+    mi-off) echo "--arm mi-orig --env VLLM_MOE_INFINITY_OFF=1" ;;
+    fm-off) echo "--arm fm-orig --env VLLM_FINEMOE_STORE=" ;;
     *) return 1 ;;
   esac
 }
@@ -44,8 +47,9 @@ wait_idle() {
   done
 }
 
-run() {  # system bs
-  local name="$1-c$CAP-b$2" out="$OUT/$1-c$CAP-b$2" pid t0
+run() {  # system bs [repeat]
+  local name="$1-c$CAP-b$2${3:+-r$3}" pid t0
+  local out="$OUT/$name"
   [ -f "$out/cell.json" ] && return 0
   [ -d "$out" ] && mv "$out" "$out.failed.$(date +%s)"
   wait_idle
@@ -65,6 +69,13 @@ run() {  # system bs
   if [ -f "$out/cell.json" ]; then log "done $name ($(( $(date +%s) - t0 ))s)"; else log "FAILED $name"; fi
 }
 
+if [ "${GATE4C:-0}" = 1 ]; then
+  # 10 longest fresh50 requests, batch 1, mirrored pairs
+  M=/export3/obasit/ClusterMoE/moe_infinity/fresh50_ovh16_longest_first.jsonl NREQ=10
+  run lru 1 1; run mi-off 1 1; run mi-off 1 2; run lru 1 2
+  run fm-off 1 1; run lru 1 3; run lru 1 4; run fm-off 1 2
+  log "GATE4C_DONE"; exit 0
+fi
 ORDER="lru hopt-t32 mi-orig fm-orig"
 REV="fm-orig mi-orig hopt-t32 lru"
 for pass in 1 2; do
