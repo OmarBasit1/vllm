@@ -34,8 +34,8 @@
 #   CUDA_HOME (default: the env's nvidia/cu13 toolkit, for FlashInfer JIT)
 #   HF_HOME=/export3/obasit/hf_home  WORKLOAD_DIR=.../dataset/workloads
 #   CLIENT_TIMEOUT_S=3600  READY_TIMEOUT_S=1800
-# The worktree needs vllm's compiled extensions (vllm/_C.abi3.so etc.); the
-# script stops with the copy command if they are missing.
+# The worktree needs vllm's compiled extensions (vllm/_C_stable_libtorch.abi3.so
+# etc.); the script stops if they are missing.
 # Launch: setsid nohup ./run_capture_v2.sh ROOT codegen ... > ROOT.log 2>&1 < /dev/null &
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,12 +71,15 @@ mkdir -p "$ROOT/logs" "$ROOT/summaries" "$ROOT/verify"
 log() { echo "[run_v2 $(date -u +%FT%TZ)] $*"; }
 healthy() { env -u LD_LIBRARY_PATH curl -sf -m 5 "$BASE/health" >/dev/null 2>&1; }
 
-for so in vllm/_C.abi3.so vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so; do
+# This tree builds the *_stable_libtorch libraries (what the CUDA platform imports).
+# Build them in place for every GPU you run on (the 2026-07 build had sm_86-only
+# MoE sort kernels: silent garbage + illegal memory access on A100).
+for so in vllm/_C_stable_libtorch.abi3.so vllm/_moe_C_stable_libtorch.abi3.so \
+          vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so; do
   if [[ ! -e "$WORKTREE/$so" ]]; then
-    log "!!! $WORKTREE/$so missing: this worktree has no compiled extensions. csrc/ is"
-    log "    identical to branch hopt-soft-tier, so copy its build outputs, e.g.:"
-    log "    (cd /export2/obasit/ClusterMoE/vllm-MoE-hopt-tier && git ls-files --others --ignored \\"
-    log "      --exclude-standard vllm | grep -v __pycache__ | rsync -a --files-from=- . $WORKTREE/)"
+    log "!!! $WORKTREE/$so missing: this worktree has no compiled extensions."
+    log "    Build in place (setup.py build_ext --inplace; recipe in agents/paper_sigmetrics/"
+    log "    agents_consolidated_data_collection/PROGRESS.md) or copy a build of this commit."
     exit 1
   fi
 done
