@@ -75,6 +75,7 @@ struct ProfGuard {
 #else
 #define EC_PROF(i)
 #endif
+constexpr int64_t kSmallVictims = 16;
 enum { kPInstall, kPOnStep, kPLoad, kPScan, kPFcPrefetch, kPVqBuild, kPVqNext, kPFcCand, kPEvict,
        kPAdmit, kPSubmit, kPN };
 
@@ -1073,6 +1074,25 @@ class Core {
     out.clear();
     if (need <= 0) return;
     mcand_.clear();
+    if (need <= kSmallVictims) {
+      // fair-baselines Phase 4e: the `need` smallest (score, last use, slot)
+      // in one pass, kept sorted -- the same keys as nth_element + sort below
+      // (a total order: slots are distinct), without the full candidate array.
+      int64_t seen = 0;
+      for (int s = 0; s < P_; ++s) {
+        if (!occ_[s] || pin_[s]) continue;
+        ++seen;
+        const std::tuple<double, double, int32_t> t(mil_score(skid_[s], cur_layer), slu_[s], s);
+        if (int64_t(mcand_.size()) == need) {
+          if (!(t < mcand_.back())) continue;
+          mcand_.pop_back();
+        }
+        mcand_.insert(std::upper_bound(mcand_.begin(), mcand_.end(), t), t);
+      }
+      if (seen < need) throw std::runtime_error("ec_core: pool exhausted");
+      for (auto& c : mcand_) out.push_back(std::get<2>(c));
+      return;
+    }
     for (int s = 0; s < P_; ++s) {
       if (!occ_[s] || pin_[s]) continue;
       mcand_.emplace_back(mil_score(skid_[s], cur_layer), slu_[s], s);
