@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -261,6 +262,8 @@ class FineMoERuntime:
         self._mask: np.ndarray = np.zeros(J, bool)
         self.queue = fm.PrefetchQueue(L, J)
         self.shield: set[tuple[str, int]] = set()
+        # set by the offloader when the native cache core holds the shield
+        self.clear_native_shield: Callable[[], None] | None = None
         self.policy = None  # FineMoEEviction, bound by the offloader
         self._rows_dev = torch.zeros(max_batch, dtype=torch.long, device=device)
         self._rows_idx = [self._rows_dev[:b] for b in range(max_batch + 1)]
@@ -298,6 +301,8 @@ class FineMoERuntime:
         # last step's inserts read rows_in / emb_in on the side stream
         main.wait_stream(self.stream)
         self.shield.clear()
+        if self.clear_native_shield is not None:
+            self.clear_native_shield()
         self.queue.reset()
         self._pending = -1
         if len(rows) > self.max_batch:

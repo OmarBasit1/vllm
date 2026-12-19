@@ -480,10 +480,18 @@ class Core {
     }
     if (step_policy) on_step(layer, tick);
     py::int_ t(tick);
+    double fmax_new = 0.0;
     for (int64_t g : needed_) {
       const int64_t kid = kbase + g;
-      if (PyDict_SetItem(last_used_.ptr(), key_obj_[kid].ptr(), t.ptr()) < 0)
-        throw py::error_already_set();
+      PyObject* key = key_obj_[kid].ptr();
+      if (fm_) {  // `bump` with freq upkeep: freq first, then last_used
+        const double f = dict_float(freq_.ptr(), key) + 1.0;
+        py::int_ fo(static_cast<int64_t>(f));
+        if (PyDict_SetItem(freq_.ptr(), key, fo.ptr()) < 0) throw py::error_already_set();
+        if (key_slot_[kid] >= 0) sfreq_[key_slot_[kid]] = f;
+        fmax_new = std::max(fmax_new, f);
+      }
+      if (PyDict_SetItem(last_used_.ptr(), key, t.ptr()) < 0) throw py::error_already_set();
       const int32_t s = key_slot_[kid];
       if (s >= 0) {
         slu_[s] = double(tick);
@@ -491,7 +499,21 @@ class Core {
         pinned_.push_back(s);
       }
     }
-    return py::make_tuple(needed_.size(), hits, misses_.size(), used, late);
+    int fm_used = 0;
+    if (fm_) {
+      if (fmax_new > cache_.attr("_max_freq").cast<double>())
+        cache_.attr("_max_freq") = py::int_(int64_t(fmax_new));
+      // C3: this layer's shielded keys leave the shield; the ones needed and
+      // resident before this layer's loads count as used
+      auto& sl = shield_by_layer_[layer];
+      for (int64_t kid : sl) {
+        if (!shield_on_[kid]) continue;
+        if (pin_gen_[kid] == gen_ && key_slot_[kid] >= 0) ++fm_used;
+        shield_on_[kid] = 0;
+      }
+      sl.clear();
+    }
+    return py::make_tuple(needed_.size(), hits, misses_.size(), used, late, fm_used);
   }
 
   // Demand load of this layer-step's misses (`_GlobalExpertCache.load`, lean):
@@ -511,7 +533,14 @@ class Core {
     int n_vict = 0, wasted = 0;
     if (slots_.size() < n) {
       const size_t need = n - slots_.size();
-      if (mil_) {
+      if (fm_) {
+        fm_victims(need, /*shield_tier=*/false);
+        for (int32_t v : last_victims_) {
+          wasted += evict(v);
+          slots_.push_back(v);
+          ++n_vict;
+        }
+      } else if (mil_) {
         mil_victims(need, layer, vict_);
         for (int32_t v : vict_) {
           wasted += evict(v);
@@ -688,6 +717,92 @@ class Core {
     mil_rs_ = py::array_t<double>();
   }
 
+  // -- FineMoE (agents/paper_mlsys/finemoe PLAN D25-D27; paper arm:
+  // agents/paper_sigmetrics/agents_fair_finemoe_moe-infinty PLAN 4.4) ----------
+  // Victims by FineMoEEviction's `p * freq` (`p` read in place), ties by lower
+  // key id; `freq` kept per needed key per layer-step as `bump` does; prefetch
+  // batches with the shield (C3): a prefetched key is evicted by another
+  // prefetch only after every unshielded candidate, until its layer has run.
+  void set_finemoe(py::array p) {
+    if (p.size() != K_) throw std::invalid_argument("finemoe p size");
+    fm_p_a_ = p;
+    fm_p_ = data_of<double>(fm_p_a_, "finemoe p");
+    fm_ = true;
+    shield_on_.assign(K_, 0);
+    shield_by_layer_.assign(L_, {});
+  }
+
+  // the shield is per step (FineMoERuntime.begin_step)
+  void clear_shield() {
+    for (auto& sl : shield_by_layer_) {
+      for (int64_t kid : sl) shield_on_[kid] = 0;
+      sl.clear();
+    }
+  }
+
+  // `_finemoe_prefetch_issue`'s `load(keys, shield, ..., source="prefetch")`,
+  // lean: the non-resident `kids` (queue order) into free slots (lowest
+  // first), then into the lowest-scored unpinned residents, unshielded ones
+  // first; one batched copy after a fork on `cur_stream`, `done_ev` on the
+  // copy stream; the batch is pending for later layer-steps and its keys are
+  // shielded. Returns (loaded, free slots before, victims, prefetched-unused
+  // victims); nothing to load: (0, -1, 0, 0), no events recorded.
+  py::tuple fm_prefetch(py::array_t<int64_t, py::array::c_style | py::array::forcecast> kids,
+                        int64_t tick, uint64_t cur_stream, uint64_t fork_ev, uint64_t done_ev) {
+    if (!fm_) throw std::runtime_error("ec_core: fm_prefetch without set_finemoe");
+    auto k = kids.unchecked<1>();
+    cands_.clear();
+    for (py::ssize_t i = 0; i < k.shape(0); ++i) {
+      if (key_slot_[k(i)] < 0) cands_.push_back(k(i));
+    }
+    last_victims_.clear();
+    const size_t n = cands_.size();
+    if (n == 0) return py::make_tuple(0, -1, 0, 0);
+    const int free_total = P_ - n_occ_;
+    slots_.clear();
+    free_slots(n, slots_);
+    const size_t n_free = slots_.size();
+    int wasted = 0;
+    if (n_free < n) {
+      fm_victims(n - n_free, /*shield_tier=*/true);
+      for (int32_t s : last_victims_) {
+        wasted += evict(s);
+        slots_.push_back(s);
+      }
+    }
+    ck(cudaEventRecord(as_event(fork_ev), as_stream(cur_stream)), "record fm fork");
+    ck(cudaStreamWaitEvent(as_stream(copy_stream_), as_event(fork_ev), 0), "wait fm fork");
+    for (size_t i = 0; i < n; ++i)
+      admit(cands_[i], slots_[i], int(cands_[i] / E_), tick, i < n_free);
+    submit_kids(cands_.data(), n);
+    ck(cudaEventRecord(as_event(done_ev), as_stream(copy_stream_)), "record fm done");
+    const int64_t seq = next_seq_++;
+    pending_.push_back({done_ev, seq});
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t kid = cands_[i];
+      pend_seq_[kid] = seq;
+      if (!shield_on_[kid]) {
+        shield_on_[kid] = 1;
+        shield_by_layer_[kid / E_].push_back(kid);
+      }
+    }
+    return py::make_tuple(n, free_total, last_victims_.size(), wasted);
+  }
+
+  // check mode: the shielded key ids (ascending)
+  py::array_t<int64_t> shield_kids() {
+    std::vector<int64_t> v;
+    for (const auto& sl : shield_by_layer_) {
+      for (int64_t kid : sl) {
+        if (shield_on_[kid]) v.push_back(kid);
+      }
+    }
+    std::sort(v.begin(), v.end());
+    py::array_t<int64_t> a(v.size());
+    std::copy(v.begin(), v.end(), a.mutable_data());
+    return a;
+  }
+
   // Paper MoE-Infinity (`MoEInfinityEviction`): victims by a keep-score table
   // the predictor rebuilds per layer (`MoEInfinityPredictor.ptable`, K
   // doubles); no table = every score 0 = least recently used. Reuses the MI-L
@@ -842,6 +957,33 @@ class Core {
     if (!(s > 0)) return 0.0;
     const double num = (f * mil_t_p_[kid] + mil_eps_) * (1.0 - double(l) / double(L_));
     return num / s;
+  }
+
+  // FineMoE: `need` victims into `last_victims_`, most evictable first, among
+  // the unpinned residents by (`p * freq`, key id); with `shield_tier` the
+  // unshielded candidates first.
+  void fm_victims(size_t need, bool shield_tier) {
+    last_victims_.clear();
+    fcand_.clear();
+    fcand2_.clear();
+    for (int s = 0; s < P_; ++s) {
+      if (!occ_[s] || pin_[s]) continue;
+      const int64_t kid = skid_[s];
+      (shield_tier && shield_on_[kid] ? fcand2_ : fcand_)
+          .emplace_back(fm_p_[kid] * sfreq_[s], kid, s);
+    }
+    if (fcand_.size() + fcand2_.size() < need) throw std::runtime_error("ec_core: pool exhausted");
+    fm_take(fcand_, need);
+    if (last_victims_.size() < need) fm_take(fcand2_, need - last_victims_.size());
+  }
+
+  void fm_take(std::vector<std::tuple<double, int64_t, int32_t>>& c, size_t m) {
+    if (c.size() > m) {
+      std::nth_element(c.begin(), c.begin() + m, c.end());
+      c.resize(m);
+    }
+    std::sort(c.begin(), c.end());
+    for (const auto& x : c) last_victims_.push_back(std::get<2>(x));
   }
 
   // The `need` unpinned residents with the lowest (score, last_used, slot),
@@ -1303,6 +1445,14 @@ class Core {
   std::vector<int64_t> pend_seq_;
   int64_t next_seq_ = 0;
   // MoE-Infinity MI-L
+  // FineMoE
+  bool fm_ = false;
+  py::array fm_p_a_;
+  const double* fm_p_ = nullptr;
+  std::vector<uint8_t> shield_on_;
+  std::vector<std::vector<int64_t>> shield_by_layer_;
+  std::vector<int32_t> last_victims_;
+  std::vector<std::tuple<double, int64_t, int32_t>> fcand_, fcand2_;
   bool mil_ = false, has_mil_table_ = false, ptab_mode_ = false, has_ptab_ = false;
   py::array_t<double> ptab_;
   const double* ptab_p_ = nullptr;
@@ -1347,6 +1497,10 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("key_slot", &Core::key_slot)
       .def("peek_candidates", &Core::peek_candidates)
       .def("enable_mil", &Core::enable_mil)
+      .def("set_finemoe", &Core::set_finemoe)
+      .def("clear_shield", &Core::clear_shield)
+      .def("fm_prefetch", &Core::fm_prefetch)
+      .def("shield_kids", &Core::shield_kids)
       .def("enable_ptab", &Core::enable_ptab)
       .def("set_ptab", &Core::set_ptab)
       .def("clear_ptab", &Core::clear_ptab)

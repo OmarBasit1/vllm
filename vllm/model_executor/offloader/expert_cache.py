@@ -41,6 +41,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
+from typing import Any
 from collections.abc import Generator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2403,17 +2404,20 @@ class _GlobalExpertCache:
         object's containers). Needs the lean, static-map CUDA configuration."""
         from vllm.model_executor.offloader import ec_native
 
-        if not (self._cuda and self._lean_stats and self._lean_freq and self._static_map
+        ev = self.eviction
+        fm = type(ev) is FineMoEEviction
+        # FineMoE reads freq, so it is kept (`_lean_freq` off); lifetime counts (C1)
+        lean_freq = self._lean_freq or (fm and self.freq_decay == 1.0)
+        if not (self._cuda and self._lean_stats and lean_freq and self._static_map
                 and not self._stateful_policies):
             raise ValueError("VLLM_EC_NATIVE needs lean stats/freq, a static map and CUDA")
-        ev = self.eviction
         # decode victims: LRU (last_used / tick orders as last_used) or
         # horizon-OPT (fmax(q1, last_used)); the prefill policy stays in Python
         # MoE-Infinity Phase 9: MI-L (Algorithm 1 + layer proximity) victims
         if not ((type(ev) is LRUEviction and ev.distance_weight == 0.0)
                 or (type(ev) is HorizonOPTEviction and not ev.tiebreak_key_id)
                 or type(ev) is MoEInfinityPEAMEviction
-                or type(ev) is MoEInfinityEviction):
+                or type(ev) is MoEInfinityEviction or fm):
             raise ValueError(f"VLLM_EC_NATIVE: unsupported decode policy {ev!r}")
         if self.eviction_by_btype or isinstance(self.eviction_prefill, HorizonOPTEviction):
             raise ValueError("VLLM_EC_NATIVE: per-btype or horizon-OPT prefill policy")
@@ -2454,6 +2458,11 @@ class _GlobalExpertCache:
             ev.attach_mil_native(core)
         elif type(ev) is MoEInfinityEviction:
             core.enable_ptab()
+        elif fm:
+            # p * freq victims with ties by key id (finemoe PLAN D27), so the
+            # Python path (prompt steps) decides by the same order
+            ev.tiebreak_key_id = True
+            core.set_finemoe(ev.p)
 
     def enable_batch_copy(self) -> None:
         """7H: submit prefetch copies with one `cudaMemcpyBatchAsync` per
@@ -3854,6 +3863,9 @@ class ExpertCacheOffloader(BaseOffloader):
         # table last handed to it (`_mi_push_table`)
         self._native_mi = False
         self._mi_tab: np.ndarray | None = None
+        # FineMoE on the native core: its shield and pending batches live there
+        self._native_fm = False
+        self._fm_check_shield: set[int] = set()  # check mode: Python shadow
         self._native_check = False
         self._native_dev = 0
         self._nat_ev: tuple = ()
@@ -5184,7 +5196,10 @@ class ExpertCacheOffloader(BaseOffloader):
             if not self._fcp_post:
                 self._fc_prefetch(cur_idx, fcp, fc_fork)
                 if fmr is not None and fmr.searching and fcp is not None:
-                    self._finemoe_prefetch(cur_idx, fcp.budget(cur_idx), fc_fork)
+                    if self._native_fm:  # its shield and pending batches live in the core
+                        fmr.stats["prefetch_skipped_python_path"] += 1
+                    else:
+                        self._finemoe_prefetch(cur_idx, fcp.budget(cur_idx), fc_fork)
                 fc_fork = None
         mi_fork = None
         if (self._mi_prefetch and self._mi_armed and cuda
@@ -5373,6 +5388,9 @@ class ExpertCacheOffloader(BaseOffloader):
             self._native.set_pf_victim_policy(True)
         self._native_mil = type(cache.eviction) is MoEInfinityPEAMEviction
         self._native_mi = type(cache.eviction) is MoEInfinityEviction
+        self._native_fm = type(cache.eviction) is FineMoEEviction
+        if self._native_fm and self._finemoe is not None:
+            self._finemoe.clear_native_shield = self._fm_clear_shield
         self._native_dev = torch.cuda.current_device()
         evs = [torch.cuda.Event() for _ in range(3)]  # demand fork, demand done, prefetch fork
         for ev in evs:
@@ -5415,11 +5433,20 @@ class ExpertCacheOffloader(BaseOffloader):
         hopt = self._native_hopt
         has_block = not hopt or cache.eviction._mask is not None
         ptr, isz = self._route_ptr[topk_ids.dtype]
-        n_needed, n_hits, n_misses, used, late = nat.begin_layer(
+        fm = self._native_fm
+        fmr = self._finemoe
+        if self._native_check and fm:
+            self._fm_check_begin(
+                cache, cur_idx, self._route_buffer(topk_ids.dtype)[: topk_ids.numel()].numpy())
+        n_needed, n_hits, n_misses, used, late, fm_used = nat.begin_layer(
             cur_idx, ptr, topk_ids.numel(), isz, tick, cur,
-            mi_nat or (fcp is not None and has_block), hopt)
+            (mi_nat or (fcp is not None and has_block)) and not fm, hopt)
         if mi_nat:
             self._mi_stats["pf_used"] += used
+        if fm and fmr is not None:
+            fmr.stats["prefetch_used"] += fm_used
+            if self._native_check:
+                self._fm_check_after_begin(cache, cur_idx, fm_used, fcp)
         if self._native_check and hopt and cache.eviction._shadow is not None:
             cache.eviction._shadow.on_step(cur_idx, tick)
         self.hot_hits += n_hits
@@ -5494,6 +5521,10 @@ class ExpertCacheOffloader(BaseOffloader):
         if (mi_nat and self._mi_prefetch and self._mi_armed
                 and cur_idx + 1 < len(self._layer_order)):
             self._mi_prefetch_native(nat, cache, cur_idx, cur, h_fcfork, cstats)
+        elif fm:
+            if fcp_ok and fmr is not None and fmr.searching:
+                self._finemoe_prefetch_native(nat, cache, fmr, fcp, cur_idx, tick, cur,
+                                              h_fcfork, cstats, fcp.budget(cur_idx))
         elif fcp_ok and self._native_mil:
             self._mil_prefetch_native(nat, cache, fcp, cur_idx, cur, h_fcfork, cstats)
         elif fcp_ok:
@@ -5621,6 +5652,103 @@ class ExpertCacheOffloader(BaseOffloader):
             self._fcp_last_ev = ev
         finally:
             st["host_ms"] += 1e3 * (time.perf_counter() - t_host)
+
+    def _finemoe_prefetch_native(self, nat, cache, fmr, fcp, cur_idx: int, now: int,
+                                 cur: int, h_fork: int, cstats, budget: int) -> None:
+        """`_finemoe_prefetch` through the native core: the candidates are
+        still `fmr.queue.top` (Python); evictions, admissions, the batched
+        copy, the pending batch and the shield are the core's. Same stats as
+        `_finemoe_prefetch_issue` + `load()`."""
+        t_in = time.perf_counter()
+        st = fmr.stats
+        st["prefetch_layer_steps"] += 1
+        try:
+            if budget <= 0:
+                return
+            E = cache.global_num_experts
+            resident = self._fm_resident
+            if resident is None:
+                resident = self._fm_resident = np.zeros(len(self._layer_order) * E, bool)
+            resident[:] = False
+            resident[cache._slot_key_id[cache._occ_mask]] = True
+            kid = fmr.queue.top(cur_idx, resident, budget)
+            if not len(kid):
+                return
+            ev = self._fcp_next_done_event()
+            h = ev.cuda_event
+            if not h:
+                ev.record(cache._copy_stream)  # creates it
+                h = ev.cuda_event
+            n, n_free, n_vict, wasted = nat.fm_prefetch(kid, now, cur, h_fork, h)
+            if self._native_check:
+                self._fm_check_shield.update(int(k) for k in kid)
+            fmr.queue.discard(kid)
+            st["prefetch_truncated"] += len(kid) - n
+            if not n:
+                return
+            cstats.free_slots_at_load_sum += n_free
+            cstats.free_slots_at_load_count += 1
+            if n_vict:
+                cstats.loads_with_eviction += 1
+                cstats.evictions += n_vict
+                cache.evictions_by_bucket["decode"] += n_vict
+            cache.fc_prefetch_wasted += wasted
+            st["prefetch_issued"] += n
+            self._fcp_last_ev = ev
+        finally:
+            st["host_prefetch_ms"] += 1e3 * (time.perf_counter() - t_in)
+
+    def _fm_clear_shield(self) -> None:
+        nat: Any = self._native
+        nat.clear_shield()
+        self._fm_check_shield.clear()
+
+    # -- VLLM_EC_NATIVE_CHECK for FineMoE: freq upkeep per layer-step, the
+    # shield and its use count against a Python shadow, and every 64th
+    # layer-step the key -> slot table and the slot freq mirror.
+    def _fm_check_begin(self, cache, cur_idx: int, route: np.ndarray) -> None:
+        E = cache.global_num_experts
+        g = np.unique(route).astype(np.int64)
+        layer = self._layer_order[cur_idx]
+        self._fm_chk_needed = g
+        self._fm_chk_pre = [cache.freq._d.get((layer, int(x)), 0) for x in g]
+        self._fm_chk_res = [cache.key_to_slot.get((layer, int(x))) is not None for x in g]
+        self._fm_chk_kids = g + cur_idx * E
+
+    def _fm_check_after_begin(self, cache, cur_idx: int, fm_used: int, fcp) -> None:
+        st = fcp.stats
+        st["native_check_calls"] += 1
+        E = cache.global_num_experts
+        layer = self._layer_order[cur_idx]
+        bad_f = 0
+        for x, pre in zip(self._fm_chk_needed.tolist(), self._fm_chk_pre):
+            key = (layer, x)
+            f = cache.freq._d.get(key)
+            slot = cache.key_to_slot.get(key)
+            if f != pre + 1 or (slot is not None and cache._slot_freq[slot] != f):
+                bad_f += 1
+        if bad_f:
+            st["native_check_freq_diff"] += 1
+        sh = self._fm_check_shield
+        done = {k for k in sh if k // E == cur_idx}
+        need_res = {int(k) for k, r in zip(self._fm_chk_kids.tolist(), self._fm_chk_res) if r}
+        if len(done & need_res) != fm_used:
+            st["native_check_used_diff"] += 1
+        sh -= done
+        if st["native_check_calls"] % 64 == 1:
+            nat: Any = self._native
+            if sorted(sh) != nat.shield_kids().tolist():
+                st["native_check_shield_diff"] += 1
+            exp = np.full(len(self._layer_order) * E, -1, np.int32)
+            idx = cache._layer_idx_of
+            for (lname, g), slot in cache.key_to_slot.items():
+                exp[idx[lname] * E + g] = slot
+            if not np.array_equal(exp, nat.key_slot()):
+                st["native_check_slot_diff"] += 1
+            occ = np.flatnonzero(cache._occ_mask)
+            want = [cache.freq._d.get(cache.slot_to_key[s], 0) for s in occ.tolist()]
+            if not np.array_equal(cache._slot_freq[occ], np.asarray(want, np.float64)):
+                st["native_check_freq_mirror_diff"] += 1
 
     def _mi_push_table(self, nat, cache) -> None:
         """Paper MoE-Infinity on the native core: hand over the predictor's
@@ -6545,6 +6673,8 @@ class ExpertCacheOffloader(BaseOffloader):
             raise ValueError("FineMoE prefetch budget not set up (needs CUDA)")
         runtime.policy = ev
         self._finemoe = runtime
+        if self._native_fm:
+            runtime.clear_native_shield = self._fm_clear_shield
 
     def finemoe_begin_prefetch(self) -> None:
         """D7 + D13 at step start (semantic predictions, layers 0..d-1): as
@@ -6558,9 +6688,20 @@ class ExpertCacheOffloader(BaseOffloader):
             return
         budget = max(0, int(self._fm_w0 / max(fcp.ms_per_expert, 1e-6)))
         fmr.stats["begin0_budget_sum"] += budget
-        fork = torch.cuda.Event()
-        fork.record()
-        self._finemoe_prefetch(-1, budget, fork)
+        if self._native_fm:
+            cache, nat = self._cache, self._native
+            assert cache is not None
+            if cache._native_dirty:
+                nat.resync()
+                cache._native_dirty = False
+            self._finemoe_prefetch_native(
+                nat, cache, fmr, fcp, -1, cache._tick,
+                torch._C._cuda_getCurrentRawStream(self._native_dev), self._nat_ev[2],
+                cache.btype_cache_stats["unclassified"], budget)
+        else:
+            fork = torch.cuda.Event()
+            fork.record()
+            self._finemoe_prefetch(-1, budget, fork)
         self._fm_t_begin = time.perf_counter()
 
     def _finemoe_prefetch(self, cur_idx: int, budget: int, fork) -> None:
