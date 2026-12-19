@@ -20,6 +20,7 @@ import test_expert_cache as tec  # noqa: E402
 
 from vllm.model_executor.offloader import moe_infinity as mi  # noqa: E402
 from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
+    LRUEviction,
     MoEInfinityEviction,
     MRUEviction,
 )
@@ -139,3 +140,42 @@ def test_predicts_on_prompt_steps_only_when_asked():
         assert (len(pred.prefetch_candidates()) > 0) == flag
         assert (pred.ptable() is not None) == flag
         assert pred.reqs["p"].prefill[0].sum() == 6
+
+
+def _run_no_predictor(monkeypatch, knobs, steps, eviction):
+    for k in ("VLLM_EC_LEAN", "VLLM_EC_ROUTE_PINNED", "VLLM_EC_STATIC_MAP",
+              "VLLM_EC_FOREACH_COPY", "VLLM_EC_FC_PREFETCH", "VLLM_EC_NATIVE",
+              "VLLM_EC_NATIVE_CHECK"):
+        monkeypatch.setenv(k, knobs.get(k, "0"))
+    off, cache, mods = tec._wire(num_layers=L, E=E, pool_experts=POOL, waves=1,
+                                 eviction=eviction)
+    off._detailed_stats = False
+    cache.eviction_prefill = MRUEviction()
+    off._resolve_fast_paths()
+    maps, residency = [], []
+    for step in steps:
+        for m, topk in zip(mods, step):
+            for _ in off.iter_expert_waves(m, topk.to(tec.DEVICE)):
+                maps.append(m._expert_map.cpu().tolist())
+            residency.append(list(cache.slot_to_key))
+    return {"maps": maps, "residency": residency,
+            "counters": (off.hot_hits, off.cold_streamed, dict(cache.evictions_by_bucket),
+                         off.prefetch_loaded),
+            "native": off._native is not None}
+
+
+@tec.requires_cuda
+@pytest.mark.parametrize("native", [False, True])
+def test_predictor_off_is_lru(monkeypatch, native):
+    """Gate 4c (`VLLM_MOE_INFINITY_OFF=1`: no predictor attached): the
+    MoE-Infinity policy makes exactly least-recently-used decisions and
+    prefetches nothing, on the Python path and on the native core."""
+    steps = tec._tie_free_steps(L, E, 60, seed=11)
+    knobs = {**KNOBS, "VLLM_EC_NATIVE": "1" if native else "0"}
+    lru = _run_no_predictor(monkeypatch, knobs, steps, LRUEviction())
+    off = _run_no_predictor(monkeypatch, knobs, steps, MoEInfinityEviction())
+    assert off["native"] == native and lru["native"] == native
+    assert sum(off["counters"][2].values()) > 0  # evicts
+    assert off["counters"][3] == 0
+    for key in ("maps", "residency", "counters"):
+        assert off[key] == lru[key], key

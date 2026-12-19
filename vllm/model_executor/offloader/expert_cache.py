@@ -3762,7 +3762,10 @@ class ExpertCacheOffloader(BaseOffloader):
         self._mi_next_layer = 0
         self._mi_fork: torch.cuda.Event | None = None
         self._mi_stats: dict[str, float] = defaultdict(float)
-        if isinstance(self.eviction, MoEInfinityEviction):
+        # fair-baselines Gate 4c: the policy without its predictor (every score 0:
+        # least recently used order, nothing prefetched)
+        mi_off = os.environ.get("VLLM_MOE_INFINITY_OFF", "0") == "1"
+        if isinstance(self.eviction, MoEInfinityEviction) and not mi_off:
             eamc_path = os.environ.get("VLLM_MOE_INFINITY_EAMC", "")
             if not eamc_path:
                 raise ValueError(
@@ -5387,7 +5390,7 @@ class ExpertCacheOffloader(BaseOffloader):
         if self._fcp_pf_policy:
             self._native.set_pf_victim_policy(True)
         self._native_mil = type(cache.eviction) is MoEInfinityPEAMEviction
-        self._native_mi = type(cache.eviction) is MoEInfinityEviction
+        self._native_mi = type(cache.eviction) is MoEInfinityEviction and self._mi is not None
         self._native_fm = type(cache.eviction) is FineMoEEviction
         if self._native_fm and self._finemoe is not None:
             self._finemoe.clear_native_shield = self._fm_clear_shield
