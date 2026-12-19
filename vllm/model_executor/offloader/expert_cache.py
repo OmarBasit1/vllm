@@ -3873,6 +3873,9 @@ class ExpertCacheOffloader(BaseOffloader):
         # FineMoE on the native core: its shield and pending batches live there
         self._native_fm = False
         self._fm_check_shield: set[int] = set()  # check mode: Python shadow
+        # Phase 4e: queue.top in the core (VLLM_FINEMOE_QUEUE_NATIVE=1, fm-orig)
+        self._fm_queue_native_env = os.environ.get("VLLM_FINEMOE_QUEUE_NATIVE", "0") == "1"
+        self._fm_queue_native = False
         self._native_check = False
         self._native_dev = 0
         self._nat_ev: tuple = ()
@@ -5398,6 +5401,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._native_fm = type(cache.eviction) is FineMoEEviction
         if self._native_fm and self._finemoe is not None:
             self._finemoe.clear_native_shield = self._fm_clear_shield
+            self._fm_bind_queue(self._finemoe)
         self._native_dev = torch.cuda.current_device()
         evs = [torch.cuda.Event() for _ in range(3)]  # demand fork, demand done, prefetch fork
         for ev in evs:
@@ -5672,24 +5676,41 @@ class ExpertCacheOffloader(BaseOffloader):
         try:
             if budget <= 0:
                 return
-            E = cache.global_num_experts
-            resident = self._fm_resident
-            if resident is None:
-                resident = self._fm_resident = np.zeros(len(self._layer_order) * E, bool)
-            resident[:] = False
-            resident[cache._slot_key_id[cache._occ_mask]] = True
-            kid = fmr.queue.top(cur_idx, resident, budget)
-            if not len(kid):
-                return
             ev = self._fcp_next_done_event()
             h = ev.cuda_event
             if not h:
                 ev.record(cache._copy_stream)  # creates it
                 h = ev.cuda_event
-            n, n_free, n_vict, wasted = nat.fm_prefetch(kid, now, cur, h_fork, h)
+            if self._fm_queue_native:
+                ref = None
+                if self._native_check:
+                    E = cache.global_num_experts
+                    resident = np.zeros(len(self._layer_order) * E, bool)
+                    resident[cache._slot_key_id[cache._occ_mask]] = True
+                    ref = fmr.queue.top(cur_idx, resident, budget)
+                kid, n, n_free, n_vict, wasted = nat.fm_queue_prefetch(
+                    cur_idx, budget, now, cur, h_fork, h)
+                if ref is not None:
+                    fcs = self._fcp.stats if self._fcp is not None else st
+                    fcs["native_check_queue_calls"] += 1
+                    if kid.tolist() != ref.tolist():
+                        fcs["native_check_queue_diff"] += 1
+                if not len(kid):
+                    return
+            else:
+                E = cache.global_num_experts
+                resident = self._fm_resident
+                if resident is None:
+                    resident = self._fm_resident = np.zeros(len(self._layer_order) * E, bool)
+                resident[:] = False
+                resident[cache._slot_key_id[cache._occ_mask]] = True
+                kid = fmr.queue.top(cur_idx, resident, budget)
+                if not len(kid):
+                    return
+                n, n_free, n_vict, wasted = nat.fm_prefetch(kid, now, cur, h_fork, h)
+                fmr.queue.discard(kid)
             if self._native_check:
                 self._fm_check_shield.update(int(k) for k in kid)
-            fmr.queue.discard(kid)
             st["prefetch_truncated"] += len(kid) - n
             if not n:
                 return
@@ -5704,6 +5725,17 @@ class ExpertCacheOffloader(BaseOffloader):
             self._fcp_last_ev = ev
         finally:
             st["host_prefetch_ms"] += 1e3 * (time.perf_counter() - t_in)
+
+    def _fm_bind_queue(self, runtime) -> None:
+        """Phase 4e (VLLM_FINEMOE_QUEUE_NATIVE=1): the core reads the prefetch
+        queue's arrays in place and picks `queue.top` itself."""
+        q = getattr(runtime, "queue", None)
+        if not self._fm_queue_native_env or q is None or self._native is None:
+            self._fm_queue_native = False
+            return
+        nat: Any = self._native
+        nat.set_fm_queue(q._p.reshape(-1), q._pending.reshape(-1))
+        self._fm_queue_native = True
 
     def _fm_clear_shield(self) -> None:
         nat: Any = self._native
@@ -6686,6 +6718,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._finemoe = runtime
         if self._native_fm:
             runtime.clear_native_shield = self._fm_clear_shield
+            self._fm_bind_queue(runtime)
 
     def finemoe_begin_prefetch(self) -> None:
         """D7 + D13 at step start (semantic predictions, layers 0..d-1): as

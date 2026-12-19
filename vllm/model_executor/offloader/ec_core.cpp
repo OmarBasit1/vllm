@@ -747,6 +747,48 @@ class Core {
   // copy stream; the batch is pending for later layer-steps and its keys are
   // shielded. Returns (loaded, free slots before, victims, prefetched-unused
   // victims); nothing to load: (0, -1, 0, 0), no events recorded.
+  // FineMoE's prefetch queue (`finemoe.PrefetchQueue`, fair-baselines Phase 4e):
+  // its flat `_p` (float64 [K]) and `_pending` (bool [K]), read and cleared in
+  // place.
+  void set_fm_queue(py::array p, py::array pending) {
+    fq_p_ = py::array_t<double, py::array::c_style>::ensure(p);
+    fq_pend_ = py::array_t<bool, py::array::c_style>::ensure(pending);
+    if (!fq_p_ || fq_p_.size() != K_ || !fq_pend_ || fq_pend_.size() != K_)
+      throw std::invalid_argument("fm queue");
+  }
+
+  // `PrefetchQueue.top(now, resident, budget)` (pending keys of layers after
+  // `now`, not resident, by `p / (l - now)` descending, ties to the lower key),
+  // `discard` of them, then `fm_prefetch` of them. Returns (keys, n, free
+  // slots, victims, wasted).
+  py::tuple fm_queue_prefetch(int now, int budget, int64_t tick, uint64_t cur_stream,
+                              uint64_t fork_ev, uint64_t done_ev) {
+    if (!fq_p_ || !fq_pend_) throw std::runtime_error("ec_core: no fm queue");
+    py::array_t<int64_t> out(0);
+    if (budget <= 0) return py::make_tuple(out, 0, -1, 0, 0);
+    const double* p = fq_p_.data();
+    bool* pend = fq_pend_.mutable_data();
+    fq_.clear();
+    for (int64_t kid = int64_t(std::max(now + 1, 0)) * E_; kid < K_; ++kid) {
+      if (!pend[kid] || key_slot_[kid] >= 0) continue;
+      fq_.emplace_back(p[kid] / double(kid / E_ - now), kid);
+    }
+    if (fq_.empty()) return py::make_tuple(out, 0, -1, 0, 0);
+    const size_t m = std::min(fq_.size(), size_t(budget));
+    auto better = [](const std::pair<double, int64_t>& a, const std::pair<double, int64_t>& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    };
+    std::partial_sort(fq_.begin(), fq_.begin() + m, fq_.end(), better);
+    py::array_t<int64_t> keys(m);
+    int64_t* kp = keys.mutable_data();
+    for (size_t i = 0; i < m; ++i) {
+      kp[i] = fq_[i].second;
+      pend[kp[i]] = false;
+    }
+    py::tuple r = fm_prefetch(keys, tick, cur_stream, fork_ev, done_ev);
+    return py::make_tuple(keys, r[0], r[1], r[2], r[3]);
+  }
+
   py::tuple fm_prefetch(py::array_t<int64_t, py::array::c_style | py::array::forcecast> kids,
                         int64_t tick, uint64_t cur_stream, uint64_t fork_ev, uint64_t done_ev) {
     if (!fm_) throw std::runtime_error("ec_core: fm_prefetch without set_finemoe");
@@ -1486,6 +1528,9 @@ class Core {
   // MoE-Infinity MI-L
   // FineMoE
   bool fm_ = false;
+  py::array_t<double> fq_p_;
+  py::array_t<bool> fq_pend_;
+  std::vector<std::pair<double, int64_t>> fq_;
   py::array fm_p_a_;
   const double* fm_p_ = nullptr;
   std::vector<uint8_t> shield_on_;
@@ -1545,6 +1590,8 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("set_finemoe", &Core::set_finemoe)
       .def("clear_shield", &Core::clear_shield)
       .def("fm_prefetch", &Core::fm_prefetch)
+      .def("set_fm_queue", &Core::set_fm_queue)
+      .def("fm_queue_prefetch", &Core::fm_queue_prefetch)
       .def("shield_kids", &Core::shield_kids)
       .def("enable_ptab", &Core::enable_ptab)
       .def("set_ptab", &Core::set_ptab)
