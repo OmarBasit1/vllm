@@ -203,7 +203,7 @@ ARMS: dict[str, dict] = {
     # (`prefill_policy` overrides --prefill-policy), native cache bookkeeping.
     "mi-orig": {"policy": "moe_infinity", "prefill_policy": "same",
                 "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC, "VLLM_MOE_INFINITY_PREFILL": "1",
-                        "VLLM_EC_NATIVE": "1"}},
+                        "VLLM_MOE_INFINITY_EAGER": "1", "VLLM_EC_NATIVE": "1"}},
     "fm-orig": {"policy": "finemoe", "prefill_policy": "same",
                 "env": {"VLLM_FINEMOE_STORE": FM_STORE, "VLLM_EC_NATIVE": "1"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,

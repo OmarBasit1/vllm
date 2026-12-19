@@ -817,11 +817,44 @@ class Core {
     if (!ptab_ || ptab_.size() != K_) throw std::invalid_argument("ptab");
     ptab_p_ = ptab_.data();
     has_ptab_ = true;
+    has_pe_ = false;
   }
 
   void clear_ptab() {
     has_ptab_ = false;
+    has_pe_ = false;
     ptab_ = py::array_t<double>();
+    pe_x_ = py::array();
+  }
+
+  // Paper MoE-Infinity without the full table (fair-baselines Phase 4e): the
+  // score of key kid (layer l) is `(x[kid] * f[l] + eps) * coef[l]`, the same
+  // double operations as `_nb_ptable`, computed for the keys scanned only.
+  // `x` = the summed pEAM, float32 (one request: the matched entry's row) or
+  // float64, [K]; `f`, `coef` = [L] doubles. Replaces any `set_ptab` table.
+  void set_peam(py::array x, py::array f, py::array coef, double eps) {
+    if (py::isinstance<py::array_t<float>>(x)) {
+      auto a = py::array_t<float, py::array::c_style>::ensure(x);
+      if (!a || a.size() != K_) throw std::invalid_argument("peam x");
+      pe_x32_ = a.data();
+      pe_x64_ = nullptr;
+      pe_x_ = a;
+    } else {
+      auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(x);
+      if (!a || a.size() != K_) throw std::invalid_argument("peam x");
+      pe_x64_ = a.data();
+      pe_x32_ = nullptr;
+      pe_x_ = a;
+    }
+    pe_f_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(f);
+    pe_coef_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(coef);
+    if (!pe_f_ || pe_f_.size() != L_ || !pe_coef_ || pe_coef_.size() != L_)
+      throw std::invalid_argument("peam f/coef");
+    pe_f_p_ = pe_f_.data();
+    pe_coef_p_ = pe_coef_.data();
+    pe_eps_ = eps;
+    has_pe_ = true;
+    has_ptab_ = false;
   }
 
   // MI-L prefetch (`_mil_prefetch_issue` -> `load`, lean): layer `nxt`'s
@@ -948,7 +981,13 @@ class Core {
  private:
   // `MoEInfinityPEAMEviction._scores` for one key: same operations, same order.
   double mil_score(int64_t kid, int cur_layer) const {
-    if (ptab_mode_) return has_ptab_ ? ptab_p_[kid] : 0.0;
+    if (ptab_mode_) {
+      if (has_ptab_) return ptab_p_[kid];
+      if (!has_pe_) return 0.0;
+      const int l = int(kid / E_);
+      const double x = pe_x32_ ? double(pe_x32_[kid]) : pe_x64_[kid];
+      return (x * pe_f_p_[l] + pe_eps_) * pe_coef_p_[l];
+    }
     if (!has_mil_table_) return 0.0;
     const int c = std::min(std::max(cur_layer, 0), L_ - 1);
     const int l = int(kid / E_);
@@ -1456,6 +1495,12 @@ class Core {
   bool mil_ = false, has_mil_table_ = false, ptab_mode_ = false, has_ptab_ = false;
   py::array_t<double> ptab_;
   const double* ptab_p_ = nullptr;
+  bool has_pe_ = false;
+  py::array pe_x_;
+  py::array_t<double> pe_f_, pe_coef_;
+  const float* pe_x32_ = nullptr;
+  const double *pe_x64_ = nullptr, *pe_f_p_ = nullptr, *pe_coef_p_ = nullptr;
+  double pe_eps_ = 0.0;
   double mil_eps_ = 0.0;
   py::array_t<double> mil_px_, mil_t_, mil_rs_;
   const double *mil_px_p_ = nullptr, *mil_t_p_ = nullptr, *mil_rs_p_ = nullptr;
@@ -1504,6 +1549,7 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("enable_ptab", &Core::enable_ptab)
       .def("set_ptab", &Core::set_ptab)
       .def("clear_ptab", &Core::clear_ptab)
+      .def("set_peam", &Core::set_peam)
       .def("set_mil_table", &Core::set_mil_table)
       .def("clear_mil_table", &Core::clear_mil_table)
       .def("mil_prefetch", &Core::mil_prefetch)

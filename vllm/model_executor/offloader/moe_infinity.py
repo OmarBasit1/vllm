@@ -243,6 +243,119 @@ def _nb_topk_union(rows, summed, top):  # pragma: no cover - numba
     return ids[np.argsort(-summed[ids], kind="mergesort")]
 
 
+@njit(cache=True)
+def _nb_top_rows(norm, slots, nxt, top, summed, mark, out):  # pragma: no cover - numba
+    """`_nb_topk_union` / the one-request branch of `prefetch_candidates`
+    without sorting all E values: per slot, its `top` largest entries of row
+    `nxt` (ties: lower index; only > 0) are marked; the marked ids are written
+    to `out` by `summed` descending (ties: lower index). Returns the count."""
+    E = mark.shape[0]
+    mark[:] = False
+    mine = np.zeros(E, np.bool_)
+    for r in range(slots.shape[0]):
+        row = norm[slots[r], nxt]
+        mine[:] = False
+        for _ in range(min(top, E)):
+            best = -1.0
+            bi = -1
+            for e in range(E):
+                v = row[e]
+                if v > best and not mine[e]:
+                    best = v
+                    bi = e
+            if bi < 0 or not row[bi] > 0:
+                break
+            mine[bi] = True
+            mark[bi] = True
+    m = 0
+    for e in range(E):
+        if mark[e]:
+            m += 1
+    taken = np.zeros(E, np.bool_)
+    for j in range(m):
+        best = -np.inf
+        bi = -1
+        for e in range(E):
+            if mark[e] and not taken[e] and summed[e] > best:
+                best = summed[e]
+                bi = e
+        taken[bi] = True
+        out[j] = bi
+    return m
+
+
+@njit(cache=True)
+def _nb_layer_step(dot, qsq, m, ids, n, inv_root, cos, match, nmatch, norm, row_tot,
+                   f, g, nxt, top, sum_out, rs, coef, mark, cand):  # pragma: no cover
+    """One decode layer of the predictor in one call (fair-baselines Phase 4e):
+    `_nb_add_layer` (ids sorted per row) and `_nb_match`, then -- unless some
+    request has tied best entries (status 2: the caller finalizes in Python) --
+    what `_finalize` derives: `rs = f * tot`, `coef = g / rs` (0 where
+    rs == 0), the pEAM sum for more than one request (`_nb_sum_slots` into
+    `sum_out`; one request: the matched entry's row, read by the caller), and
+    layer `nxt`'s prefetch ids into `cand`. Same float operations, same order.
+    Returns (status, number of ids): status 0 = no prediction, 1 = prediction."""
+    R, k = ids.shape
+    L, E = row_tot.shape[1], norm.shape[2]
+    inv_k = 1.0 / k
+    acc = np.empty(n, np.float64)
+    for r in range(R):
+        acc[:] = 0.0
+        for j in range(k):
+            row = m[ids[r, j]]
+            for c in range(n):
+                acc[c] += row[c]
+        for c in range(n):
+            dot[r, c] += acc[c] * inv_k
+        qsq[r] += inv_k
+    tied = False
+    for r in range(R):
+        s = 1.0 / np.sqrt(qsq[r])
+        best = -np.inf
+        for c in range(n):
+            v = dot[r, c] * inv_root[c] * s
+            cos[r, c] = v
+            if v > best:
+                best = v
+        cnt = 0
+        for c in range(n):
+            if cos[r, c] == best:
+                match[r, cnt] = c
+                cnt += 1
+        nmatch[r] = cnt
+        if cnt != 1:
+            tied = True
+    if tied:
+        return 2, 0
+    tot = np.zeros(L, np.float64)
+    for r in range(R):
+        sl = match[r, 0]
+        for i in range(L):
+            tot[i] += row_tot[sl, i]
+    has = False
+    for i in range(L):
+        rs[i] = f[i] * tot[i]
+        coef[i] = g[i] / rs[i] if rs[i] > 0 else 0.0
+        if rs[i] != 0:
+            has = True
+    if R > 1:
+        sum_out[:] = 0.0
+        for r in range(R):
+            t = norm[match[r, 0]]
+            for i in range(L):
+                for e in range(E):
+                    sum_out[i * E + e] += t[i, e]
+    if not has:
+        return 0, 0
+    if nxt >= L:
+        return 1, 0
+    if R == 1:
+        summed = norm[match[0, 0], nxt].astype(np.float64)
+    else:
+        summed = sum_out[nxt * E:(nxt + 1) * E]
+    return 1, _nb_top_rows(norm, match[:, 0].copy(), nxt, top, summed, mark, cand)
+
+
 class _ReqTrace:
     __slots__ = ("decode", "prefill", "cos", "match", "peam_rows", "peam_tot")
 
@@ -301,6 +414,10 @@ class MoEInfinityPredictor:
         self._nm: np.ndarray = np.zeros(0, np.int64)  # [R] number matched
         self._dirty = False
         self._has_pred = False
+        self._fast = False  # decode-only step, one token per request (`observe_layer_eager`)
+        self._cand: np.ndarray | None = None  # next-layer ids from `_nb_layer_step`
+        self._mark: np.ndarray = np.zeros(self.E, np.bool_)
+        self.version = 0  # bumped whenever the prediction may change
         self.stats = {"steps": 0, "decode_steps": 0, "matches": 0, "tied_matches": 0,
                       "finished": 0, "eamc_inserts": 0, "empty_finished": 0}
         _warm_kernels()
@@ -325,6 +442,9 @@ class MoEInfinityPredictor:
             tr.cos = tr.match = tr.peam_rows = tr.peam_tot = None
         self._n = self.eamc.size
         self._predict = bool(self.layout) and (self.decode_only or self.predict_prefill)
+        self._fast = self.decode_only and all(n == 1 for _, n, _ in self.layout)
+        self._cand = None
+        self.version += 1
         r = len(self.layout) if self._predict else 0
         self._dot = np.zeros((r, self._n), np.float64)
         self._qsq = np.zeros(r, np.float64)
@@ -344,6 +464,8 @@ class MoEInfinityPredictor:
         if layer != self.cur_layer + 1:
             raise ValueError(f"layer {layer} after {self.cur_layer}")
         self.cur_layer = layer
+        self._cand = None
+        self.version += 1
         topk = np.asarray(topk)
         if sum(n for _, n, _ in self.layout) != topk.shape[0]:
             raise ValueError(f"layout rows != routing rows {topk.shape[0]}")
@@ -373,9 +495,65 @@ class MoEInfinityPredictor:
                 self._qsq[i] += float(np.dot(q, q))
                 self._dirty = True
 
+    def observe_layer_eager(self, layer: int, topk: np.ndarray) -> None:
+        """`observe_layer`, then (decode-only steps, one token per request,
+        distinct experts) the match, pEAM, Algorithm 1 table and next-layer
+        prefetch ids at once in `_nb_layer_step`: the state `has_prediction`,
+        `ptable` and `prefetch_candidates` read afterwards is the one the lazy
+        path builds, value for value. Other steps: `observe_layer` as is."""
+        n_ent = self._n
+        if not (self._fast and n_ent and layer == self.cur_layer + 1):
+            self.observe_layer(layer, topk)
+            return
+        topk = np.asarray(topk)
+        if len(self.layout) != topk.shape[0]:
+            raise ValueError(f"layout rows != routing rows {topk.shape[0]}")
+        ids = np.sort(topk, axis=1).astype(np.int64)
+        if (ids[:, 1:] == ids[:, :-1]).any():
+            self.observe_layer(layer, topk)
+            return
+        self.cur_layer = layer
+        for i, (rid, _, _) in enumerate(self.layout):
+            self.reqs[rid].decode[layer, ids[i]] += 1.0
+        eamc = self.eamc
+        R = len(self.layout)
+        f = self._prox[layer]
+        sum_out = np.empty(self.L * self.E if R > 1 else 0, np.float64)
+        rs = np.empty(self.L, np.float64)
+        coef = np.empty(self.L, np.float64)
+        cand = np.empty(self.prefetch_top * R, np.int64)
+        status, nc = _nb_layer_step(
+            self._dot, self._qsq, eamc.norm_t[layer], ids, n_ent, eamc.inv_root[layer, :n_ent],
+            self._cos, self._mt, self._nm, eamc.norm, eamc.row_tot, f, self._g,
+            layer + 1, self.prefetch_top, sum_out, rs, coef, self._mark, cand)
+        self.version += 1
+        if status == 2:
+            self._dirty = True  # tied entries: `_finalize` at the first read
+            self._cand = None
+            return
+        self.stats["matches"] += R
+        self._dirty = False
+        self._rows = []
+        self._sum = eamc.norm[self._mt[0, 0]].reshape(-1) if R == 1 else sum_out
+        self._f = f
+        self.row_sum = rs
+        self._coef = coef
+        self._has_pred = status == 1
+        self._p = None
+        self._cand = cand[:nc]
+
+    def score_parts(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """(x, f, coef) with Algorithm 1 keep-score `(x[k] * f[l] + EPS) *
+        coef[l]` for key k of layer l -- what `ptable` tabulates; None
+        without a prediction."""
+        if not self.has_prediction or self._sum is None:
+            return None
+        return self._sum, self._f, self._coef
+
     def _finalize(self) -> None:
         """Best entry + exact ties per request (cosine over layers 0..l), then
         the summed, row-normalized pEAM with layer proximity (Figure 5)."""
+        self.version += 1
         self._dirty = False
         self._p = None
         layer, eamc = self.cur_layer, self.eamc
@@ -448,6 +626,8 @@ class MoEInfinityPredictor:
         """Expert ids of layer l + 1: per decode request its top-`prefetch_top`
         by pEAM (> 0, ties to the lower id), union ordered by the summed pEAM
         (descending). Empty after the last layer (O6) or without a prediction."""
+        if self._cand is not None:
+            return self._cand
         nxt = self.cur_layer + 1
         if nxt >= self.L or not self.has_prediction or self._sum is None:
             return np.zeros(0, np.int64)
@@ -478,5 +658,11 @@ def _warm_kernels() -> None:
     for x in xs:
         _nb_ptable(x, np.ones(4), np.ones(4), EPS, np.empty(12))
     _nb_topk_union(m32, np.zeros(3), 2)
+    n3 = np.zeros((3, 4, 3), np.float32)
+    _nb_layer_step(np.zeros((1, 3)), np.zeros(1), m32[:3].T.copy(), np.zeros((1, 2), np.int64),
+                   3, np.ones(3), np.empty((1, 3)), np.empty((1, 3), np.int64),
+                   np.zeros(1, np.int64), n3, np.zeros((3, 4)), np.ones(4), np.ones(4),
+                   1, 2, np.empty(0), np.empty(4), np.empty(4), np.zeros(3, np.bool_),
+                   np.empty(2, np.int64))
     _nb_sum_slots(np.zeros((2, 4, 3), np.float32), np.zeros(1, np.int64), np.empty((4, 3)))
     _WARM = True

@@ -3758,6 +3758,7 @@ class ExpertCacheOffloader(BaseOffloader):
         self._mi: _mi.MoEInfinityPredictor | None = None
         self._mi_prefetch = False
         self._mi_armed = False
+        self._mi_eager = False
         self._mi_rows = 0
         self._mi_next_layer = 0
         self._mi_fork: torch.cuda.Event | None = None
@@ -3779,6 +3780,8 @@ class ExpertCacheOffloader(BaseOffloader):
             # prefetch on prompt-including steps too (needs no prefill policy)
             self._mi.predict_prefill = (
                 os.environ.get("VLLM_MOE_INFINITY_PREFILL", "0") == "1")
+            # fair-baselines Phase 4e: each decode layer's predictor work in one kernel
+            self._mi_eager = os.environ.get("VLLM_MOE_INFINITY_EAGER", "0") == "1"
             logger.info(
                 "MoE-Infinity: EAMC %s (%d entries), next-layer prefetch %s",
                 eamc_path, self._mi.eamc.size, "on" if self._mi_prefetch else "off",
@@ -3866,6 +3869,7 @@ class ExpertCacheOffloader(BaseOffloader):
         # table last handed to it (`_mi_push_table`)
         self._native_mi = False
         self._mi_tab: np.ndarray | None = None
+        self._mi_tab_ver = -1
         # FineMoE on the native core: its shield and pending batches live there
         self._native_fm = False
         self._fm_check_shield: set[int] = set()  # check mode: Python shadow
@@ -5759,13 +5763,17 @@ class ExpertCacheOffloader(BaseOffloader):
         least recently used), before a load that may evict."""
         mi = self._mi
         assert mi is not None
-        tab = mi.ptable()
-        if tab is not self._mi_tab:
-            if tab is None:
+        parts = mi.score_parts()  # finalizes a pending match first
+        if mi.version != self._mi_tab_ver:
+            # the core scores the keys it scans from the pEAM (`set_peam`),
+            # value for value `ptable`'s entries, without building the table
+            if parts is None:
                 nat.clear_ptab()
+                self._mi_tab = None
             else:
-                nat.set_ptab(tab)
-            self._mi_tab = tab
+                nat.set_peam(*parts, mi.eps)
+                self._mi_tab = parts[0]
+            self._mi_tab_ver = mi.version
         if self._native_check:
             st = cache.alg1_check_stats
             st["mi_native_check_calls"] += 1
@@ -6819,7 +6827,8 @@ class ExpertCacheOffloader(BaseOffloader):
             return
         t0 = time.perf_counter()
         host = route_host.numpy() if route_host is not None else topk_ids.cpu().numpy()
-        mi.observe_layer(cur_idx, host.reshape(num_tokens, -1)[: self._mi_rows])
+        obs = mi.observe_layer_eager if self._mi_eager else mi.observe_layer
+        obs(cur_idx, host.reshape(num_tokens, -1)[: self._mi_rows])
         self._mi_next_layer += 1
         if self._mi_next_layer == len(self._layer_order):
             self._mi_armed = False
