@@ -6916,6 +6916,7 @@ class ExpertCacheOffloader(BaseOffloader):
                 "policy_unpredicted_calls": getattr(ev, "unpredicted_calls", 0),
                 "pf_wasted": cache.fc_prefetch_wasted,
                 "pf_unused_resident": len(cache.fc_prefetch_unused),
+                "self_check": dict(cache.alg1_check_stats),
             }
         if isinstance(ev, MoEInfinityForecastEviction) and cache is not None:
             out["moe_infinity_fc"] = {
