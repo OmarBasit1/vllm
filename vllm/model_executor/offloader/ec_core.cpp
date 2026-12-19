@@ -75,6 +75,7 @@ struct ProfGuard {
 #else
 #define EC_PROF(i)
 #endif
+constexpr int64_t kSmallVictims = 16;
 enum { kPInstall, kPOnStep, kPLoad, kPScan, kPFcPrefetch, kPVqBuild, kPVqNext, kPFcCand, kPEvict,
        kPAdmit, kPSubmit, kPN };
 
@@ -747,6 +748,48 @@ class Core {
   // copy stream; the batch is pending for later layer-steps and its keys are
   // shielded. Returns (loaded, free slots before, victims, prefetched-unused
   // victims); nothing to load: (0, -1, 0, 0), no events recorded.
+  // FineMoE's prefetch queue (`finemoe.PrefetchQueue`, fair-baselines Phase 4e):
+  // its flat `_p` (float64 [K]) and `_pending` (bool [K]), read and cleared in
+  // place.
+  void set_fm_queue(py::array p, py::array pending) {
+    fq_p_ = py::array_t<double, py::array::c_style>::ensure(p);
+    fq_pend_ = py::array_t<bool, py::array::c_style>::ensure(pending);
+    if (!fq_p_ || fq_p_.size() != K_ || !fq_pend_ || fq_pend_.size() != K_)
+      throw std::invalid_argument("fm queue");
+  }
+
+  // `PrefetchQueue.top(now, resident, budget)` (pending keys of layers after
+  // `now`, not resident, by `p / (l - now)` descending, ties to the lower key),
+  // `discard` of them, then `fm_prefetch` of them. Returns (keys, n, free
+  // slots, victims, wasted).
+  py::tuple fm_queue_prefetch(int now, int budget, int64_t tick, uint64_t cur_stream,
+                              uint64_t fork_ev, uint64_t done_ev) {
+    if (!fq_p_ || !fq_pend_) throw std::runtime_error("ec_core: no fm queue");
+    py::array_t<int64_t> out(0);
+    if (budget <= 0) return py::make_tuple(out, 0, -1, 0, 0);
+    const double* p = fq_p_.data();
+    bool* pend = fq_pend_.mutable_data();
+    fq_.clear();
+    for (int64_t kid = int64_t(std::max(now + 1, 0)) * E_; kid < K_; ++kid) {
+      if (!pend[kid] || key_slot_[kid] >= 0) continue;
+      fq_.emplace_back(p[kid] / double(kid / E_ - now), kid);
+    }
+    if (fq_.empty()) return py::make_tuple(out, 0, -1, 0, 0);
+    const size_t m = std::min(fq_.size(), size_t(budget));
+    auto better = [](const std::pair<double, int64_t>& a, const std::pair<double, int64_t>& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    };
+    std::partial_sort(fq_.begin(), fq_.begin() + m, fq_.end(), better);
+    py::array_t<int64_t> keys(m);
+    int64_t* kp = keys.mutable_data();
+    for (size_t i = 0; i < m; ++i) {
+      kp[i] = fq_[i].second;
+      pend[kp[i]] = false;
+    }
+    py::tuple r = fm_prefetch(keys, tick, cur_stream, fork_ev, done_ev);
+    return py::make_tuple(keys, r[0], r[1], r[2], r[3]);
+  }
+
   py::tuple fm_prefetch(py::array_t<int64_t, py::array::c_style | py::array::forcecast> kids,
                         int64_t tick, uint64_t cur_stream, uint64_t fork_ev, uint64_t done_ev) {
     if (!fm_) throw std::runtime_error("ec_core: fm_prefetch without set_finemoe");
@@ -817,11 +860,44 @@ class Core {
     if (!ptab_ || ptab_.size() != K_) throw std::invalid_argument("ptab");
     ptab_p_ = ptab_.data();
     has_ptab_ = true;
+    has_pe_ = false;
   }
 
   void clear_ptab() {
     has_ptab_ = false;
+    has_pe_ = false;
     ptab_ = py::array_t<double>();
+    pe_x_ = py::array();
+  }
+
+  // Paper MoE-Infinity without the full table (fair-baselines Phase 4e): the
+  // score of key kid (layer l) is `(x[kid] * f[l] + eps) * coef[l]`, the same
+  // double operations as `_nb_ptable`, computed for the keys scanned only.
+  // `x` = the summed pEAM, float32 (one request: the matched entry's row) or
+  // float64, [K]; `f`, `coef` = [L] doubles. Replaces any `set_ptab` table.
+  void set_peam(py::array x, py::array f, py::array coef, double eps) {
+    if (py::isinstance<py::array_t<float>>(x)) {
+      auto a = py::array_t<float, py::array::c_style>::ensure(x);
+      if (!a || a.size() != K_) throw std::invalid_argument("peam x");
+      pe_x32_ = a.data();
+      pe_x64_ = nullptr;
+      pe_x_ = a;
+    } else {
+      auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(x);
+      if (!a || a.size() != K_) throw std::invalid_argument("peam x");
+      pe_x64_ = a.data();
+      pe_x32_ = nullptr;
+      pe_x_ = a;
+    }
+    pe_f_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(f);
+    pe_coef_ = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(coef);
+    if (!pe_f_ || pe_f_.size() != L_ || !pe_coef_ || pe_coef_.size() != L_)
+      throw std::invalid_argument("peam f/coef");
+    pe_f_p_ = pe_f_.data();
+    pe_coef_p_ = pe_coef_.data();
+    pe_eps_ = eps;
+    has_pe_ = true;
+    has_ptab_ = false;
   }
 
   // MI-L prefetch (`_mil_prefetch_issue` -> `load`, lean): layer `nxt`'s
@@ -948,7 +1024,13 @@ class Core {
  private:
   // `MoEInfinityPEAMEviction._scores` for one key: same operations, same order.
   double mil_score(int64_t kid, int cur_layer) const {
-    if (ptab_mode_) return has_ptab_ ? ptab_p_[kid] : 0.0;
+    if (ptab_mode_) {
+      if (has_ptab_) return ptab_p_[kid];
+      if (!has_pe_) return 0.0;
+      const int l = int(kid / E_);
+      const double x = pe_x32_ ? double(pe_x32_[kid]) : pe_x64_[kid];
+      return (x * pe_f_p_[l] + pe_eps_) * pe_coef_p_[l];
+    }
     if (!has_mil_table_) return 0.0;
     const int c = std::min(std::max(cur_layer, 0), L_ - 1);
     const int l = int(kid / E_);
@@ -992,6 +1074,25 @@ class Core {
     out.clear();
     if (need <= 0) return;
     mcand_.clear();
+    if (need <= kSmallVictims) {
+      // fair-baselines Phase 4e: the `need` smallest (score, last use, slot)
+      // in one pass, kept sorted -- the same keys as nth_element + sort below
+      // (a total order: slots are distinct), without the full candidate array.
+      int64_t seen = 0;
+      for (int s = 0; s < P_; ++s) {
+        if (!occ_[s] || pin_[s]) continue;
+        ++seen;
+        const std::tuple<double, double, int32_t> t(mil_score(skid_[s], cur_layer), slu_[s], s);
+        if (int64_t(mcand_.size()) == need) {
+          if (!(t < mcand_.back())) continue;
+          mcand_.pop_back();
+        }
+        mcand_.insert(std::upper_bound(mcand_.begin(), mcand_.end(), t), t);
+      }
+      if (seen < need) throw std::runtime_error("ec_core: pool exhausted");
+      for (auto& c : mcand_) out.push_back(std::get<2>(c));
+      return;
+    }
     for (int s = 0; s < P_; ++s) {
       if (!occ_[s] || pin_[s]) continue;
       mcand_.emplace_back(mil_score(skid_[s], cur_layer), slu_[s], s);
@@ -1447,6 +1548,9 @@ class Core {
   // MoE-Infinity MI-L
   // FineMoE
   bool fm_ = false;
+  py::array_t<double> fq_p_;
+  py::array_t<bool> fq_pend_;
+  std::vector<std::pair<double, int64_t>> fq_;
   py::array fm_p_a_;
   const double* fm_p_ = nullptr;
   std::vector<uint8_t> shield_on_;
@@ -1456,6 +1560,12 @@ class Core {
   bool mil_ = false, has_mil_table_ = false, ptab_mode_ = false, has_ptab_ = false;
   py::array_t<double> ptab_;
   const double* ptab_p_ = nullptr;
+  bool has_pe_ = false;
+  py::array pe_x_;
+  py::array_t<double> pe_f_, pe_coef_;
+  const float* pe_x32_ = nullptr;
+  const double *pe_x64_ = nullptr, *pe_f_p_ = nullptr, *pe_coef_p_ = nullptr;
+  double pe_eps_ = 0.0;
   double mil_eps_ = 0.0;
   py::array_t<double> mil_px_, mil_t_, mil_rs_;
   const double *mil_px_p_ = nullptr, *mil_t_p_ = nullptr, *mil_rs_p_ = nullptr;
@@ -1500,10 +1610,13 @@ PYBIND11_MODULE(_ec_core, m) {
       .def("set_finemoe", &Core::set_finemoe)
       .def("clear_shield", &Core::clear_shield)
       .def("fm_prefetch", &Core::fm_prefetch)
+      .def("set_fm_queue", &Core::set_fm_queue)
+      .def("fm_queue_prefetch", &Core::fm_queue_prefetch)
       .def("shield_kids", &Core::shield_kids)
       .def("enable_ptab", &Core::enable_ptab)
       .def("set_ptab", &Core::set_ptab)
       .def("clear_ptab", &Core::clear_ptab)
+      .def("set_peam", &Core::set_peam)
       .def("set_mil_table", &Core::set_mil_table)
       .def("clear_mil_table", &Core::clear_mil_table)
       .def("mil_prefetch", &Core::mil_prefetch)

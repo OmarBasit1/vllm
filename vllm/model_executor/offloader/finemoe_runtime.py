@@ -25,6 +25,7 @@ Read with `load_capture`.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from numba import njit
 
 KIND_DECODE = 0
 KIND_PROMPT_END = 1
@@ -144,6 +146,26 @@ class Capture:
     token_id: np.ndarray  # (n,) i8
     probs: np.ndarray  # (n, L, J) f4, memory-mapped
     topk: np.ndarray  # (n, L, k) u1, memory-mapped
+
+
+@njit(cache=True)
+def _nb_apply(row, J, layer, pol_p, has_pol, q_p, q_pend, mask):  # pragma: no cover
+    """`FineMoERuntime._apply` in one call (fair-baselines Phase 4e): mask =
+    row[J:2J] > 0.5; policy p row = row[:J]; queue pending |= mask and queue p
+    = row[:J] where mask. Returns the mask's size."""
+    n = 0
+    o = layer * J
+    for e in range(J):
+        v = row[e]
+        m = row[J + e] > 0.5
+        mask[e] = m
+        if has_pol:
+            pol_p[o + e] = v
+        if m:
+            q_pend[layer, e] = True
+            q_p[layer, e] = v
+            n += 1
+    return n
 
 
 def load_capture(path: str | Path) -> Capture:
@@ -260,6 +282,12 @@ class FineMoERuntime:
             for b in range(max_batch + 1)
         ]
         self._mask: np.ndarray = np.zeros(J, bool)
+        # fair-baselines Phase 4e: `_apply` in one numba call
+        self._fast = os.environ.get("VLLM_FINEMOE_FAST", "0") == "1"
+        self._nop = np.zeros(0, np.float64)
+        if self._fast:  # compile before serving
+            _nb_apply(np.zeros(2 * J + 1, np.float32), J, 0, np.zeros(L * J), True,
+                      np.zeros((L, J)), np.zeros((L, J), bool), np.zeros(J, bool))
         self.queue = fm.PrefetchQueue(L, J)
         self.shield: set[tuple[str, int]] = set()
         # set by the offloader when the native cache core holds the shield
@@ -339,6 +367,17 @@ class FineMoERuntime:
             self._apply(t)
 
     def _apply(self, t: int) -> None:
+        if self._fast:
+            pol = self.policy
+            q = self.queue
+            row = self._hp[t]
+            n = _nb_apply(row, self.J, t, pol.p if pol is not None else self._nop,
+                          pol is not None, q._p, q._pending, self._mask)
+            st = self.stats
+            st["predictions"] += 1
+            st["pred_set_size_sum"] += n
+            st["score_sum"] += float(row[2 * self.J])
+            return
         row, J = self._hp[t], self.J
         p = row[:J]
         mask = np.greater(row[J : 2 * J], 0.5, out=self._mask)

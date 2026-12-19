@@ -12,6 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ sys.path.insert(0, str(HERE.parents[1] / "tests" / "model_executor" / "offloader
 
 import test_expert_cache as tec  # noqa: E402
 
+from vllm.model_executor.offloader import finemoe as fm  # noqa: E402
 from vllm.model_executor.offloader.expert_cache import (  # noqa: E402
     FineMoEEviction,
 )
@@ -70,6 +72,25 @@ class _Runtime:
         return dict(self.stats)
 
 
+class _QueueRuntime(_Runtime):
+    """`_Runtime` with FineMoE's real `PrefetchQueue` (priority `p / (l -
+    l_now)`, ties to the lower key): what Phase 4e's core-side queue reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queue = fm.PrefetchQueue(L, E)
+
+    def begin_step(self, prompt: bool) -> None:
+        super().begin_step(prompt)
+        self.queue.reset()
+
+    def predict(self, layer: int, row: np.ndarray, gids: np.ndarray) -> None:
+        self.policy.set_layer_p(layer, row)
+        mask = np.zeros(E, bool)
+        mask[gids] = True
+        self.queue.add_row(layer, row, mask)
+
+
 def _steps(n: int, seed: int):
     """Top-4 routing, a 5-token prompt step every 10th (Python path); decode
     tokens mostly reuse a drifting per-layer hot set, so some layer-steps have
@@ -95,21 +116,24 @@ def _steps(n: int, seed: int):
     return steps, preds
 
 
-def _run(monkeypatch, native: bool, steps, preds, budget: int = 3, check: bool = False):
+def _run(monkeypatch, native: bool, steps, preds, budget: int = 3, check: bool = False,
+         queue: str = ""):
     for k in ("VLLM_EC_FOREACH_COPY", "VLLM_EC_FC_PREFETCH"):
         monkeypatch.setenv(k, "")
     for k, v in (("VLLM_EC_LEAN", "1"), ("VLLM_EC_ROUTE_PINNED", "1"),
                  ("VLLM_EC_STATIC_MAP", "1"), ("VLLM_FINEMOE_STORE", "unused"),
                  ("VLLM_EC_NATIVE", "1" if native else "0"),
-                 ("VLLM_EC_NATIVE_CHECK", "1" if check else "0")):
+                 ("VLLM_EC_NATIVE_CHECK", "1" if check else "0"),
+                 ("VLLM_FINEMOE_QUEUE_NATIVE", "1" if queue == "native" else "0")):
         monkeypatch.setenv(k, v)
     off, cache, mods = tec._wire(num_layers=L, E=E, pool_experts=POOL, waves=1,
                                  eviction=FineMoEEviction(tiebreak_key_id=True))
     off._detailed_stats = False
     cache.eviction_prefill = None  # the baseline's own policy on prompt steps
     off._resolve_fast_paths()
-    rt = _Runtime()
+    rt = _QueueRuntime() if queue else _Runtime()
     off.attach_finemoe(rt)
+    assert off._fm_queue_native == (queue == "native" and native)
     fcp = off._fcp
     fcp.budget = lambda idx: budget
     fcp.on_inflight = lambda inflight, has_misses: not has_misses
@@ -190,3 +214,57 @@ def test_native_core_paper_finemoe_state_consistent(monkeypatch):
     assert c._max_freq == max(c.freq.values())
     c._native.clear_shield()
     assert not len(c._native.shield_kids())
+
+
+@tec.requires_cuda
+@pytest.mark.parametrize("seed", [21, 22])
+def test_native_queue_matches_python_queue(monkeypatch, seed):
+    """Phase 4e: the core's `fm_queue_prefetch` (queue.top + discard +
+    prefetch in one call) gives the same decisions as `queue.top` in Python,
+    on the native path and against the Python path; check mode compares the
+    picked keys every call."""
+    steps, preds = _steps(60, seed=seed)
+    base = _run(monkeypatch, False, steps, preds, queue="python")
+    natq = _run(monkeypatch, True, steps, preds, queue="python")
+    nat = _run(monkeypatch, True, steps, preds, check=True, queue="native")
+    assert base["fm"]["prefetch_issued"] > 0 and base["fm"]["prefetch_used"] > 0
+    chk = nat["check"]
+    assert chk["native_check_queue_calls"] > 0, chk
+    assert not any(v for k, v in chk.items() if not k.endswith("calls")), chk
+    for run in (base, natq, nat):
+        run["fm"].pop("begin0_budget_sum")
+    for key in ("maps", "residency", "counters", "last_used", "freq", "fm", "cstats"):
+        assert nat[key] == base[key], key
+        assert natq[key] == base[key], key
+
+
+def test_fast_apply_matches_numpy_apply():
+    """Phase 4e (`VLLM_FINEMOE_FAST=1`): `FineMoERuntime._apply` through
+    `_nb_apply` writes the same policy p, queue p / pending and mask, and the
+    same stats, as the numpy version."""
+    from vllm.model_executor.offloader.finemoe_runtime import FineMoERuntime
+
+    Lr, J = 6, 32
+    outs = []
+    for fast in (False, True):
+        rt = FineMoERuntime.__new__(FineMoERuntime)
+        rt.J, rt._fast, rt._nop = J, fast, np.zeros(0)
+        rt._mask = np.zeros(J, bool)
+        rt.queue = fm.PrefetchQueue(Lr, J)
+        rt.policy = FineMoEEviction()
+        rt.policy.bind_num_experts(J)
+        rt.policy.bind_num_layers(Lr)
+        rt.stats = defaultdict(float)
+        g = np.random.default_rng(4)
+        rt._hp = np.zeros((Lr, 2 * J + 1), np.float32)
+        for it in range(60):
+            t = it % Lr
+            rt._hp[t, :J] = g.random(J)
+            rt._hp[t, J:2 * J] = g.random(J) < 0.2
+            rt._hp[t, 2 * J] = g.random()
+            if t == 0:
+                rt.queue.reset()
+            rt._apply(t)
+        outs.append((rt.policy.p.tobytes(), rt.queue._p.tobytes(),
+                     rt.queue._pending.tobytes(), rt._mask.tobytes(), dict(rt.stats)))
+    assert outs[0] == outs[1]
