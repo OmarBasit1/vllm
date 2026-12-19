@@ -38,6 +38,13 @@ Differences from the Qwen cache (shapes: 30 layers, 128 experts, K=8):
                          of the same prompt (qwen_split.py), so Stage 9's 450
                          test prompts stay held out.
 
+Consolidated capture (uid request ids, `--sets codegen ... lmsys`): request_row
+is the uid's row; a split file has no entry for these sets, so no split.npy is
+written unless one is supplied. prompt_tail traces: same effect as in the
+Qwen cache -- unchanged except decay_ids/decay_vals near the prompt, which
+lose prompt rows older than N (weight <= 0.5 ** (N / 64) at the first decode
+sample).
+
 All other fields, their dtypes and the join are the Stage 9 ones (see that
 file's docstring): last_accepted_* (incl. top-32 prob ids/probs), current_topk,
 prev_token_ids, prev_real_topk, prev2_real_*, decay_ids/vals, draft_token_ids,
@@ -55,7 +62,7 @@ import numpy as np
 
 from .tracefmt import (
     BACKBONE_HIDDEN, HIDDEN, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOPK, chunk_jobs, decode_chunk,
-    load_expert_scale, unpack,
+    load_expert_scale, unpack, TOPM_IDS_MODES, is_flush_uid, row_from_uid, trace_k, uid_from_req_id,
 )
 
 SETS = ("s9-codegen", "s9-sharegpt", "s9-wildchat", "s10-codegen", "s10-sharegpt", "s10-wildchat")
@@ -70,8 +77,8 @@ def _process(args):
     the parent so it can cross chunk boundaries."""
     trace_dir, chunk_name, K, scale = args
     ch = decode_chunk(trace_dir, chunk_name)
-    if ch.get("prob_mode") != "topm_ids":
-        raise ValueError(f"{chunk_name}: needs prob_mode=topm_ids, got {ch.get('prob_mode')}")
+    if ch.get("prob_mode") not in TOPM_IDS_MODES:
+        raise ValueError(f"{chunk_name}: needs prob_mode in {TOPM_IDS_MODES}, got {ch.get('prob_mode')}")
     layer_idx = np.arange(NUM_LAYERS)[None, :, None]
     out, skipped = [], {}
     for it in ch["iterations"]:
@@ -161,8 +168,12 @@ FIELDS = {
 
 
 def _row_of(rid: str) -> int:
-    # "chatcmpl-<set>-<row>-<suffix>" (collect.py sends X-Request-Id <set>-<row>)
-    return int(rid.rsplit("-", 2)[-2])
+    # "chatcmpl-<uid>-<8 hex>"; uid = "<benchmark>-<5-digit row>" (consolidated
+    # capture) or "<set>-<row>" (older collect.py) -- the workload line either way
+    row = row_from_uid(uid_from_req_id(rid))
+    if row is None:
+        raise ValueError(f"request id {rid!r} does not name a workload row")
+    return row
 
 
 def build(set_name: str, trace_root: Path, out_root: Path, split: list[str] | None,
@@ -190,7 +201,7 @@ def build(set_name: str, trace_root: Path, out_root: Path, split: list[str] | No
             for k, v in sk.items():
                 skipped[k] = skipped.get(k, 0) + v
             for rid, ino, register, complete, real_ids, real_topk, real_tw in recs:
-                if "-flush" in rid:     # collect.py's end-of-run 1-token request
+                if is_flush_uid(uid_from_req_id(rid)):     # collect.py's end-of-run 1-token request
                     n_flush += 1
                     pending = None
                     continue
@@ -355,14 +366,16 @@ def main() -> None:
     ap.add_argument("--sets", nargs="+", default=list(SETS))
     ap.add_argument("--split-file", type=Path, default=None, help="qwen_split.py output")
     ap.add_argument("--procs", type=int, default=16)
-    ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--k", type=int, default=None,
+                    help="drafts per step (default: the trace header's num_speculative_tokens, else 8)")
     ap.add_argument("--limit-chunks", type=int, default=None)
     ap.add_argument("--check-only", action="store_true", help="validate existing output, do not rebuild")
     a = ap.parse_args()
     splits = json.loads(a.split_file.read_text())["split"] if a.split_file else {}
     for s in a.sets:
         d = (a.out_root / s if a.check_only else
-             build(s, a.trace_root, a.out_root, splits.get(s), a.procs, a.k, a.limit_chunks))
+             build(s, a.trace_root, a.out_root, splits.get(s), a.procs,
+                   a.k if a.k is not None else trace_k(a.trace_root / s), a.limit_chunks))
         r = check_cache(d)
         print(json.dumps({"set": s, **r}, indent=2), flush=True)
         (d / "check.json").write_text(json.dumps(r, indent=2))

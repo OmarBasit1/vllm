@@ -86,6 +86,50 @@ def unpack(packed: dict[str, Any] | None) -> np.ndarray | None:
     )
 
 
+def next_iter_no(out_dir: str | Path) -> int:
+    """First free ``iter_no`` in ``out_dir``: one past the largest ``iter_end``
+    in its ``index_pid*.jsonl`` sidecars (0 for a new dir). A server restarted
+    into the same dir (resumed collection) continues the numbering, so
+    iterations stay strictly increasing across sessions and readers that sort
+    chunks by ``iter_start`` never interleave two sessions."""
+    last = -1
+    for path in Path(out_dir).glob("index_pid*.jsonl"):
+        with path.open() as fp:
+            for line in fp:
+                try:
+                    last = max(last, int(json.loads(line)["iter_end"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+    return last + 1
+
+
+def prompt_tail_keep_mask(
+    token_positions: np.ndarray,
+    token_req_index: np.ndarray,
+    req_num_prompt_tokens: np.ndarray,
+    prompt_tail: int,
+) -> np.ndarray | None:
+    """Rows to keep under ``prompt_tail=N``, or ``None`` if all are kept.
+
+    A row is dropped iff its absolute position is below ``P - N`` (``P`` = its
+    request's prompt length), i.e. it is a prompt token older than the last
+    ``N``. Every non-prompt row (bonus, drafts, recomputed outputs) has
+    position ``>= P`` and is always kept; so is the last prompt row, whose
+    hidden state seeds the first draft chain. ``P < 0`` (unknown) keeps all.
+    """
+    if prompt_tail <= 0 or len(token_positions) == 0:
+        return None
+    prompt = np.asarray(req_num_prompt_tokens, dtype=np.int64)[
+        np.asarray(token_req_index, dtype=np.int64)
+    ]
+    drop = (prompt >= 0) & (
+        np.asarray(token_positions, dtype=np.int64) < prompt - prompt_tail
+    )
+    if not drop.any():
+        return None
+    return ~drop
+
+
 @dataclass
 class MTPTraceConfig:
     """Knobs for what the tracer records and how much it is allowed to write."""
@@ -103,6 +147,12 @@ class MTPTraceConfig:
     # Hard cap on bytes written; tracing self-disables past this. 0 == no cap.
     max_bytes: int = 0
     compression_level: int = 3
+    # Keep only the last N prompt rows per request (target routing and the
+    # drafter's step-0 rows); 0 keeps all. See prompt_tail_keep_mask().
+    prompt_tail: int = 0
+    # Also write each target layer's raw router logits over all experts
+    # (target.router_logits, the router's fp32 output).
+    router_logits: bool = False
 
     def __post_init__(self) -> None:
         if self.gate_input_mode not in GATE_INPUT_MODES:
@@ -120,6 +170,8 @@ class MTPTraceConfig:
             raise ValueError("prob_top_m must be >= 1")
         if self.iters_per_chunk < 1:
             raise ValueError("iters_per_chunk must be >= 1")
+        if self.prompt_tail < 0:
+            raise ValueError("prompt_tail must be >= 0")
 
     def gate_input_layers(self, num_layers: int) -> list[int]:
         """Which target layers keep their full gate-input hidden state."""
@@ -257,6 +309,7 @@ class _TargetBuffers:
     topk_weights: torch.Tensor  # fp16 [T, L, k]
     probs: torch.Tensor  # fp16 [T, L, m]
     prob_ids: torch.Tensor  # uint8 [T, L, m]
+    router_logits: torch.Tensor | None = None  # router dtype (fp32) [T, L, E]
 
 
 class MTPTraceCapturer:
@@ -301,7 +354,13 @@ class MTPTraceCapturer:
         # Extra chunk-level metadata (e.g. model name, how probs were made).
         self.chunk_extra: dict[str, Any] = {}
         self._writer: _ChunkWriter | None = None
+        # Offset added to the runner's iteration counter (see next_iter_no).
+        self._iter_base = 0
+        # Prefill iterations dropped whole by prompt_tail since the last
+        # written record; stored on the next record.
+        self._tail_skipped_iters = 0
         if self.enabled:
+            self._iter_base = next_iter_no(cfg.out_dir)
             self._writer = _ChunkWriter(Path(cfg.out_dir), cfg.compression_level)
 
     # ------------------------------------------------------------------
@@ -329,6 +388,15 @@ class MTPTraceCapturer:
             topk_weights=torch.zeros(shape_k, dtype=torch.float16, device=device),
             probs=torch.zeros(shape_m, dtype=torch.float16, device=device),
             prob_ids=torch.zeros(shape_m, dtype=id_dtype, device=device),
+            router_logits=(
+                torch.zeros(
+                    (max_tokens, num_layers, self.num_experts),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if self.cfg.router_logits
+                else None
+            ),
         )
 
     def make_target_trace_fn(self, layer_index: int):
@@ -356,6 +424,8 @@ class MTPTraceCapturer:
                 tail = probs.scatter(-1, ids, float("-inf")).topk(m - k, dim=-1)
                 buf.probs[:n, layer_index, k:].copy_(tail.values)
                 buf.prob_ids[:n, layer_index, k:].copy_(tail.indices)
+            if buf.router_logits is not None:
+                buf.router_logits[:n, layer_index].copy_(router_logits)
 
         return _trace
 
@@ -416,7 +486,9 @@ class MTPTraceCapturer:
                 iter_no,
                 self._state.iter_no,
             )
-        self._state = _IterationState(iter_no=iter_no, t_start_ns=time.time_ns())
+        self._state = _IterationState(
+            iter_no=iter_no + self._iter_base, t_start_ns=time.time_ns()
+        )
 
     def end_iteration(self, meta: dict[str, Any], num_tokens: int = 0) -> None:
         """Materialise the iteration (target rows ``[:num_tokens]``) and hand it
@@ -425,25 +497,87 @@ class MTPTraceCapturer:
         self._state = None
         if state is None or self._writer is None or num_tokens <= 0:
             return
-        self._pending.append(self._build_record(state, meta, num_tokens))
+        keep_idx = None
+        if self.cfg.prompt_tail > 0 and meta:
+            meta, keep_idx, _ = self._apply_prompt_tail(meta)
+            if meta is None:
+                self._tail_skipped_iters += 1
+                return
+        self._pending.append(self._build_record(state, meta, num_tokens, keep_idx))
         if len(self._pending) >= self.cfg.iters_per_chunk:
             self.flush()
 
+    def _apply_prompt_tail(
+        self, meta: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, np.ndarray | None, int]:
+        """Drop prompt rows older than the last ``prompt_tail`` per request.
+
+        Returns ``(meta, keep_idx, num_rows)``: the filtered metadata (``None``
+        if the whole iteration is dropped), the kept row indices (``None`` if
+        every row is kept) and the iteration's row count before filtering.
+        Every written record gains ``req_num_tail_dropped`` (rows dropped per
+        request in this iteration; ``req_num_scheduled - req_num_tail_dropped
+        == rows``) and ``prompt_tail_skipped_iters_before`` (engine iterations
+        dropped whole right before this one, so ``iter_no`` gaps are exact).
+        """
+        positions = unpack(meta["token_positions"])
+        req_index = unpack(meta["token_req_index"])
+        num_req = len(meta["req_ids"])
+        prompt_len = meta.get("req_num_prompt_tokens")
+        keep = None
+        if prompt_len is not None:
+            keep = prompt_tail_keep_mask(
+                positions, req_index, unpack(prompt_len), self.cfg.prompt_tail
+            )
+        num_rows = len(positions)
+        dropped = np.zeros(num_req, dtype=np.int32)
+        if keep is not None:
+            dropped = np.bincount(
+                np.asarray(req_index, dtype=np.int64)[~keep], minlength=num_req
+            ).astype(np.int32)
+            if not keep.any() and not any(meta["req_sampled_token_ids"]):
+                return None, None, num_rows
+        meta = dict(meta)
+        meta["req_num_tail_dropped"] = _pack(dropped)
+        meta["prompt_tail_skipped_iters_before"] = self._tail_skipped_iters
+        self._tail_skipped_iters = 0
+        if keep is None:
+            return meta, None, num_rows
+        for key in ("token_ids", "token_positions", "token_req_index", "token_role"):
+            meta[key] = _pack(unpack(meta[key])[keep])
+        return meta, np.nonzero(keep)[0], num_rows
+
     def _build_record(
-        self, state: _IterationState, meta: dict[str, Any], num_tokens: int
+        self,
+        state: _IterationState,
+        meta: dict[str, Any],
+        num_tokens: int,
+        keep_idx: np.ndarray | None = None,
     ) -> dict[str, Any]:
+        """``keep_idx``: rows (of ``num_tokens``) kept by prompt_tail, applied
+        to the target rows and to drafter steps with exactly ``num_tokens``
+        rows (step 0, which runs over every row of the iteration)."""
         buf = self._buf
         assert buf is not None
+        n = num_tokens
+        index_cache: dict[torch.device, torch.Tensor] = {}
 
-        def _np(tensor: torch.Tensor | None, dtype=None) -> np.ndarray | None:
+        def _np(
+            tensor: torch.Tensor | None, dtype=None, filter_rows: bool = True
+        ) -> np.ndarray | None:
             if tensor is None:
                 return None
+            if filter_rows and keep_idx is not None and tensor.shape[0] == n:
+                index = index_cache.get(tensor.device)
+                if index is None:
+                    index = torch.from_numpy(keep_idx).to(tensor.device)
+                    index_cache[tensor.device] = index
+                tensor = tensor.index_select(0, index)
             host = tensor.cpu()
             if dtype is not None:
                 host = host.to(dtype)
             return host.numpy()
 
-        n = num_tokens
         target_block = {
             "layer_names": self._target_layer_names,
             "topk_ids": _pack(_np(buf.topk_ids[:n])),
@@ -453,15 +587,22 @@ class MTPTraceCapturer:
             "gate_input_layers": _pack(np.asarray([], dtype=np.int32)),
             "gate_input": None,
         }
+        if buf.router_logits is not None:
+            target_block["router_logits"] = _pack(_np(buf.router_logits[:n]))
         draft_block = []
         for spec_step_idx, step in enumerate(state.draft_steps):
+            # Only step 0 is row-aligned with the target rows; later steps
+            # hold one row per request.
+            rows = spec_step_idx == 0
             draft_block.append(
                 {
                     "spec_step_idx": spec_step_idx,
-                    "input_ids": _pack(_np(step.input_ids, torch.int32)),
-                    "input_hidden": _pack(_np(step.input_hidden)),
-                    "output_hidden": _pack(_np(step.output_hidden)),
-                    "output_backbone_hidden": _pack(_np(step.output_backbone_hidden)),
+                    "input_ids": _pack(_np(step.input_ids, torch.int32, rows)),
+                    "input_hidden": _pack(_np(step.input_hidden, None, rows)),
+                    "output_hidden": _pack(_np(step.output_hidden, None, rows)),
+                    "output_backbone_hidden": _pack(
+                        _np(step.output_backbone_hidden, None, rows)
+                    ),
                     "topk_ids": None,
                     "topk_weights": None,
                     "probs": None,
@@ -492,10 +633,23 @@ class MTPTraceCapturer:
             "prob_top_m": self.cfg.prob_top_m,
             "gate_input_mode": self.cfg.gate_input_mode,
             "draft_backbone": self.cfg.draft_backbone,
+            # 0 = every prompt row kept; N = only the last N prompt rows per
+            # request (see MTPTraceCapturer._apply_prompt_tail).
+            "prompt_tail": self.cfg.prompt_tail,
             "target_layer_names": self._target_layer_names,
             "draft_layer_names": [],
             "iterations": self._pending,
         }
+        if self.cfg.router_logits:
+            chunk["router_logits_dtype"] = "float32"
+            chunk["router_logits_note"] = (
+                "target.router_logits [rows, layers, num_experts]: the router's "
+                "raw fp32 logits (exact input of the routing softmax/top-k). "
+                "probs = softmax(router_logits, -1) over all experts; topk_ids = "
+                "their top-k; topk_weights = probs[topk_ids] / probs[topk_ids]."
+                "sum() * per_expert_scale[layer, topk_ids] (router_meta_pid*.npz)"
+                "; the scale never enters the softmax or the top-k."
+            )
         chunk.update(self.chunk_extra)
         self._pending = []
         self._writer.submit(chunk)
@@ -516,12 +670,18 @@ def build_iteration_meta(
     token_ids: np.ndarray,
     token_positions: np.ndarray,
     token_req_index: np.ndarray,
+    num_prompt_tokens: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Assemble the per-iteration metadata block.
 
     ``num_accepted`` is derived as ``len(sampled) - 1``: the rejection sampler
     always emits the bonus token plus every accepted draft, so the accepted
     prefix length of ``spec_decode_tokens[req_id]`` follows directly.
+
+    ``num_prompt_tokens`` (when given) is stored as ``req_num_prompt_tokens``
+    (-1 = unknown) and decides roles of draft-free iterations: a request whose
+    scheduled rows start inside its prompt is prefill. Without it, a final
+    prompt chunk of exactly one token was labelled ROLE_DECODE.
     """
     scheduled = np.asarray(
         [num_scheduled_tokens.get(r, 0) for r in req_ids], dtype=np.int32
@@ -544,6 +704,10 @@ def build_iteration_meta(
         if num_draft[i] > 0 and emitted:
             num_accepted[i] = min(len(emitted) - 1, int(num_draft[i]))
 
+    prompt_len = np.asarray(
+        [(num_prompt_tokens or {}).get(r, -1) for r in req_ids], dtype=np.int32
+    )
+
     # Token roles: prefill tokens, then for a spec-decode request the first
     # scheduled token is the carried-over correct token and the rest are drafts.
     roles = np.full(token_ids.shape[0], ROLE_PREFILL, dtype=np.uint8)
@@ -557,10 +721,11 @@ def build_iteration_meta(
             for j in range(1, count):
                 roles[offset + j] = ROLE_DRAFT_BASE + (j - 1)
         elif count == 1 and computed[i] > 0:
-            roles[offset] = ROLE_DECODE
+            if prompt_len[i] < 0 or computed[i] >= prompt_len[i]:
+                roles[offset] = ROLE_DECODE
         offset += count
 
-    return {
+    meta = {
         "req_ids": list(req_ids),
         "req_num_scheduled": _pack(scheduled),
         "req_num_computed_before": _pack(computed),
@@ -573,3 +738,6 @@ def build_iteration_meta(
         "token_req_index": _pack(np.asarray(token_req_index, dtype=np.int32)),
         "token_role": _pack(roles),
     }
+    if num_prompt_tokens is not None:
+        meta["req_num_prompt_tokens"] = _pack(prompt_len)
+    return meta

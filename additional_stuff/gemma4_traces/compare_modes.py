@@ -13,12 +13,12 @@ import sys
 
 import numpy as np
 
-from .tracefmt import ROLE_PREFILL, chunk_jobs, decode_chunk, unpack
+from .tracefmt import ROLE_PREFILL, chunk_jobs, decode_chunk, row_from_uid, uid_from_req_id, unpack
 
 
 def _row_of(rid: str) -> int:
-    # "chatcmpl-<tag>-<row>-<suffix>"
-    return int(rid.rsplit("-", 2)[-2])
+    # "chatcmpl-<tag>-<row>-<suffix>" or "chatcmpl-<benchmark>-<5-digit row>-<suffix>"
+    return int(row_from_uid(uid_from_req_id(rid)))
 
 
 def load(trace_dir: str) -> dict[tuple[int, int], tuple[int, np.ndarray, bool]]:

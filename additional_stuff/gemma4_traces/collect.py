@@ -2,11 +2,16 @@
 
 Sends each workload row as one user message to a running vLLM server, one
 request at a time, greedy (temperature 0), thinking off, max_tokens as a
-runaway guard. Every request carries `X-Request-Id: <tag>-<row>`, so the
-trace's request id names its workload row.
+runaway guard. Every request carries `X-Request-Id: <uid>` (the row's "uid"
+field; rows without one use `<tag>-<row>` as before), so the trace's request
+id is `chatcmpl-<uid>-<8 hex>` and names its workload row
+(tracefmt.uid_from_req_id / row_from_uid).
 
 Resumable: one JSON line per finished request goes to `<out>.results.jsonl`;
-a rerun skips rows already there. A summary JSON is rewritten at the end.
+a rerun skips requests already there with ok=true (failed ones are re-sent;
+the trace then holds the failed attempt's partial request under a different
+request id -- verify_traces lists it in `duplicate_uids`). A summary JSON
+over every selected row's latest result is rewritten at the end.
 
     python collect.py --workload W.jsonl --tag codegen --out DIR/codegen \
         [--start 0] [--limit N] [--port 8000]
@@ -76,34 +81,49 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--timeout", type=float, default=1800.0)
+    ap.add_argument("--timeout", type=float, default=3600.0)
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--no-flush", action="store_true", help="skip the end-of-run 1-token flush request")
     a = ap.parse_args()
+    globals()["MODEL"] = a.model
 
     base = f"http://127.0.0.1:{a.port}"
     rows = [json.loads(line) for line in a.workload.read_text().splitlines() if line.strip()]
     end = len(rows) if a.limit is None else min(len(rows), a.start + a.limit)
     res_path = Path(f"{a.out}.results.jsonl")
     res_path.parent.mkdir(parents=True, exist_ok=True)
+    def rid_of(i: int) -> str:
+        return rows[i].get("uid") or f"{a.tag}-{i}"
+
     done = {}
     if res_path.exists():
         for line in res_path.read_text().splitlines():
-            if line.strip():
+            if not line.strip():
+                continue
+            try:
                 r = json.loads(line)
-                done[r["row"]] = r
-    todo = [i for i in range(a.start, end) if i not in done]
+            except json.JSONDecodeError:
+                continue  # torn last line of an interrupted run
+            i = r["row"]
+            if i < len(rows) and r.get("request_id") not in (None, rid_of(i)):
+                raise SystemExit(f"{res_path}: row {i} was sent as {r.get('request_id')!r}, "
+                                 f"workload now says {rid_of(i)!r} -- wrong results file?")
+            if r.get("ok") or not done.get(i, {}).get("ok"):
+                done[i] = r
+    todo = [i for i in range(a.start, end) if not done.get(i, {}).get("ok")]
     print(f"[collect] {a.tag}: rows {a.start}..{end - 1}, {len(done)} already done, {len(todo)} to send",
           flush=True)
 
     t_start = time.time()
     with res_path.open("a") as fp:
         for n, i in enumerate(todo, 1):
-            rid = f"{a.tag}-{i}"
+            rid = rid_of(i)
             try:
                 out = send(base, rows[i], rid, a.max_tokens, a.timeout)
             except requests.RequestException as e:
                 out = {"ok": False, "error": repr(e)[:500], "latency_s": 0.0}
-            out.update({"row": i, "request_id": rid, "source": rows[i].get("source"),
-                        "source_index": rows[i].get("source_index")})
+            out.update({"row": i, "uid": rows[i].get("uid"), "request_id": rid,
+                        "source": rows[i].get("source"), "source_index": rows[i].get("source_index")})
             fp.write(json.dumps(out) + "\n")
             fp.flush()
             done[i] = out
@@ -116,12 +136,14 @@ def main() -> None:
     # The trace flushes a request's iterations when the next request starts;
     # a 1-token request makes the last real request reach disk before shutdown.
     # Its own (prefill-only) iterations carry the id "<tag>-flush".
-    try:
-        send(base, {"prompt": "Hi", "max_tokens": 1}, f"{a.tag}-flush", 1, 120.0)
-    except requests.RequestException as e:
-        print(f"[collect] flush request failed: {e!r}", flush=True)
+    if not a.no_flush:
+        try:
+            send(base, {"prompt": "Hi", "max_tokens": 1}, f"{a.tag}-flush", 1, 120.0)
+        except requests.RequestException as e:
+            print(f"[collect] flush request failed: {e!r}", flush=True)
 
-    results = [done[i] for i in sorted(done) if a.start <= i < end]
+    results = [done.get(i, {"ok": False, "row": i, "latency_s": 0.0, "error": "never sent"})
+               for i in range(a.start, end)]
     summary = {"workload": str(a.workload), "tag": a.tag, "start": a.start, "end": end,
                **summarize(results)}
     Path(f"{a.out}.summary.json").write_text(json.dumps(summary, indent=2))

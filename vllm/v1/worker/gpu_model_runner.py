@@ -8673,6 +8673,8 @@ class GPUModelRunner(
             iters_per_chunk=int(env("VLLM_MTP_TRACE_ITERS_PER_CHUNK", "64")),
             max_bytes=int(env("VLLM_MTP_TRACE_MAX_BYTES", "0")),
             draft_backbone=env("VLLM_MTP_TRACE_DRAFT_BACKBONE", "1") == "1",
+            prompt_tail=int(env("VLLM_MTP_TRACE_PROMPT_TAIL", "0") or 0),
+            router_logits=env("VLLM_MTP_TRACE_ROUTER_LOGITS", "0") == "1",
         )
         capturer = MTPTraceCapturer(
             cfg=cfg,
@@ -8776,6 +8778,12 @@ class GPUModelRunner(
         if not token_ids:
             self.mtp_trace_capturer.end_iteration(meta={}, num_tokens=0)
             return
+        num_prompt_tokens = {
+            req_id: int(state.num_prompt_tokens)
+            for req_id in req_ids
+            if (state := self.requests.get(req_id)) is not None
+            and state.num_prompt_tokens is not None
+        }
         meta = build_iteration_meta(
             req_ids=req_ids,
             num_scheduled_tokens=num_scheduled,
@@ -8785,6 +8793,7 @@ class GPUModelRunner(
             token_ids=np.concatenate(token_ids),
             token_positions=np.concatenate(positions),
             token_req_index=np.concatenate(req_index),
+            num_prompt_tokens=num_prompt_tokens,
         )
         self.mtp_trace_capturer.end_iteration(
             meta, num_tokens=sum(len(t) for t in token_ids)

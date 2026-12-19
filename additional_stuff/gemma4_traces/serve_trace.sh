@@ -11,6 +11,10 @@
 # Switches: trace_dir "none" serves without the trace; EAGER=1 adds
 # --enforce-eager (default off: the trace works under CUDA graphs + compile);
 # ASYNC=1 drops --no-async-scheduling (needs trace off).
+# Optional (unset = previous behaviour): TP=N (>1 adds --tensor-parallel-size N
+# --disable-custom-all-reduce, NCCL_P2P_DISABLE=1, NCCL_SOCKET_IFNAME=lo),
+# MAX_NUM_BATCHED_TOKENS, PREFIX_CACHING (1 / 0), MAX_NUM_SEQS (4).
+# VLLM_MTP_TRACE_PROMPT_TAIL / VLLM_MTP_TRACE_ROUTER_LOGITS pass through.
 set -euo pipefail
 TRACE_DIR="${1:?usage: serve_trace.sh <trace_dir> [K] [port]}"
 K="${2:-8}"
@@ -31,6 +35,14 @@ export VLLM_MTP_TRACE_DRAFT_BACKBONE="${VLLM_MTP_TRACE_DRAFT_BACKBONE:-0}"
 MODE_ARGS=()
 [[ "${EAGER:-0}" == 1 ]] && MODE_ARGS+=(--enforce-eager)
 [[ "${ASYNC:-0}" == 0 ]] && MODE_ARGS+=(--no-async-scheduling)
+if [[ "${TP:-1}" -gt 1 ]]; then
+  MODE_ARGS+=(--tensor-parallel-size "${TP}" --disable-custom-all-reduce)
+  export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+  export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-lo}"
+fi
+[[ -n "${MAX_NUM_BATCHED_TOKENS:-}" ]] && MODE_ARGS+=(--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}")
+[[ "${PREFIX_CACHING:-}" == 1 ]] && MODE_ARGS+=(--enable-prefix-caching)
+[[ "${PREFIX_CACHING:-}" == 0 ]] && MODE_ARGS+=(--no-enable-prefix-caching)
 
 # --no-async-scheduling: one trace iteration open at a time.
 # --moe-backend triton: the router path the trace hooks (and the A40 expert
@@ -42,7 +54,7 @@ exec "${VENV}/bin/vllm" serve google/gemma-4-26B-A4B-it \
   --host 127.0.0.1 --port "${PORT}" \
   --dtype bfloat16 \
   --max-model-len "${MAX_MODEL_LEN:-8192}" \
-  --max-num-seqs 4 \
+  --max-num-seqs "${MAX_NUM_SEQS:-4}" \
   --gpu-memory-utilization "${GPU_MEM_UTIL:-0.90}" \
   "${MODE_ARGS[@]}" \
   --moe-backend triton \
