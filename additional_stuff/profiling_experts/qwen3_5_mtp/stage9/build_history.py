@@ -5,7 +5,9 @@ position `position - 1`). History slot k (k = 0..N-1) is the real token at
 position `position - 2 - k`: prompt tokens included, so early decode steps have
 history too. Every real token of a request has exactly one compact row
 (verify_traces' `cont` invariant; prompt rows are ROLE_PREFILL and real), so the
-lookup is a plain (request, position) join.
+lookup is a plain (request, position) join. With a prompt_tail-N capture only
+the last N prompt rows exist; older prompt positions read as padding (-1),
+which no sample reaches while N >= --n + 2 (decode starts after the prompt).
 
 Written next to each cache workload (all int, -1/0-padded where the request is
 shorter than N+1 tokens -- `hist_row == -1` is the padding mask):
@@ -91,16 +93,19 @@ def build(z, rid, iter_no, position, n: int):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True, type=Path)
-    ap.add_argument("--stage", required=True, choices=["stage9", "stage10"])
+    ap.add_argument("--stage", required=True,
+                    help="compact subdir holding verify_<workload>.npz (stage9, stage10, ...)")
+    ap.add_argument("--compact-root", type=Path, default=COMPACT)
+    ap.add_argument("--workloads", nargs="+", default=list(WORKLOADS))
     ap.add_argument("--n", type=int, default=N_MAX)
     a = ap.parse_args()
-    for wl in WORKLOADS:
+    for wl in a.workloads:
         d = a.root / wl
         if any((d / f"{k}.npy").exists() for k in FIELDS):
             print(f"[{wl}] history fields exist -- leaving them untouched")
             continue
-        z = np.load(COMPACT / a.stage / f"verify_{wl}.npz")
-        top = COMPACT / a.stage / f"verify_{wl}_top32"
+        z = np.load(a.compact_root / a.stage / f"verify_{wl}.npz")
+        top = a.compact_root / a.stage / f"verify_{wl}_top32"
         pid = np.load(top / "tok_prob_ids.npy", mmap_mode="r")
         ppr = np.load(top / "tok_probs.npy", mmap_mode="r")
         rid = np.load(d / "request_id.npy")
@@ -142,8 +147,8 @@ def main() -> None:
         for k, v in out.items():
             np.save(d / f"{k}.npy", v)
         print(f"[{wl}] wrote {', '.join(FIELDS)}", flush=True)
-    for wl in WORKLOADS:
-        write_table(a.root / wl, COMPACT / a.stage / f"verify_{wl}_top32")
+    for wl in a.workloads:
+        write_table(a.root / wl, a.compact_root / a.stage / f"verify_{wl}_top32")
 
 
 def write_table(d: Path, top: Path) -> None:

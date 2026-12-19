@@ -80,6 +80,15 @@ ID / bookkeeping
   position              int32              absolute position of chunk t's bonus token
   iter_no               int64              t
 
+prompt_tail traces (logger kept only the last N prompt rows per request): the
+join, labels and every feature taken from the last real token(s) are
+unchanged as long as N >= 3 (last_accepted_*, prev_token_ids, prev_real_topk,
+prev2_real_*). decay_ids / decay_vals DO change for samples near the prompt:
+prompt rows older than N no longer enter the decayed window. Their weight at
+the first decode sample is <= 0.5 ** (N / 64) of the total (6.25% at N=256,
+negligible at N >= 1024). Note the window was already cut at DECAY_TAIL = 256
+rows per iteration, so a chunked prefill never contributed its full prompt.
+
 Deliberately NOT included (each was screened and rejected on the K=4 corpus,
 Session 14): target_hidden (+0.0001), history_topk (-0.0050), all accepted rows
 of t-1 (-0.0079), listwise soft labels. Add them back here if you want to
@@ -97,8 +106,8 @@ from pathlib import Path
 import numpy as np
 
 from .tracefmt import (
-    HIDDEN, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOP_M, TOPK, TRACE_ROOT, WORKLOADS,
-    chunk_jobs, decode_chunk, unpack,
+    HIDDEN, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOP_M, TOPK, TOPM_IDS_MODES, TRACE_ROOT, WORKLOADS,
+    chunk_jobs, decode_chunk, trace_k, unpack,
 )
 
 OUT_ROOT = Path("/export3/obasit/ClusterMoE/mtp_pred/horizon_cache_s9")
@@ -113,8 +122,8 @@ def _process(args):
     the parent so it can cross chunk boundaries."""
     trace_dir, chunk_name, K = args
     ch = decode_chunk(trace_dir, chunk_name)
-    if ch.get("prob_mode") != "topm_ids":
-        raise ValueError(f"{chunk_name}: needs prob_mode=topm_ids, got {ch.get('prob_mode')}")
+    if ch.get("prob_mode") not in TOPM_IDS_MODES:
+        raise ValueError(f"{chunk_name}: needs prob_mode in {TOPM_IDS_MODES}, got {ch.get('prob_mode')}")
     out, skipped = [], {}
     for it in ch["iterations"]:
         if len(it["req_ids"]) != 1:
@@ -215,8 +224,9 @@ FIELDS = {
 
 
 def build(workload: str, procs: int, K: int, out_root: Path, limit: int | None,
-          trace_mode: str = "verify", label_mode: str = "verified_chunk") -> Path:
-    trace_dir = TRACE_ROOT / trace_mode / workload
+          trace_mode: str = "verify", label_mode: str = "verified_chunk",
+          trace_root: Path = TRACE_ROOT) -> Path:
+    trace_dir = trace_root / trace_mode / workload
     jobs = [(d, c, K) for d, c in chunk_jobs(trace_dir, limit)]
     if not jobs:
         raise SystemExit(f"no indexed chunks under {trace_dir}")
@@ -466,9 +476,12 @@ def check_cache(d: Path) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--workload", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    ap.add_argument("--workload", nargs="+", default=list(WORKLOADS),
+                    help="directory names under <trace-root>/<trace-mode>/ (default: the Stage 9 three)")
+    ap.add_argument("--trace-root", type=Path, default=TRACE_ROOT)
     ap.add_argument("--procs", type=int, default=12)
-    ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--k", type=int, default=None,
+                    help="drafts per step (default: the trace header's num_speculative_tokens, else 8)")
     ap.add_argument("--out-root", type=Path, default=OUT_ROOT)
     ap.add_argument("--trace-mode", choices=["verify", "draft_only"], default="verify")
     ap.add_argument("--label-mode", choices=["verified_chunk", "actual_continuation"],
@@ -476,13 +489,18 @@ def main() -> None:
     ap.add_argument("--limit-chunks", type=int, default=None)
     ap.add_argument("--check-only", action="store_true", help="validate existing output, do not rebuild")
     a = ap.parse_args()
+    if a.trace_root != TRACE_ROOT and a.out_root == OUT_ROOT and not a.check_only:
+        raise SystemExit("--trace-root other than Stage 9's needs an explicit --out-root "
+                         "(protects horizon_cache_s9)")
     if a.label_mode == "actual_continuation" and a.trace_mode != "draft_only":
         raise SystemExit("--label-mode actual_continuation requires --trace-mode draft_only")
     if not a.check_only and a.label_mode == "actual_continuation" and a.out_root == OUT_ROOT:
         raise SystemExit("actual-continuation labels require explicit --out-root to protect horizon_cache_s9")
     for w in a.workload:
         d = (a.out_root / w if a.check_only else
-             build(w, a.procs, a.k, a.out_root, a.limit_chunks, a.trace_mode, a.label_mode))
+             build(w, a.procs, a.k if a.k is not None else trace_k(a.trace_root / a.trace_mode / w),
+                   a.out_root, a.limit_chunks, a.trace_mode, a.label_mode,
+                   trace_root=a.trace_root))
         r = check_cache(d)
         print(json.dumps({"workload": w, **r}, indent=2), flush=True)
         if not r["ok"]:

@@ -79,13 +79,25 @@ def check(path: Path, expect_delivered: int | None) -> dict:
     need("delivered_le_emitted", bool(np.all(dl <= em)))
     if expect_delivered is not None:
         need("delivered_total_eq_expected", int(dl.sum()) == expect_delivered)
+    # prompt rows per request: P without prompt_tail, min(P, N) with it. More
+    # is a logger bug; fewer happens legitimately with prefix-cache hits.
+    tail = int(meta.get("prompt_tail") or 0)
+    short = 0
+    if "req_prompt_tokens" in z.files:
+        plen = z["req_prompt_tokens"].astype(np.int64)
+        pre_rows = np.add.reduceat(np.where(pre, ntok, 0), rptr[:-1]) if n_it else np.zeros(0, np.int64)
+        known = plen >= 0
+        expect = np.minimum(plen, tail) if tail else plen
+        need("prefill_rows_le_expected", bool(np.all(pre_rows[known] <= expect[known])))
+        short = int((pre_rows[known] < expect[known]).sum())
     if mode == "draft_only":
         need("draft_only_acc_zero", bool(np.all(acc[dec] == 0)))
         need("draft_only_num_draft_K", bool(np.all(nd[dec] == K)))
     out = {"file": str(path), "meta": meta, "requests": len(rptr) - 1, "iterations": n_it,
            "rows": int(len(role)), "real_rows": int(real.sum()), "rejected_rows": int((real == 0).sum()),
            "emitted": int(em.sum()), "delivered": int(dl.sum()),
-           "finish_eos_len_unfinished": np.bincount(fin, minlength=3).tolist()}
+           "finish_eos_len_unfinished": np.bincount(fin, minlength=3).tolist(),
+           "prompt_tail": tail, "requests_with_fewer_prompt_rows_than_expected": short}
     sd = path.with_name(path.stem + "_top32")
     if sd.is_dir():
         pid = np.load(sd / "tok_prob_ids.npy", mmap_mode="r")

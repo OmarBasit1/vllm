@@ -33,7 +33,10 @@
 #                        rejection sampler that does not read this flag. See
 #                        vllm/config/speculative.py's force_zero_accept field.
 #
-# Extra vLLM args can be appended via SERVE_EXTRA_ARGS.
+# Extra vLLM args can be appended via SERVE_EXTRA_ARGS. Optional env (unset =
+# vLLM default / previous behaviour): MAX_NUM_BATCHED_TOKENS,
+# MTP_TRACE_PROMPT_TAIL (--mtp-trace-prompt-tail, keep the last N prompt rows),
+# PREFIX_CACHING (1 / 0 -> --enable/--no-enable-prefix-caching), SERVE_LOG.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,6 +77,7 @@ if [[ -n "${TRACE_DIR}" ]]; then
     --mtp-trace-gate-input-every-n "${MTP_TRACE_GATE_INPUT_EVERY_N:-4}"
     --mtp-trace-prob-mode "${MTP_TRACE_PROB_MODE:-topm}"
     --mtp-trace-prob-top-m "${MTP_TRACE_PROB_TOP_M:-32}"
+    --mtp-trace-prompt-tail "${MTP_TRACE_PROMPT_TAIL:-0}"
     # REQUIRED, not just recommended: async scheduling pipelines
     # execute_model() for iteration N+1 ahead of sample_tokens() for
     # iteration N, so begin_iteration()/end_iteration() (which share one
@@ -89,7 +93,12 @@ if [[ -n "${TRACE_DIR}" ]]; then
   )
 fi
 
-LOG="${SERVER_LOG_DIR}/serve_${TAG}.log"
+EXTRA_ARGS=()
+[[ -n "${MAX_NUM_BATCHED_TOKENS:-}" ]] && EXTRA_ARGS+=(--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}")
+[[ "${PREFIX_CACHING:-}" == 1 ]] && EXTRA_ARGS+=(--enable-prefix-caching)
+[[ "${PREFIX_CACHING:-}" == 0 ]] && EXTRA_ARGS+=(--no-enable-prefix-caching)
+
+LOG="${SERVE_LOG:-${SERVER_LOG_DIR}/serve_${TAG}.log}"
 echo "[serve] tag=${TAG} K=${K} trace_dir=${TRACE_DIR:-<off>} force_zero_accept=${FORCE_ZERO_ACCEPT} max_model_len=${MAX_MODEL_LEN} max_num_seqs=${MAX_NUM_SEQS} util=${GPU_MEM_UTIL}"
 echo "[serve] log -> ${LOG}"
 
@@ -105,5 +114,6 @@ exec "${VENV_BIN}/vllm" serve "${MODEL}" \
   --disable-custom-all-reduce \
   "${SPEC_ARGS[@]}" \
   "${TRACE_ARGS[@]}" \
+  "${EXTRA_ARGS[@]}" \
   ${SERVE_EXTRA_ARGS:-} \
   > "${LOG}" 2>&1

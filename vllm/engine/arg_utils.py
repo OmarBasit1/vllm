@@ -583,6 +583,7 @@ class EngineArgs:
     mtp_trace_prob_mode: str = ObservabilityConfig.mtp_trace_prob_mode
     mtp_trace_prob_top_m: int = ObservabilityConfig.mtp_trace_prob_top_m
     mtp_trace_max_bytes: int = ObservabilityConfig.mtp_trace_max_bytes
+    mtp_trace_prompt_tail: int = ObservabilityConfig.mtp_trace_prompt_tail
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
@@ -1278,6 +1279,10 @@ class EngineArgs:
         observability_group.add_argument(
             "--mtp-trace-max-bytes",
             **observability_kwargs["mtp_trace_max_bytes"],
+        )
+        observability_group.add_argument(
+            "--mtp-trace-prompt-tail",
+            **observability_kwargs["mtp_trace_prompt_tail"],
         )
 
         # Scheduler arguments
@@ -2039,6 +2044,7 @@ class EngineArgs:
             mtp_trace_prob_mode=self.mtp_trace_prob_mode,
             mtp_trace_prob_top_m=self.mtp_trace_prob_top_m,
             mtp_trace_max_bytes=self.mtp_trace_max_bytes,
+            mtp_trace_prompt_tail=self.mtp_trace_prompt_tail,
         )
 
         # Compilation config overrides

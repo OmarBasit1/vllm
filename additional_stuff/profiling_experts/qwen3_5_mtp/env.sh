@@ -4,19 +4,21 @@
 # NOTE: `conda activate` alone does not fix PATH on this machine, so every
 # launcher must use $VENV_BIN/... explicitly rather than a bare `python`/`vllm`.
 
-export CONDA_ENV=vllm-moe
-export VENV_BIN=/home/obasit/miniconda3/envs/${CONDA_ENV}/bin
-export HF_HOME=/export3/obasit/hf_home
-export MODEL=Qwen/Qwen3.5-35B-A3B
+# Every value below can be overridden from the caller's environment (the
+# defaults are this machine's; run_capture_v2.sh relies on that).
+export CONDA_ENV=${CONDA_ENV:-vllm-moe}
+export VENV_BIN=${VENV_BIN:-/home/obasit/miniconda3/envs/${CONDA_ENV}/bin}
+export HF_HOME=${HF_HOME:-/export3/obasit/hf_home}
+export MODEL=${MODEL:-Qwen/Qwen3.5-35B-A3B}
 
-export STUDY_ROOT=/export3/obasit/ClusterMoE/mtp_pred
-export SERVER_LOG_DIR=${STUDY_ROOT}/logs
+export STUDY_ROOT=${STUDY_ROOT:-/export3/obasit/ClusterMoE/mtp_pred}
+export SERVER_LOG_DIR=${SERVER_LOG_DIR:-${STUDY_ROOT}/logs}
 
-export VLLM_HOST=127.0.0.1
-export VLLM_PORT=9010
+export VLLM_HOST=${VLLM_HOST:-127.0.0.1}
+export VLLM_PORT=${VLLM_PORT:-9010}
 
 # TP=2 across both A40s.
-export TP_SIZE=2
+export TP_SIZE=${TP_SIZE:-2}
 
 # This host exposes eno33/docker0/virbr0 in addition to lo. NCCL's bootstrap
 # picks a routable interface and then hangs at ncclCommInitRank (both workers

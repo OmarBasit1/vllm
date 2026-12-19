@@ -62,15 +62,18 @@ def derive(z, rid: np.ndarray, iter_no: np.ndarray, position: np.ndarray, dids: 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True, type=Path)
-    ap.add_argument("--stage", required=True, choices=["stage9", "stage10"])
+    ap.add_argument("--stage", required=True,
+                    help="compact subdir holding verify_<workload>.npz (stage9, stage10, ...)")
+    ap.add_argument("--compact-root", type=Path, default=COMPACT)
+    ap.add_argument("--workloads", nargs="+", default=list(WORKLOADS))
     a = ap.parse_args()
-    for wl in WORKLOADS:
+    for wl in a.workloads:
         d = a.root / wl
         out = d / "bonus_token_id.npy"
         if out.exists():
             print(f"[{wl}] {out} exists -- leaving it untouched")
             continue
-        z = np.load(COMPACT / a.stage / f"verify_{wl}.npz")
+        z = np.load(a.compact_root / a.stage / f"verify_{wl}.npz")
         rid = np.load(d / "request_id.npy")
         iter_no, position = np.load(d / "iter_no.npy"), np.load(d / "position.npy")
         dids = np.load(d / "draft_token_ids.npy")

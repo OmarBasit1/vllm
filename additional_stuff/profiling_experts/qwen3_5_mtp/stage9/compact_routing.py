@@ -39,7 +39,18 @@ Stage 5 keep Stage 5's meaning; the two bitset fields change SHAPE with K
                                       emitted > delivered by the tokens sampled after
                                       EOS inside a request's final chunk.
   req_finish      uint8 [n_req]       0=eos 1=length(cap) 2=unfinished (partial dir)
-  meta_json       str   0-d           K, mode, workload, eos ids, max_tokens, source dir
+  req_uid         str   [n_req]       workload uid (tracefmt.uid_from_req_id); several
+                                      requests can share one uid if it was re-sent --
+                                      keep the finished one
+  req_prompt_tokens int32 [n_req]     prompt length P (-1: trace predates the field)
+  iter_tail_dropped int32 [n_iter]    prompt rows dropped by the logger's prompt_tail
+                                      in this iteration (0 without prompt_tail)
+  meta_json       str   0-d           K, mode, workload, eos ids, max_tokens, source dir,
+                                      prompt_tail (0 = all prompt rows kept)
+
+prompt_tail: with N > 0 only the last N prompt rows of each request exist, at
+their absolute positions (>= P - N); earlier prefill iterations are absent.
+Everything else (decode rows, bitsets, request accounting) is unchanged.
 
 --top32 sidecar (np.load(..., mmap_mode="r")-able .npy files):
   tok_prob_ids    uint8   [N_tok, 40, 32]  ranks 0..7 == tok_topk (spliced from the
@@ -72,7 +83,7 @@ import numpy as np
 
 from .tracefmt import (
     MODES, NUM_EXPERTS, NUM_LAYERS, ROLE_PREFILL, TOP_M, TOPK, TRACE_ROOT, WORKLOADS,
-    chunk_jobs, decode_chunk, unpack,
+    chunk_jobs, decode_chunk, prompt_len, tail_dropped, trace_k, uid_from_req_id, unpack,
 )
 
 DEFAULT_OUT = Path("/export3/obasit/ClusterMoE/simulator_for_caching/compact/stage9")
@@ -102,6 +113,8 @@ def _process(args):
     pos_bits = np.zeros((n_it, K + 1, WORDS8), np.uint8)
     step_bits = np.zeros((n_it, max(K - 1, 0), WORDS8), np.uint8)
     req_id, sampled = [], []
+    t_drop = np.zeros(n_it, np.int32)
+    p_len = np.zeros(n_it, np.int32)
     for i, it in enumerate(its):
         if len(it["req_ids"]) != 1:
             raise ValueError(f"{chunk_name}: iteration {it['iter_no']} carries {len(it['req_ids'])} requests")
@@ -125,7 +138,7 @@ def _process(args):
             pid = unpack(it["target"].get("prob_ids"))
             pv = unpack(it["target"].get("probs"))
             if pid is None or pv is None or pid.shape != (n, NUM_LAYERS, TOP_M):
-                raise ValueError(f"{chunk_name}: --top32 needs prob_mode=topm_ids (got {ch.get('prob_mode')})")
+                raise ValueError(f"{chunk_name}: --top32 needs prob_mode topm_ids[_full] (got {ch.get('prob_mode')})")
             pid_p.append(pid.astype(np.uint8))
             pv_p.append(pv.astype(np.float16))
         n_tok[i] = n
@@ -133,6 +146,8 @@ def _process(args):
         is_pre[i] = pre
         n_acc[i] = acc
         n_draft[i] = nd
+        t_drop[i] = tail_dropped(it)
+        p_len[i] = prompt_len(it)
         req_id.append(it["req_ids"][0])
         sampled.append([int(x) for x in it["req_sampled_token_ids"][0]])
         steps = it.get("draft") or []
@@ -158,7 +173,8 @@ def _process(args):
         "pv": cat(pv_p, (0, NUM_LAYERS, TOP_M), np.float16) if top32 else None,
         "n_tok": n_tok, "iter_no": iter_no, "is_pre": is_pre, "n_acc": n_acc, "n_draft": n_draft,
         "pos_bits": pos_bits, "step_bits": step_bits, "req_id": req_id, "sampled": sampled,
-        "prob_mode": ch.get("prob_mode"),
+        "prob_mode": ch.get("prob_mode"), "prompt_tail": int(ch.get("prompt_tail") or 0),
+        "t_drop": t_drop, "p_len": p_len,
     }
 
 
@@ -173,8 +189,8 @@ def _delivered(tokens: list[int], eos: set[int], max_tokens: int) -> tuple[int, 
 
 def compact(mode: str, workload: str, out_dir: Path, procs: int, K: int, top32: bool,
             limit: int | None = None, trace_dir: Path | None = None,
-            eos_ids=EOS_IDS, max_tokens: int = MAX_TOKENS) -> Path:
-    trace_dir = trace_dir or (TRACE_ROOT / mode / workload)
+            eos_ids=EOS_IDS, max_tokens: int = MAX_TOKENS, trace_root: Path = TRACE_ROOT) -> Path:
+    trace_dir = trace_dir or (trace_root / mode / workload)
     jobs = [(d, c, K, top32) for d, c in chunk_jobs(trace_dir, limit)]
     if not jobs:
         raise SystemExit(f"no indexed chunks under {trace_dir} (expected index_pid*.jsonl + chunk files)")
@@ -218,10 +234,15 @@ def compact(mode: str, workload: str, out_dir: Path, procs: int, K: int, top32: 
         emitted[q] = len(toks)
         delivered[q], finish[q] = _delivered(toks, eos, max_tokens)
 
+    p_len_it = np.concatenate([r["p_len"] for r in res])
+    req_prompt = p_len_it[req_iter_ptr[:-1]].astype(np.int32)
     prob_modes = sorted({r["prob_mode"] for r in res if r["prob_mode"]})
+    tails = sorted({r["prompt_tail"] for r in res})
+    if len(tails) > 1:
+        raise ValueError(f"{trace_dir}: chunks written with different prompt_tail values {tails}")
     meta = {"K": K, "mode": mode, "workload": workload, "eos_token_ids": list(eos_ids),
             "max_tokens": max_tokens, "source": str(trace_dir), "prob_modes": prob_modes,
-            "n_chunks": len(jobs), "partial": bool(limit)}
+            "prompt_tail": tails[0], "n_chunks": len(jobs), "partial": bool(limit)}
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{mode}_{workload}.npz"
     np.savez(
@@ -236,6 +257,8 @@ def compact(mode: str, workload: str, out_dir: Path, procs: int, K: int, top32: 
         iter_mtp_step_bits=np.concatenate([r["step_bits"] for r in res]),
         req_ids=np.array(req_ids), req_iter_ptr=req_iter_ptr,
         req_emitted_tokens=emitted, req_delivered_tokens=delivered, req_finish=finish,
+        req_uid=np.array([uid_from_req_id(r) for r in req_ids]), req_prompt_tokens=req_prompt,
+        iter_tail_dropped=np.concatenate([r["t_drop"] for r in res]),
         meta_json=np.array(json.dumps(meta)),
     )
     if top32:
@@ -255,16 +278,25 @@ def compact(mode: str, workload: str, out_dir: Path, procs: int, K: int, top32: 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=MODES, required=True)
-    ap.add_argument("--workload", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    ap.add_argument("--workload", nargs="+", default=list(WORKLOADS),
+                    help="directory names under <trace-root>/<mode>/ (default: the Stage 9 three)")
+    ap.add_argument("--trace-root", type=Path, default=TRACE_ROOT)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--procs", type=int, default=12)
-    ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--k", type=int, default=None,
+                    help="drafts per step (default: the trace header's num_speculative_tokens, else 8)")
     ap.add_argument("--top32", action="store_true", help="also write the top-32 prob/id sidecar")
     ap.add_argument("--limit-chunks", type=int, default=None)
     ap.add_argument("--trace-dir", type=Path, default=None, help="override input dir (single workload)")
     a = ap.parse_args()
+    if (a.trace_root != TRACE_ROOT or a.trace_dir is not None) and a.out_dir == DEFAULT_OUT:
+        ap.error("--trace-root/--trace-dir need an explicit --out-dir (protects compact/stage9)")
+    if a.trace_dir is not None and len(a.workload) != 1:
+        ap.error("--trace-dir needs exactly one --workload (it names the output file)")
     for w in a.workload:
-        compact(a.mode, w, a.out_dir, a.procs, a.k, a.top32, a.limit_chunks, a.trace_dir)
+        k = a.k if a.k is not None else trace_k(a.trace_dir or (a.trace_root / a.mode / w))
+        compact(a.mode, w, a.out_dir, a.procs, k, a.top32, a.limit_chunks, a.trace_dir,
+                trace_root=a.trace_root)
 
 
 if __name__ == "__main__":

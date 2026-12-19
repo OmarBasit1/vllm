@@ -123,14 +123,17 @@ class ObservabilityConfig:
     mtp_trace_gate_input_every_n: int = 4
     """Layer stride used when `mtp_trace_gate_input_mode=every_n`."""
 
-    mtp_trace_prob_mode: Literal["none", "topm", "topm_ids", "full"] = "topm"
+    mtp_trace_prob_mode: Literal[
+        "none", "topm", "topm_ids", "full", "topm_ids_full"
+    ] = "topm"
     """How much of the per-layer expert probability map to keep in the MTP
     expert trace. `topm` keeps only the `mtp_trace_prob_top_m` largest
     probabilities per token/layer (values only); `topm_ids` additionally
     keeps the expert id each of those probabilities belongs to (as `uint8`,
     since there are <=256 experts), so ranks beyond the top-8 (which
     `topk_ids` already identifies) are placeable; `full` keeps the entire
-    probability vector."""
+    probability vector; `topm_ids_full` writes the `topm_ids` fields plus each
+    target layer's raw router logits over all experts (`router_logits`)."""
 
     mtp_trace_prob_top_m: int = 32
     """Number of top probabilities kept per token/layer when
@@ -139,6 +142,13 @@ class ObservabilityConfig:
     mtp_trace_max_bytes: int = 0
     """Hard cap on bytes written by the MTP expert trace writer; tracing
     self-disables once reached. 0 disables the cap."""
+
+    mtp_trace_prompt_tail: int = 0
+    """Keep only the last N prompt (prefill) token rows of each request in the
+    MTP expert trace (target routing and drafter step-0 rows). Decode/verify
+    rows are never dropped; prefill iterations left with no rows are not
+    written. 0 keeps every prompt row. Falls back to the
+    `VLLM_MTP_TRACE_PROMPT_TAIL` environment variable when 0."""
 
     @cached_property
     def collect_model_forward_time(self) -> bool:

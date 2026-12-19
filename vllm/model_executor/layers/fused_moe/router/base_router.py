@@ -319,11 +319,21 @@ class BaseRouter(FusedMoERouter):
 
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:
-            self.capture_fn(
-                logical_topk_ids,
-                topk_weights,
-                hidden_states,
-                self._compute_expert_probability_map(router_logits),
-            )
+            if getattr(self.capture_fn, "wants_router_logits", False):
+                # MTP trace prob_mode=topm_ids_full: also the raw logits.
+                self.capture_fn(
+                    logical_topk_ids,
+                    topk_weights,
+                    hidden_states,
+                    self._compute_expert_probability_map(router_logits),
+                    router_logits=router_logits,
+                )
+            else:
+                self.capture_fn(
+                    logical_topk_ids,
+                    topk_weights,
+                    hidden_states,
+                    self._compute_expert_probability_map(router_logits),
+                )
 
         return topk_weights, topk_ids

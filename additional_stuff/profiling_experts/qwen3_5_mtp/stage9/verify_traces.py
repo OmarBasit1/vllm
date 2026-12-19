@@ -47,9 +47,19 @@ Across iterations (in iter_no order)
 Mode draft_only additionally requires num_accepted == 0 and num_draft == K on
 every spec iteration.
 
+prompt_tail traces (chunk header `prompt_tail` > 0; see tracefmt): `roles`
+compares rows with num_scheduled - req_num_tail_dropped; `iterno` allows a
+jump of 1 + prompt_tail_skipped_iters_before; `tail` checks that no kept
+prefill row lies before P - N and that a request's first kept row is at
+max(0, P - N) (a later start is reported as `first_row_after_tail_start`,
+e.g. prefix-cache hits, not failed). Requests are counted by uid
+(tracefmt.uid_from_req_id); a uid traced under several request ids (a
+request re-sent after a restart or timeout) is reported in `duplicate_uids`.
+
 Usage:
   python -m stage9.verify_traces --mode verify --workload codegen [--procs 12]
       [--k 8] [--limit-chunks N] [--summary PATH] [--out JSON]
+  python -m stage9.verify_traces --mode verify --trace-dir DIR ...
 Exit status is 1 if any hard check fails.
 """
 from __future__ import annotations
@@ -65,15 +75,51 @@ from pathlib import Path
 import numpy as np
 
 from .tracefmt import (
-    MODES, NUM_EXPERTS, NUM_LAYERS, ROLE_DRAFT_BASE, ROLE_PREFILL, TOP_M, TOPK, TRACE_ROOT,
-    WORKLOADS, chunk_jobs, decode_chunk, unpack,
+    MODES, NUM_EXPERTS, NUM_LAYERS, ROLE_DRAFT_BASE, ROLE_PREFILL, TOP_M, TOPK, TOPM_IDS_MODES,
+    TRACE_ROOT, chunk_jobs, decode_chunk, prompt_len, router_logits_f32, tail_dropped, trace_k,
+    uid_from_req_id, unpack,
 )
 
 MAX_SAMPLES = 5
+# router_logits check: rows sampled per iteration, and the allowed gap between
+# a stored top-32 prob and softmax(router_logits) (stored probs come from the
+# router's bf16 softmax, then fp16: ~2**-8 relative).
+LOGIT_ROWS = 4
+LOGIT_PROB_RTOL, LOGIT_PROB_ATOL = 1e-2, 1e-4
+
+
+def check_router_logits(logits: np.ndarray, topk: np.ndarray, pid, pv, rows: np.ndarray, fail, stats,
+                        ino, rtol: float = LOGIT_PROB_RTOL, atol: float = LOGIT_PROB_ATOL) -> None:
+    """On the sampled rows: logits finite; topk_ids are a top-k of the logits
+    (every chosen logit >= every unchosen one, so exact ties pass); stored
+    top-32 probs == softmax(logits) at prob_ids within rtol/atol."""
+    lg = logits[rows].astype(np.float64)                     # [r, L, E]
+    if not np.isfinite(lg).all():
+        fail("router_logits_non_finite", ino)
+        return
+    tk = topk[rows].astype(np.int64)
+    chosen = np.take_along_axis(lg, tk, -1)
+    mask = np.zeros(lg.shape, bool)
+    np.put_along_axis(mask, tk, True, -1)
+    rest = np.where(mask, -np.inf, lg).max(-1)
+    stats["logit_cells_checked"] += int(rest.size)
+    bad = int((chosen.min(-1) < rest).sum())
+    if bad:
+        fail("topk_ids_ne_topk_of_router_logits", (ino, bad))
+    if pid is not None and pv is not None:
+        p = np.exp(lg - lg.max(-1, keepdims=True))
+        p /= p.sum(-1, keepdims=True)
+        ref = np.take_along_axis(p, pid[rows].astype(np.int64), -1)
+        got = pv[rows].astype(np.float64)
+        err = np.abs(got - ref) - (atol + rtol * ref)
+        stats["logit_prob_maxabs_x1e6"] = max(stats["logit_prob_maxabs_x1e6"], int(np.abs(got - ref).max() * 1e6))
+        if (err > 0).any():
+            fail("top32_probs_ne_softmax_router_logits", (ino, float(np.abs(got - ref).max())))
 
 
 def _process(args):
-    trace_dir, chunk_name, K = args
+    trace_dir, chunk_name, K = args[:3]
+    logit_rows = args[3] if len(args) > 3 else LOGIT_ROWS
     ch = decode_chunk(trace_dir, chunk_name)
     fails: Counter = Counter()
     samples: dict[str, list] = {}
@@ -86,7 +132,8 @@ def _process(args):
         if len(lst) < MAX_SAMPLES:
             lst.append(info)
 
-    has_prob_ids = ch.get("prob_mode") == "topm_ids"
+    has_prob_ids = ch.get("prob_mode") in TOPM_IDS_MODES
+    ptail = int(ch.get("prompt_tail") or 0)
     recs = []
     for it in ch["iterations"]:
         ino = int(it["iter_no"])
@@ -104,6 +151,8 @@ def _process(args):
         nd = int(unpack(it["req_num_draft"])[0])
         acc = int(unpack(it["req_num_accepted"])[0])
         nsched = int(unpack(it["req_num_scheduled"])[0])
+        ndrop = tail_dropped(it)
+        plen = prompt_len(it)
         drafts = [int(x) for x in it["req_draft_token_ids"][0]]
         sampled = [int(x) for x in it["req_sampled_token_ids"][0]]
         is_prefill = bool((roles == ROLE_PREFILL).all())
@@ -133,6 +182,7 @@ def _process(args):
             pv = unpack(tgt.get("probs"))
             if pid is None or pv is None or pid.shape != (n, NUM_LAYERS, TOP_M):
                 fail("prob_ids_shape", (ino, None if pid is None else pid.shape))
+                pid = pv = None
             else:
                 sp = np.sort(pid.astype(np.int16), axis=-1)
                 if (np.diff(sp, axis=-1) == 0).any():
@@ -158,9 +208,25 @@ def _process(args):
                 stats["top8_mass_x1e6_sum"] += int(v8.sum(-1).mean() * 1e6)
                 stats["mass_iters"] += 1
 
+        # ---- full router logits (prob_mode=topm_ids_full)
+        if ch.get("prob_mode") == "topm_ids_full":
+            lg = router_logits_f32(ch, tgt)
+            if lg is None or lg.shape != (n, NUM_LAYERS, NUM_EXPERTS):
+                fail("router_logits_shape", (ino, None if lg is None else lg.shape))
+            elif logit_rows and n:
+                rows = np.unique(np.linspace(0, n - 1, min(n, logit_rows)).astype(np.int64))
+                check_router_logits(lg, topk, pid if has_prob_ids else None,
+                                    pv if has_prob_ids else None, rows, fail, stats, ino)
+                stats["logit_iters_checked"] += 1
+
         # ---- roles / accept / token ids
-        if nsched != n:
-            fail("num_scheduled_ne_rows", (ino, nsched, n))
+        if nsched - ndrop != n:
+            fail("num_scheduled_ne_rows", (ino, nsched, ndrop, n))
+        if ndrop and not ptail:
+            fail("rows_dropped_without_prompt_tail", (ino, ndrop))
+        stats["tail_dropped_rows"] += ndrop
+        if ptail and plen >= 0 and is_prefill and pos.min() < plen - ptail:
+            fail("tail_kept_row_before_tail_start", (ino, int(pos.min()), plen - ptail))
         if (np.diff(pos) != 1).any():
             fail("positions_not_contiguous", ino)
         if is_prefill:
@@ -242,14 +308,17 @@ def _process(args):
             "ino": ino, "rid": rid, "prefill": is_prefill, "pos0": int(pos[0]), "posmax": int(pos[-1]),
             "acc": acc, "nd": nd, "tok0": int(toks[0]), "last_sampled": sampled[-1] if sampled else None,
             "drafts": drafts, "proposals": proposals, "carried": carried_row, "emitted": len(sampled),
+            "skipped_before": int(it.get("prompt_tail_skipped_iters_before") or 0),
+            "first_expected": max(0, plen - ptail) if (ptail and plen >= 0) else (0 if plen >= 0 else None),
         })
     return {"chunk": chunk_name, "iter_start": ch["iter_start"], "iter_end": ch["iter_end"],
             "prob_mode": ch.get("prob_mode"), "gate_input_mode": ch.get("gate_input_mode"),
             "fails": fails, "samples": samples, "stats": stats, "maxabs": maxabs, "recs": recs}
 
 
-def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None) -> dict:
-    jobs = [(d, c, K) for d, c in chunk_jobs(trace_dir, limit)]
+def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None,
+               logit_rows: int = LOGIT_ROWS) -> dict:
+    jobs = [(d, c, K, logit_rows) for d, c in chunk_jobs(trace_dir, limit)]
     t0 = time.time()
     fails, stats, samples = Counter(), Counter(), {}
     maxabs = 0.0
@@ -283,6 +352,7 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
     conv = Counter()
     emitted_total = 0
     req_order = []
+    uid_rids: dict[str, list[str]] = {}
     for i, r in enumerate(recs):
         emitted_total += r["emitted"]
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:
@@ -291,8 +361,15 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
             if i > 0:
                 seen_done.add(recs[i - 1]["rid"])
             req_order.append(r["rid"])
-        if i > 0 and r["ino"] != recs[i - 1]["ino"] + 1:
-            fail("iter_no_gap", (recs[i - 1]["ino"], r["ino"]))
+            uid_rids.setdefault(uid_from_req_id(r["rid"]), []).append(r["rid"])
+            if r["first_expected"] is not None:
+                stats["first_row_checked"] += 1
+                if r["pos0"] < r["first_expected"]:
+                    fail("first_row_before_tail_start", (r["rid"], r["pos0"], r["first_expected"]))
+                elif r["pos0"] > r["first_expected"]:
+                    stats["first_row_after_tail_start"] += 1
+        if i > 0 and r["ino"] != recs[i - 1]["ino"] + 1 + r["skipped_before"]:
+            fail("iter_no_gap", (recs[i - 1]["ino"], r["ino"], r["skipped_before"]))
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:
             continue
         p = recs[i - 1]
@@ -337,7 +414,12 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
     return {
         "trace_dir": str(trace_dir), "mode": mode, "K": K,
         "chunks": len(jobs), "iterations": stats["iterations"], "spec_iterations": spec,
-        "prefill_iterations": stats["prefill_iterations"], "requests": len(req_order),
+        "prefill_iterations": stats["prefill_iterations"], "requests": len(uid_rids),
+        "request_ids": len(req_order),
+        "duplicate_uids": {u: v for u, v in uid_rids.items() if len(v) > 1},
+        "prompt_tail_dropped_rows": stats["tail_dropped_rows"],
+        "first_row_checked": stats["first_row_checked"],
+        "first_row_after_tail_start": stats["first_row_after_tail_start"],
         "emitted_tokens_total": emitted_total,
         "chunk_modes_seen": {f"prob={a},gate={b}": c for (a, b), c in modes_seen.items()},
         "accept_hist": acc_hist, "mean_accepted_per_spec_iter": round(mean_acc, 4),
@@ -369,6 +451,9 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
         "mean_top8_prob_mass": round(stats["top8_mass_x1e6_sum"] / 1e6 / max(stats["mass_iters"], 1), 4),
         "mean_rank9to32_prob_mass": round(stats["tail_mass_x1e6_sum"] / 1e6 / max(stats["mass_iters"], 1), 4),
         "max_abs_hidden": round(maxabs, 2),
+        "router_logit_iters_checked": stats["logit_iters_checked"],
+        "router_logit_cells_checked": stats["logit_cells_checked"],
+        "router_logit_top32_prob_maxabs": stats["logit_prob_maxabs_x1e6"] / 1e6,
         "fail_counts": dict(fails), "fail_samples": samples,
         "wall_time_s": round(time.time() - t0, 1),
     }
@@ -377,17 +462,24 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=MODES, required=True)
-    ap.add_argument("--workload", choices=WORKLOADS, default=None)
+    ap.add_argument("--workload", default=None, help="directory name under <trace-root>/<mode>/")
+    ap.add_argument("--trace-root", type=Path, default=TRACE_ROOT)
     ap.add_argument("--trace-dir", type=Path, default=None, help="overrides --mode/--workload path")
-    ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--k", type=int, default=None,
+                    help="drafts per step (default: the trace header's num_speculative_tokens, else 8)")
+    ap.add_argument("--logit-rows", type=int, default=LOGIT_ROWS,
+                    help="rows per iteration checked against router_logits (0 = skip)")
     ap.add_argument("--procs", type=int, default=12)
     ap.add_argument("--limit-chunks", type=int, default=None)
     ap.add_argument("--summary", type=Path, default=None,
                     help="collector summary JSON; cross-checks request count and completion tokens")
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    trace_dir = a.trace_dir or (TRACE_ROOT / a.mode / a.workload)
-    res = verify_dir(trace_dir, a.mode, a.k, a.procs, a.limit_chunks)
+    if a.trace_dir is None and a.workload is None:
+        ap.error("give --trace-dir or --workload")
+    trace_dir = a.trace_dir or (a.trace_root / a.mode / a.workload)
+    k = a.k if a.k is not None else trace_k(trace_dir)
+    res = verify_dir(trace_dir, a.mode, k, a.procs, a.limit_chunks, a.logit_rows)
     if a.summary and a.summary.exists():
         sm = json.loads(a.summary.read_text())
         res["collector_summary"] = {"n_ok": sm.get("n_ok"), "n_fail": sm.get("n_fail"),

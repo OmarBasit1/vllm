@@ -3649,6 +3649,12 @@ class GPUModelRunner(
             self.mtp_trace_capturer.end_iteration(meta={})
             return
 
+        num_prompt_tokens = {
+            req_id: int(state.num_prompt_tokens)
+            for req_id in req_ids
+            if (state := self.requests.get(req_id)) is not None
+            and state.num_prompt_tokens is not None
+        }
         meta = build_iteration_meta(
             req_ids=req_ids,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -3658,6 +3664,7 @@ class GPUModelRunner(
             token_ids=np.concatenate(token_ids_parts),
             token_positions=np.concatenate(positions_parts),
             token_req_index=np.concatenate(req_index_parts),
+            num_prompt_tokens=num_prompt_tokens,
         )
         self.mtp_trace_capturer.end_iteration(meta)
 
@@ -3994,6 +4001,15 @@ class GPUModelRunner(
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+
+        if (
+            self.mtp_trace_initialized
+            and self.mtp_trace_capturer is not None
+            and scheduler_output.finished_req_ids
+        ):
+            # Flush at request boundaries (before the empty-tick early
+            # return), so a killed server loses at most the in-flight request.
+            self.mtp_trace_capturer.flush()
 
         self._moe_iteration_timing_start_event: torch.cuda.Event | None = None
 
@@ -7228,6 +7244,8 @@ class GPUModelRunner(
         )
 
     def init_mtp_trace_capturer(self) -> None:
+        import os
+
         from vllm.model_executor.layers.fused_moe.layer import FusedMoE
         from vllm.model_executor.layers.fused_moe.router.base_router import (
             BaseRouter,
@@ -7258,6 +7276,10 @@ class GPUModelRunner(
             prob_mode=obs.mtp_trace_prob_mode,
             prob_top_m=obs.mtp_trace_prob_top_m,
             max_bytes=obs.mtp_trace_max_bytes,
+            prompt_tail=(
+                obs.mtp_trace_prompt_tail
+                or int(os.environ.get("VLLM_MTP_TRACE_PROMPT_TAIL", "0") or 0)
+            ),
         )
         capturer = MTPTraceCapturer(
             cfg=cfg,
@@ -7290,6 +7312,14 @@ class GPUModelRunner(
             )
         target_moes.sort(key=lambda item: item[0])
         capturer.configure_target_layers([name for _, name in target_moes])
+        spec = self.speculative_config
+        capturer.chunk_extra = {
+            "model": self.model_config.model,
+            "spec_method": spec.method if spec is not None else None,
+            "num_speculative_tokens": (
+                spec.num_speculative_tokens if spec is not None else 0
+            ),
+        }
 
         if drafter_model is not None:
             capturer.bind_drafter(drafter_model)
@@ -7340,6 +7370,8 @@ class GPUModelRunner(
                     _capturer=capturer,
                     _profiler=profiler,
                     _mtp_capturer=mtp_capturer,
+                    *,
+                    router_logits: torch.Tensor | None = None,
                 ):
                     if _capturer is not None:
                         _capturer.capture(
@@ -7356,6 +7388,7 @@ class GPUModelRunner(
                             topk_weights,
                             hidden_states,
                             expert_probabilities,
+                            router_logits=router_logits,
                         )
                     if _profiler is not None:
                         use_ep = bool(getattr(_module, "use_ep", False))
@@ -7385,6 +7418,9 @@ class GPUModelRunner(
                             local_expert_map=local_expert_map,
                         )
 
+                _capture_fn.wants_router_logits = (  # type: ignore[attr-defined]
+                    mtp_capturer is not None and mtp_capturer.wants_router_logits
+                )
                 module.router.set_capture_fn(_capture_fn)
 
     def may_add_encoder_only_layers_to_kv_cache_config(self) -> None:
