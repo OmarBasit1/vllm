@@ -68,7 +68,7 @@ PHASE6_FAST_LOCK = HERE / "phase6_fast.json"
 if PHASE6_FAST_LOCK.exists():
     PHASE6_FAST_ENV = json.loads(PHASE6_FAST_LOCK.read_text())["env"]
 INHERITED_FEATURE_PREFIXES = ("VLLM_MTP_", "VLLM_EXPERT_CACHE_", "VLLM_HB_", "VLLM_RGP_",
-                              "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_")
+                              "VLLM_NVTX_SCOPES_FOR_PROFILING", "VLLM_EC_", "VLLM_MOE_INFINITY_")
 EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 GEMMA4_FORECASTER = HERE / "assets/forecasters" / (
     "gemma4-26b-a4b_H8_per-token-routing_9-tokens__in-drafterhidden-8steps-plus-top32ctx-plus-prior"
@@ -90,9 +90,27 @@ PROFILES: dict[str, dict] = {
                # arm knobs that do not apply: the forecast-only sub-head slices the first N
                # lm_head rows (BPE merge order); Gemma's drafter already scores only the
                # tokens of its top centroids, and its vocabulary is not in that order
-               "arm_env_drop": ["VLLM_MTP_FC_SUBHEAD"]},
+               "arm_env_drop": ["VLLM_MTP_FC_SUBHEAD"],
+               # paper baselines' tables (fair-baselines PLAN 4.5): replace the Qwen defaults
+               "arm_env_tables": {
+                   "VLLM_MOE_INFINITY_EAMC": os.environ.get(
+                       "HOPT_MI_EAMC_G4", "/export3/obasit/ClusterMoE/moe_infinity/phase10_nebius/"
+                       "mi_l_g4/train/eamc/eamc_counts.npy"),
+                   "VLLM_FINEMOE_STORE": os.environ.get(
+                       "HOPT_FM_STORE_G4",
+                       "/export3/obasit/fair_baselines/tables/gemma4/store_d6_c1000.npz")}},
 }
 PROFILE = PROFILES["qwen35"]
+# MoE-Infinity baseline (agents/paper_mlsys/moe-infinty, Phase 1 output)
+MI_EAMC = os.environ.get(
+    "HOPT_MI_EAMC", "/export3/obasit/ClusterMoE/moe_infinity/eamc_train_c1000/eamc_counts.npy")
+# FineMoE baseline (agents/paper_mlsys/finemoe, build_store.py output)
+FM_STORE = os.environ.get(
+    "HOPT_FM_STORE", "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz")
+
+# MoE-Infinity Phase 6 (moe-infinty PLAN L3): V4p's verify forecaster + a pEAM head
+PREDICTOR_PEAM = os.environ.get(
+    "HOPT_PREDICTOR_PEAM", str(HERE / "assets/forecasters/H8-verify-peamhead"))
 
 # arm -> decode policy, drafting, forecast, extra env (PLAN D9)
 # 7G (user 2026-09-30): V4 + forecast-driven prefetch (budgeted to the copy engine's
@@ -182,6 +200,43 @@ ARMS: dict[str, dict] = {
                   "VLLM_MTP_FC_SUBHEAD": "32768", "VLLM_MTP_BG_MAIN": "1",
                   "VLLM_EC_FC_BATCH_COPY": "1"}),
     )},
+    # MoE-Infinity (arXiv:2401.14361, agents/paper_mlsys/moe-infinty PLAN):
+    # autoregressive; Algorithm 1 decode eviction over the EAMC match, next-layer
+    # top-8 prefetch without budget. MI-nopf (extra): the eviction alone.
+    "MI": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC}},
+    "MI-nopf": {"policy": "moe_infinity", "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC,
+                                                  "VLLM_MOE_INFINITY_PREFETCH": "0"}},
+    # MoE-Infinity Phase 5 (user 2026-10-09, moe-infinty PLAN; not the paper
+    # baseline): Algorithm 1 over V4p's forecaster probabilities, MTP draft 2 /
+    # verify 2 (`k_draft` overrides --k-draft), 7G prefetch with Algorithm 1 victims
+    "MI-fc": {"policy": "moe_infinity_fc", "mtp": True, "verify": True, "forecast": True,
+              "verify_k": 2, "k_draft": 2,
+              "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                      "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                      "VLLM_EC_FC_PREFETCH": "1"}},
+    # MoE-Infinity Phase 6 (user 2026-10-09, moe-infinty PLAN): the paper's
+    # algorithm with a learned PredictEAM (pEAM head on the frozen forecaster),
+    # MTP draft 2 / verify 2, the paper's prefetch under the 7G budget
+    "MI-L": {"policy": "moe_infinity_peam", "mtp": True, "verify": True, "forecast": True,
+             "verify_k": 2, "k_draft": 2, "predictor": PREDICTOR_PEAM,
+             "env": {"VLLM_MTP_DRAFTER_GRAPHS": "1", "VLLM_MTP_CAPTURE_STAGED": "1",
+                     "VLLM_MTP_DRAFTER_SIDE_STREAM": "1", "VLLM_MTP_VERIFY_BG_K": "2",
+                     "VLLM_EC_FC_PREFETCH": "1"}},
+    # agents/paper_mlsys/finemoe: FineMoE (arXiv:2502.05370) baseline, AR decoding,
+    # pre-filled Expert Map Store (build_store.py), searches on the GPU (D12),
+    # prefetch into the copy engine's idle time (D13); run with --prefill-policy lru
+    "FineMoE": {"policy": "finemoe",
+                "env": {"VLLM_FINEMOE_STORE":
+                        "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz"}},
+    # agents/paper_sigmetrics/agents_fair_finemoe_moe-infinty: the two baselines as
+    # their papers describe them, on H-OPT's tree. One token per step, the paper's
+    # own predictor / eviction / prefetch, their own policy on prompt steps
+    # (`prefill_policy` overrides --prefill-policy), native cache bookkeeping.
+    "mi-orig": {"policy": "moe_infinity", "prefill_policy": "same",
+                "env": {"VLLM_MOE_INFINITY_EAMC": MI_EAMC, "VLLM_MOE_INFINITY_PREFILL": "1",
+                        "VLLM_EC_NATIVE": "1"}},
+    "fm-orig": {"policy": "finemoe", "prefill_policy": "same",
+                "env": {"VLLM_FINEMOE_STORE": FM_STORE, "VLLM_EC_NATIVE": "1"}},
     "A4r": {"policy": "policies_horizon:HorizonBelady", "oracle": True,
             "env": {"VLLM_HB_MODE": "exact", "VLLM_HB_TIEBREAK": "lru"}},
     "A5": {"policy": "opt", "oracle": True},
@@ -190,6 +245,13 @@ ARMS: dict[str, dict] = {
 
 def server_config(a) -> tuple[list[str], dict[str, str]]:
     arm = ARMS[a.arm]
+    if arm.get("prefill_policy", a.prefill_policy) != a.prefill_policy:
+        print(f"note: arm {a.arm} uses --prefill-policy {arm['prefill_policy']} "
+              f"({a.prefill_policy} ignored)")
+        a.prefill_policy = arm["prefill_policy"]
+    if "k_draft" in arm and a.k_draft != arm["k_draft"]:
+        print(f"note: arm {a.arm} drafts {arm['k_draft']} per step (--k-draft {a.k_draft} ignored)")
+        a.k_draft = arm["k_draft"]
     if a.verify_k:
         # 7E: a V4-style arm at another K (verify --verify-k, draft --k-draft)
         if "verify_k" not in arm:
@@ -208,6 +270,9 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
     env.update(arm.get("env", {}))
     for k in PROFILE.get("arm_env_drop", ()):
         env.pop(k, None)
+    for k, v in PROFILE.get("arm_env_tables", {}).items():
+        if k in env and env[k] in (MI_EAMC, FM_STORE):
+            env[k] = v
     if a.phase6 == "fast":
         env.update(PHASE6_FAST_ENV)
         a.target_graphs = True
@@ -236,7 +301,7 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         if arm.get("verify"):
             a.h_use = a.k_draft + 1
             if a.predictor == PREDICTOR:
-                a.predictor = PROFILE["predictor_verify"]
+                a.predictor = arm.get("predictor", PROFILE["predictor_verify"])
         env["VLLM_MTP_FORECAST_MODEL"] = a.predictor
         env["VLLM_MTP_FORECAST_H_USE"] = str(a.h_use)
         env["VLLM_MTP_FORECAST_TOP_M"] = str(a.top_m)
@@ -282,8 +347,9 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
         "--expert-cache-predict-k", "0", "--expert-cache-prefetch-horizon", "0",
         "--expert-cache-predictor", "first_k",
         "--expert-cache-eviction-policy", arm["policy"],
-        "--expert-cache-eviction-policy-prefill", a.prefill_policy,
     ]
+    if a.prefill_policy != "same":
+        cmd += ["--expert-cache-eviction-policy-prefill", a.prefill_policy]
     if arm.get("mtp"):
         cmd += ["--speculative-config",
                 json.dumps({**PROFILE["spec"], "num_speculative_tokens": a.k_draft})]
@@ -555,7 +621,8 @@ def main() -> None:
                     help="V4 arms: verified drafts per step (default: the arm's, 2)")
     ap.add_argument("--save-text", action="store_true", help="keep each request's output text in cell.json")
     ap.add_argument("--predictor", default=PREDICTOR)
-    ap.add_argument("--prefill-policy", default="mru")
+    ap.add_argument("--prefill-policy", default="mru",
+                    help="policy for prompt-including steps; same = the decode policy object")
     ap.add_argument("--waves", type=int, default=1)
     ap.add_argument("--oracle-table", default="")
     ap.add_argument("--truth-table", default="")

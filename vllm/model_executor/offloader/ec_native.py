@@ -50,7 +50,7 @@ def load() -> ModuleType:
     inc, lib, link = _cuda_runtime()
     torch_inc = Path(torch.__file__).parent / "include"
     py_inc = sysconfig.get_paths()["include"]
-    flags = ["-O3", "-std=c++17", "-shared", "-fPIC", "-fvisibility=hidden",
+    flags = ["-O3", "-std=c++17", "-shared", "-fPIC", "-fvisibility=hidden", "-ffp-contract=off",
              f"-I{torch_inc}", f"-I{py_inc}", f"-I{inc}"]
     tag = hashlib.sha256(
         _SRC.read_bytes() + " ".join(flags + [link]).encode()

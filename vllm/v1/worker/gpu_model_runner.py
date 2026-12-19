@@ -1061,7 +1061,10 @@ class GPUModelRunner(
         self._fc_rt = None
         self._fc_iter = 0
         self._fc_active = False
+        self._mi_active = False  # MoE-Infinity baseline: offloader wants batch layouts
         self._fc_drafted = False
+        self._fm_capture = None  # agents/paper_mlsys/finemoe (D8, M2)
+        self._fm_rt = None  # agents/paper_mlsys/finemoe: live FineMoE
         # finished / preempted / resumed ids since the last forward step; the
         # scheduler reports finishes in a token-less step that returns early.
         self._fc_lifecycle: tuple[set[str], set[str], set[str]] = (set(), set(), set())
@@ -4533,7 +4536,7 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
-            if self._fc_rt is not None:
+            if self._fc_rt is not None or self._mi_active:
                 self._fc_note_lifecycle(scheduler_output)
             if self._mtp_side_draft and (
                 scheduler_output.finished_req_ids
@@ -5332,9 +5335,30 @@ class GPUModelRunner(
         from vllm.model_executor.offloader import mtp_forecast as mf
 
         self._fc_active = True
+        fm_dir = os.environ.get("VLLM_FINEMOE_CAPTURE_DIR", "")
+        if fm_dir:
+            from vllm.model_executor.offloader.finemoe_runtime import FineMoECapture
+
+            self._fm_capture = FineMoECapture(fm_dir)
+            get_offloader().attach_finemoe_capture(self._fm_capture)
+        fm_store = os.environ.get("VLLM_FINEMOE_STORE", "")
+        if fm_store:
+            from vllm.model_executor.offloader.finemoe_runtime import FineMoERuntime
+
+            hf = self.model_config.hf_text_config
+            self._fm_rt = FineMoERuntime(
+                fm_store,
+                self.device,
+                self.max_num_reqs,
+                self.model.embed_input_ids,
+                top_k=int(hf.num_experts_per_tok),
+                logits_dtype=self.model_config.dtype,
+            )
+            get_offloader().attach_finemoe(self._fm_rt)
         model_dir = os.environ.get("VLLM_MTP_FORECAST_MODEL", "")
         truth = os.environ.get("VLLM_MTP_TRUTH_TABLE", "")
         offloader = get_offloader()
+        self._mi_active = bool(getattr(offloader, "moe_infinity_active", False))
         if truth:
             self._fc_setup_truth(truth)
             return
@@ -5478,14 +5502,35 @@ class GPUModelRunner(
         offloader = get_offloader()
         if not self._fc_active:
             self._fc_setup()
+        if self._fm_capture is not None or self._fm_rt is not None:
+            from vllm.model_executor.offloader.finemoe_runtime import capture_rows
+
+            req_ids = list(self.input_batch.req_ids)
+            sched = num_scheduled.tolist()
+            fm_rows = capture_rows(req_ids, sched, self.requests)
+            if self._fm_capture is not None:
+                self._fm_capture.begin_step(fm_rows)
+            if self._fm_rt is not None:
+                states = [self.requests[r] for r in req_ids]
+                has_prompt = any(
+                    n > 1 or st.num_computed_tokens < st.num_prompt_tokens
+                    for st, n in zip(states, sched)
+                )
+                new_prompt = any(
+                    st.num_computed_tokens == 0 and n > 0
+                    for st, n in zip(states, sched)
+                )
+                self._fm_rt.begin_step(fm_rows, has_prompt, new_prompt)
+                offloader.finemoe_begin_prefetch()
         rt = self._fc_rt
         note = bool(getattr(offloader, "_basic_stats_path", ""))
-        if rt is None and not note and not self._spec_verify:
+        if rt is None and not note and not self._spec_verify and not self._mi_active:
             return
         from vllm.model_executor.offloader import mtp_forecast as mf
 
         R = rt.card.ring_len if rt is not None else 0
         reqs: list[mf.ReqStep] = []
+        mi_layout: list[tuple[str, int, bool]] = []
         n_dec = n_pre = 0
         for req_id, n in zip(self.input_batch.req_ids, num_scheduled.tolist()):
             st = self.requests[req_id]
@@ -5493,6 +5538,8 @@ class GPUModelRunner(
             is_decode = (n == 1 or self._spec_verify) and done >= st.num_prompt_tokens
             n_dec += is_decode
             n_pre += not is_decode
+            if self._mi_active:
+                mi_layout.append((req_id, n, is_decode))
             if rt is None:
                 continue
             prompt = st.prompt_token_ids or []
@@ -5518,6 +5565,11 @@ class GPUModelRunner(
             set_prefill = getattr(offloader, "set_step_has_prefill", None)
             if set_prefill is not None:
                 set_prefill(n_pre > 0)
+        if self._mi_active:
+            fin = self._fc_lifecycle[0]
+            if rt is None:
+                self._fc_lifecycle = (set(), set(), set())
+            offloader.mi_begin_step(mi_layout, sorted(fin))
         if rt is None:
             return
         self._fc_iter += 1
@@ -5546,6 +5598,10 @@ class GPUModelRunner(
         res -= fin
 
     def _fc_end_step(self) -> None:
+        if self._fm_capture is not None:
+            self._fm_capture.end_step()
+        if self._fm_rt is not None:
+            self._fm_rt.end_step()
         rt = self._fc_rt
         if rt is None:
             return

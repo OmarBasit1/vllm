@@ -35,6 +35,7 @@ from vllm.model_executor.offloader.expert_cache import (
     HybridExpertPredictor,
     LFUEviction,
     LRUEviction,
+    MoEInfinityPEAMEviction,
     MRUEviction,
     VectorizedEvictionPolicy,
     VictimFeatures,
@@ -3686,14 +3687,16 @@ _FC_STAT_KEYS = ("issued", "used", "candidates", "truncated", "budget_sum",
 
 
 def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
-                eviction=None, forecasts=None, fc_budget: int | None = None) -> dict:
+                eviction=None, forecasts=None, fc_budget: int | None = None,
+                probs=None) -> dict:
     """Drive `steps` (per step: one topk tensor per layer) through a fresh
     cache (LRU decode unless `eviction`, MRU prefill, frequent eviction) and
     record every published map, the pool weights behind it, and the residency
     after each layer-step. `forecasts[(step, layer)] = mask` installs a
     forecast block (T0 = the step's layer-0 tick) before that layer-step, as
     `ForecastManager.poll` does. `fc_budget`: 7G prefetch budget per decode
-    layer-step, fixed (no timing; the guard always allows)."""
+    layer-step, fixed (no timing; the guard always allows). `probs[(step,
+    layer)] = (table, rows)`: a pEAM install (`on_forecast_probs`), likewise."""
     for k in ("VLLM_EC_LEAN", "VLLM_EC_ROUTE_PINNED", "VLLM_EC_STATIC_MAP",
               "VLLM_EC_FOREACH_COPY", "VLLM_EC_FC_PREFETCH", "VLLM_EC_NATIVE",
               "VLLM_EC_NATIVE_CHECK"):
@@ -3717,6 +3720,8 @@ def _phase6_run(monkeypatch, waves: int, knobs: dict[str, str], steps,
                 mask, soft = fc if isinstance(fc, tuple) else (fc, None)
                 cache.eviction.on_forecast(mask, t0, cache._tick,
                                            **({"soft": soft} if soft is not None else {}))
+            if probs and (i, layer_idx) in probs:
+                cache.eviction.on_forecast_probs(*probs[(i, layer_idx)])
             for _ in off.iter_expert_waves(m, topk.to(DEVICE)):
                 emap = m._expert_map.cpu()
                 maps.append(emap.tolist())
@@ -3973,6 +3978,88 @@ def test_native_core_matches_python_path_soft_tier_prefetch(monkeypatch, pf_vict
         assert pf[1] > 0, pf  # soft-tier prefetch victims
     else:
         assert pf == (0, 0, 0)
+
+
+def _tie_free_peams(steps, L: int, E: int, first: int, seed: int):
+    """MoE-Infinity Phase 9: a pEAM install (2 requests, each row a random
+    distribution per layer) at layer 0 (every 5th late, at layer 2) of each
+    decode step from `first`: continuous values, so no Algorithm 1 score ties."""
+    g = np.random.default_rng(seed)
+    out = {}
+    for i in range(first, len(steps)):
+        if steps[i][0].shape[0] > 1:
+            continue
+        rows = g.dirichlet(np.ones(E), size=(2, L)).reshape(2, L * E)
+        out[(i, 2 if i % 5 == 0 else 0)] = (rows.sum(axis=0), rows)
+    return out
+
+
+@requires_cuda
+def test_native_core_matches_python_path_mil(monkeypatch):
+    """MoE-Infinity Phase 9: MI-L (`MoEInfinityPEAMEviction`) decode
+    layer-steps through the native core -- Algorithm 1 + proximity demand
+    victims, the pEAM prefetch under a fixed budget -- give the same hits,
+    victims, prefetches, slots, maps, weights, counters and policy calls as the
+    Python path when no scores tie (LRU order before the first install); check
+    mode finds no score, candidate or Algorithm 1 difference."""
+    L, E = 4, 16
+    steps = _tie_free_steps(L, E, 60, seed=3)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+             "VLLM_EC_FC_PREFETCH": "1"}
+    kw = {"probs": _tie_free_peams(steps, L, E, E + 5, seed=5), "fc_budget": 2}
+    base = _phase6_run(monkeypatch, 1, knobs, steps, MoEInfinityPEAMEviction(), **kw)
+    nat = _phase6_run(monkeypatch, 1, {**knobs, "VLLM_EC_NATIVE": "1",
+                                       "VLLM_EC_NATIVE_CHECK": "1"},
+                      steps, MoEInfinityPEAMEviction(), **kw)
+    assert nat["native"] and not base["native"]
+    assert sum(base["counters"][3].values()) > 0  # evicts
+    assert base["fc"][0]["issued"] > 0 and base["fc"][0]["truncated"] > 0
+    for key in ("maps", "residency", "counters", "last_used", "fc"):
+        assert nat[key] == base[key], key
+    pb, pn = base["cache"].eviction, nat["cache"].eviction
+    assert (pn.calls, pn.unpredicted_calls) == (pb.calls, pb.unpredicted_calls)
+    assert pb.unpredicted_calls > 0 and pb.calls > pb.unpredicted_calls
+    chk = dict(nat["cache"].alg1_check_stats)
+    assert chk["calls"] > 0 and not chk.get("fail") and not chk.get("native_score_diff"), chk
+    assert nat["check"]["native_check_calls"] > 0
+    assert not nat["check"].get("native_check_cand_diff"), nat["check"]
+
+
+@requires_cuda
+def test_native_core_state_consistent_under_ties_mil(monkeypatch):
+    """MoE-Infinity Phase 9, MI-L with top-4 routing and pEAM installs (ties
+    broken by slot natively): weights behind every published map, mutually
+    consistent Python containers, prefetches issued and accounted, and the
+    live Algorithm 1 self-check (tie-aware) finds no failure."""
+    L, E = 4, 16
+    g = torch.Generator().manual_seed(9)
+    steps = [[torch.randint(0, E, (5 if i % 10 == 0 else 1, 4), generator=g)
+              for _ in range(L)] for i in range(40)]
+    rng = np.random.default_rng(9)
+    probs = {}
+    for i in range(3, 40):
+        if i % 10:
+            rows = rng.dirichlet(np.ones(E), size=(3, L)).reshape(3, L * E)
+            probs[(i, 2 if i % 3 == 0 else 0)] = (rows.sum(axis=0), rows)
+    knobs = {"VLLM_EC_LEAN": "1", "VLLM_EC_ROUTE_PINNED": "1", "VLLM_EC_STATIC_MAP": "1",
+             "VLLM_EC_NATIVE": "1", "VLLM_EC_NATIVE_CHECK": "1", "VLLM_EC_FC_PREFETCH": "1"}
+    run = _phase6_run(monkeypatch, 1, knobs, steps, MoEInfinityPEAMEviction(),
+                      probs=probs, fc_budget=3)
+    c = run["cache"]
+    assert run["native"] and run["counters"][1] > 0
+    assert all(c.key_to_slot[k] == s for s, k in enumerate(c.slot_to_key) if k is not None)
+    assert len(c.key_to_slot) == sum(k is not None for k in c.slot_to_key)
+    c._assert_masks_consistent()
+    assert c._free_slots_set == set(range(c.pool_experts)) - c._occupied_slots
+    for s in c._occupied_slots:
+        layer, gid = c.slot_to_key[s]
+        assert c._slot_key_id[s] == c._layer_idx_of[layer] * E + gid
+        assert c._slot_last_used[s] == c.last_used.get((layer, gid), 0)
+    assert not c._pinned_mask.any()
+    assert run["fc"][0]["issued"] > 0
+    assert set(run["fc"][1]) <= set(c.key_to_slot)
+    chk = dict(c.alg1_check_stats)
+    assert chk["calls"] > 0 and not chk.get("fail") and not chk.get("native_score_diff"), chk
 
 
 # ---------------------------------------------------------------------------
