@@ -12,8 +12,8 @@
 #   sbatch --export=ALL,MODEL=qwen,CAP=1024 fm_pass_gilbreth.slurm        # full pass
 #   sbatch --export=ALL,MODEL=gemma,CAP=768,N=6 fm_pass_gilbreth.slurm    # smoke: first N requests
 # Trees, dataset and manifest are copies under $R (see CODE_REV in each tree).
+source /etc/profile  # before set -u: it reads PS1
 set -euo pipefail
-source /etc/profile
 R=/scratch/gilbreth/obasit/fair_baselines
 : "${MODEL:?qwen|gemma}" "${CAP:?expert slots}"
 case $MODEL in
