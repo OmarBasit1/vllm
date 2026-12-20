@@ -115,9 +115,17 @@ for bench in "$@"; do
   "$PY" "$HERE/collect_traces.py" --workload "$wfile" --mode bs1 --endpoint chat --no-thinking \
       --base-url "$BASE" --timeout-s "$CLIENT_TIMEOUT_S" "${lim[@]}" \
       --results-path "$ROOT/summaries/$bench.results.jsonl" --resume \
-      --summary-path "$ROOT/summaries/$bench.summary.json" > "$ROOT/logs/collect_${bench}.log" 2>&1
+      --summary-path "$ROOT/summaries/$bench.summary.json" --flush-tag "$bench" \
+      > "$ROOT/logs/collect_${bench}.log" 2>&1
   crc=$?
   log "$bench: collect exit=$crc"
+  # Stop only after the writer has put every finished request on disk (a big
+  # last chunk was lost to the shutdown force-kill in the 2026-12-20 Gemma smoke).
+  "$PY" "$HERE/wait_trace.py" --trace-dir "$tdir" --results "$ROOT/summaries/$bench.results.jsonl" \
+      --timeout "${TRACE_WAIT_S:-600}" >> "$ROOT/logs/collect_${bench}.log" 2>&1
+  wrc=$?
+  log "$bench: trace written check exit=$wrc ($(tail -1 "$ROOT/logs/collect_${bench}.log" | cut -c1-120))"
+  (( wrc == 0 )) || rc=1
   cleanup
   (( crc == 0 )) || rc=1
   vargs=(--mode verify --trace-dir "$tdir" --k "$K" --procs "${VERIFY_PROCS:-12}"

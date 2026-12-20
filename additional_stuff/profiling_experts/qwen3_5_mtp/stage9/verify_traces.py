@@ -354,20 +354,24 @@ def verify_dir(trace_dir: Path, mode: str, K: int, procs: int, limit: int | None
     req_order = []
     uid_rids: dict[str, list[str]] = {}
     for i, r in enumerate(recs):
-        emitted_total += r["emitted"]
+        # collect_traces.py's end-of-run "<tag>-flush" request is not a workload row.
+        uid = uid_from_req_id(r["rid"])
+        is_flush = uid.endswith("-flush")
+        emitted_total += 0 if is_flush else r["emitted"]
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:
             if r["rid"] in seen_done:
                 fail("request_not_contiguous", r["rid"])
             if i > 0:
                 seen_done.add(recs[i - 1]["rid"])
-            req_order.append(r["rid"])
-            uid_rids.setdefault(uid_from_req_id(r["rid"]), []).append(r["rid"])
-            if r["first_expected"] is not None:
-                stats["first_row_checked"] += 1
-                if r["pos0"] < r["first_expected"]:
-                    fail("first_row_before_tail_start", (r["rid"], r["pos0"], r["first_expected"]))
-                elif r["pos0"] > r["first_expected"]:
-                    stats["first_row_after_tail_start"] += 1
+            if not is_flush:
+                req_order.append(r["rid"])
+                uid_rids.setdefault(uid, []).append(r["rid"])
+                if r["first_expected"] is not None:
+                    stats["first_row_checked"] += 1
+                    if r["pos0"] < r["first_expected"]:
+                        fail("first_row_before_tail_start", (r["rid"], r["pos0"], r["first_expected"]))
+                    elif r["pos0"] > r["first_expected"]:
+                        stats["first_row_after_tail_start"] += 1
         if i > 0 and r["ino"] != recs[i - 1]["ino"] + 1 + r["skipped_before"]:
             fail("iter_no_gap", (recs[i - 1]["ino"], r["ino"], r["skipped_before"]))
         if i == 0 or recs[i - 1]["rid"] != r["rid"]:

@@ -224,7 +224,7 @@ def load_results(path: Path) -> dict[str, dict]:
     out: dict[str, dict] = {}
     if not path.exists():
         return out
-    for line in path.read_text().splitlines():
+    for line in path.read_text().split("\n"):
         if not line.strip():
             continue
         try:
@@ -249,6 +249,9 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip", type=int, default=0, help="skip the first N rows (for resuming an interrupted phase without re-sending already-completed requests)")
     ap.add_argument("--timeout-s", type=float, default=3600.0)
+    ap.add_argument("--flush-tag", default="",
+                    help="after the run, send a 1-token request '<tag>-flush' (not a result row): "
+                         "the engine writes the last request's trace only at the next step")
     ap.add_argument("--summary-path", default="")
     ap.add_argument("--results-path", default="", help="append one JSON line per finished request")
     ap.add_argument("--resume", action="store_true",
@@ -307,6 +310,17 @@ def main() -> None:
         if fp is not None:
             fp.close()
     wall = time.monotonic() - t0
+    if args.flush_tag:
+        async def _flush() -> dict:
+            async with aiohttp.ClientSession() as session:
+                return await _send_one(session, args.base_url,
+                                       {"uid": f"{args.flush_tag}-flush", "prompt": "Hi", "max_tokens": 1},
+                                       120.0, args.endpoint, args.no_thinking)
+        try:
+            fr = asyncio.run(_flush())
+            print(f"[collect] flush request ok={fr.get('ok')}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[collect] flush request failed: {e!r}", flush=True)
     n_sent = len(rows)
 
     if results_path is not None and len(uids) == len(selected):
