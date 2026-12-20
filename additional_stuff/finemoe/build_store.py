@@ -25,6 +25,7 @@ Gemma-4 embedding table; layer and expert counts come from the capture.
 import argparse
 import glob
 import json
+import os
 import re
 import sys
 import time
@@ -38,9 +39,10 @@ from vllm.model_executor.offloader import finemoe as fm  # noqa: E402
 from vllm.model_executor.offloader.finemoe_runtime import load_capture  # noqa: E402
 
 SNAP_GLOBS = {
-    "qwen": "/export3/obasit/hf_home/hub/models--Qwen--Qwen3.5-35B-A3B/snapshots/*",
-    "gemma": "/export3/obasit/hf_home/hub/models--google--gemma-4-26B-A4B-it/snapshots/*",
+    "qwen": "hub/models--Qwen--Qwen3.5-35B-A3B/snapshots/*",
+    "gemma": "hub/models--google--gemma-4-26B-A4B-it/snapshots/*",
 }
+HF_HOMES = [h for h in (os.environ.get("HF_HOME"), "/export3/obasit/hf_home") if h]
 EMBED_KEY = "model.language_model.embed_tokens.weight"
 MEASURED = re.compile(r"^chatcmpl-hopt-(\d+)-")
 
@@ -49,7 +51,10 @@ def load_embedding_table(model: str) -> np.ndarray:
     import torch
     from safetensors import safe_open
 
-    snap = glob.glob(SNAP_GLOBS[model])[0]
+    snaps = [p for h in HF_HOMES for p in sorted(glob.glob(str(Path(h) / SNAP_GLOBS[model])))]
+    if not snaps:
+        raise SystemExit(f"no {model} snapshot under {HF_HOMES}")
+    snap = snaps[0]
     index = json.load(open(Path(snap) / "model.safetensors.index.json"))
     with safe_open(str(Path(snap) / index["weight_map"][EMBED_KEY]), "pt") as f:
         return f.get_tensor(EMBED_KEY).to(torch.float32).numpy()
