@@ -143,6 +143,13 @@ for bench in "$@"; do
       --port "$PORT" --timeout "$CLIENT_TIMEOUT_S" "${lim[@]}" > "$ROOT/logs/collect_${bench}.log" 2>&1
   crc=$?
   log "$bench: collect exit=$crc"
+  # Stop only after the writer has put every finished request on disk (a big
+  # last chunk was lost to the shutdown force-kill in the 2026-12-20 smoke).
+  "$PY" "$HERE/wait_trace.py" --trace-dir "$tdir" --results "$ROOT/summaries/$bench.results.jsonl" \
+      --timeout "${TRACE_WAIT_S:-600}" >> "$ROOT/logs/collect_${bench}.log" 2>&1
+  wrc=$?
+  log "$bench: trace written check exit=$wrc ($(tail -1 "$ROOT/logs/collect_${bench}.log" | cut -c1-120))"
+  (( wrc == 0 )) || rc=1
   cleanup
   (( crc == 0 )) || rc=1
   (cd "$WORKTREE/additional_stuff" && "$PY" -m gemma4_traces.verify_traces --mode verify \

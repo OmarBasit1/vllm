@@ -88,7 +88,7 @@ def main() -> None:
     globals()["MODEL"] = a.model
 
     base = f"http://127.0.0.1:{a.port}"
-    rows = [json.loads(line) for line in a.workload.read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in a.workload.read_text().split("\n") if line.strip()]
     end = len(rows) if a.limit is None else min(len(rows), a.start + a.limit)
     res_path = Path(f"{a.out}.results.jsonl")
     res_path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +97,7 @@ def main() -> None:
 
     done = {}
     if res_path.exists():
-        for line in res_path.read_text().splitlines():
+        for line in res_path.read_text().split("\n"):
             if not line.strip():
                 continue
             try:
