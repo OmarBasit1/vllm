@@ -22,6 +22,7 @@ case $MODEL in
   *) echo "MODEL must be qwen or gemma" >&2; exit 2 ;;
 esac
 P=/home/obasit/miniconda3/envs/vllm-moe-expert-cache/bin/python3
+export PATH=$(dirname "$P"):$PATH  # ninja etc. (FlashInfer JIT; its sampling op is pre-copied to ~/.cache/flashinfer)
 export LD_LIBRARY_PATH=/scratch/gilbreth/obasit/hopt/cuda12lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 C=$R/cache; mkdir -p "$C"
 export XDG_CACHE_HOME=$C TRITON_CACHE_DIR=$C/triton VLLM_CACHE_ROOT=$C/vllm PYTHONUNBUFFERED=1
