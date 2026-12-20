@@ -73,9 +73,12 @@ EXPERT_BYTES = 6.29e6  # one routed Qwen3.5 expert (w13 + w2), PLAN D2
 # MoE-Infinity baseline (agents/paper_mlsys/moe-infinty, Phase 1 output)
 MI_EAMC = os.environ.get(
     "HOPT_MI_EAMC", "/export3/obasit/ClusterMoE/moe_infinity/eamc_train_c1000/eamc_counts.npy")
-# FineMoE baseline (agents/paper_mlsys/finemoe, build_store.py output)
+# FineMoE baseline (build_store.py output). Only fm-orig reads FM_STORE.
+# Since 2026-12-20: the one-token pass over the shared dataset's 1,050 train
+# requests (fair_baselines/finemoe_pass.sh, Gilbreth A10 job 13405460).
+# The October store was /export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz.
 FM_STORE = os.environ.get(
-    "HOPT_FM_STORE", "/export3/obasit/ClusterMoE/finemoe/store_d6_c1000.npz")
+    "HOPT_FM_STORE", "/export3/obasit/fair_baselines/tables/qwen/store_qwen_d6_c1000.npz")
 
 # MoE-Infinity Phase 6 (moe-infinty PLAN L3): V4p's verify forecaster + a pEAM head
 PREDICTOR_PEAM = os.environ.get(
