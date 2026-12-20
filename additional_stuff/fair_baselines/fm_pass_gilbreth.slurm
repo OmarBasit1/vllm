@@ -26,6 +26,10 @@ export PATH=$(dirname "$P"):$PATH  # ninja etc. (FlashInfer JIT; its sampling op
 export LD_LIBRARY_PATH=/scratch/gilbreth/obasit/hopt/cuda12lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 C=$R/cache; mkdir -p "$C"
 export XDG_CACHE_HOME=$C TRITON_CACHE_DIR=$C/triton VLLM_CACHE_ROOT=$C/vllm PYTHONUNBUFFERED=1
+# FlashInfer's top-k/top-p sampler JIT-builds with ninja + nvcc on first use; all
+# requests are greedy (temperature 0 -> argmax, the sampler is never called for them),
+# so the PyTorch fallback changes no output token.
+export VLLM_USE_FLASHINFER_SAMPLER=0
 # model: read-only copy from the data session's cache to node-local disk
 L=/tmp/fm_pass_hf_${SLURM_JOB_ID}
 trap 'rm -rf "$L"' EXIT
