@@ -377,6 +377,7 @@ def server_config(a) -> tuple[list[str], dict[str, str]]:
 
 # -- client ---------------------------------------------------------------------
 SAVE_TEXT = False  # --save-text (Phase 7: first-divergence position vs AR)
+TAG_UID = False  # --tag-uid: measured requests are tagged with their manifest `uid`
 
 
 def stream_one(port: int, req: dict, max_tokens: int, tag: str) -> dict:
@@ -421,7 +422,7 @@ def stream_one(port: int, req: dict, max_tokens: int, tag: str) -> dict:
     n_out = (usage or {}).get("completion_tokens", n_chunks)
     text = "".join(pieces)
     return {
-        "id": req.get("s9_request_id"), "tag": tag, "workload": req.get("workload"),
+        "id": req.get("s9_request_id", req.get("uid")), "tag": tag, "workload": req.get("workload"),
         "prompt_tokens": (usage or {}).get("prompt_tokens"),
         "output_tokens": n_out, "finish_reason": finish,
         "ttft_s": (first - t0) if first else None,
@@ -447,7 +448,8 @@ def run_closed_loop(
             except queue.Empty:
                 return
             try:
-                out[i] = stream_one(port, r, max_tokens, f"{prefix}{i}") | {"order": i}
+                tag = r["uid"] if TAG_UID and "uid" in r else f"{prefix}{i}"
+                out[i] = stream_one(port, r, max_tokens, tag) | {"order": i}
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{i}: {e!r}")
                 out[i] = {"order": i, "error": repr(e)}
@@ -621,6 +623,9 @@ def main() -> None:
     ap.add_argument("--verify-k", type=int, default=0,
                     help="V4 arms: verified drafts per step (default: the arm's, 2)")
     ap.add_argument("--save-text", action="store_true", help="keep each request's output text in cell.json")
+    ap.add_argument("--tag-uid", action="store_true",
+                    help="engine request id = chatcmpl-<uid>-<suffix> for manifest rows with a uid"
+                         " (consolidated-dataset captures; build_store.py --requests)")
     ap.add_argument("--predictor", default=PREDICTOR)
     ap.add_argument("--prefill-policy", default="mru",
                     help="policy for prompt-including steps; same = the decode policy object")
@@ -662,9 +667,10 @@ def main() -> None:
                     help="diagnostic: nsys over the whole run (hang hunting)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    global SAVE_TEXT, PROFILE
+    global SAVE_TEXT, PROFILE, TAG_UID
     PROFILE = PROFILES[a.model_profile]
     SAVE_TEXT = a.save_text
+    TAG_UID = a.tag_uid
     if (a.run_type == "P") != bool(a.profile_iters):
         raise SystemExit("--run-type P and --profile-iters go together")
     baseline_ok = os.environ.get("HOPT_TEST_BASELINES") == "1" and a.arm.startswith(("A1-", "V1-"))
